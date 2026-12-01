@@ -24,8 +24,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hivecommons/hive/crux/claude"
-	"github.com/hivecommons/hive/crux/sharedfile"
+	"github.com/hivecommons/crux/claude"
+	"github.com/hivecommons/crux/sharedfile"
 	"github.com/hivecommons/hive/pkg/config"
 )
 

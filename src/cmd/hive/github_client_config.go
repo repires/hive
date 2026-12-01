@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hivecommons/hive/crux"
-	cruxconfig "github.com/hivecommons/hive/crux/config"
+	"github.com/hivecommons/crux"
+	cruxconfig "github.com/hivecommons/crux/config"
 
 	"github.com/hivecommons/hive/pkg/attention"
 	"github.com/hivecommons/hive/pkg/authorkind"
