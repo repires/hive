@@ -95,7 +95,7 @@ name and the whole file becomes the body.
 ## Malformed files are tolerated, not fatal
 
 `Registry.Load` skips a file it cannot read or whose front matter does not
-parse, logs it, and continues with the rest. It returns the count it *did*
+parse ([crux/skillreg/skillreg.go#L193](https://github.com/hivecommons/crux/blob/v0.5.0/skillreg/skillreg.go#L193)), logs it, and continues with the rest. It returns the count it *did*
 load, so one bad file never fails a kick or startup.
 
 The skipped file is not silent in the dashboard: **Settings → Skills** lists
