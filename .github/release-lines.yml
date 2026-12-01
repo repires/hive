@@ -178,7 +178,7 @@ pinned:
   # reaches v6 through v5), and v6 is the merge TARGET, not a trigger.
   v6-topup.yml: [ -v6]
   # Tests the resolver v6-topup.yml runs; it lives on the same one line.
-  v6-topup-autoresolve-tests.yml: [ -v6]
+  v6-topup-autoresolve-tests.yml: [-v4, -v6]
   # Automated v6 -> v7 sync that keeps the v7 maintainer line a current copy of
   # v6. Its only branch filter is the `push` trigger naming the line whose
   # MOVEMENT it reacts to: v6, the source. v4 and v5 are excluded because they
@@ -186,12 +186,6 @@ pinned:
   # v7 is the merge TARGET, not a trigger. v7 is not a release line, so it is
   # not listed in `release_lines`; that is deliberate.
   v7-sync.yml: [ -v5]
-  # Publishes src/crux to hivecommons/crux (#14138). crux is published from
-  # v6 ONLY (#21302): the trigger watches v6, `crux/vX.Y.Z` tags must be
-  # reachable from v6, and publishing from two lines would race on
-  # hivecommons/crux main. v4 is feature-frozen and has no src/crux; v5 carries
-  # the identical (inert) file so top-ups never conflict on it.
-  crux-sync.yml: [ -v5]
   # Nightly + path-filtered Forgejo smoke (#14116). Its push/pull_request
   # filters name v5 only: it exercises the forge.Merger against a live Forgejo
   # and one line's coverage is enough for a shared package — v6 inherits the
