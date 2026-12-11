@@ -443,10 +443,11 @@ func (c *fakeQueueClock) Reads() int {
 	return c.reads
 }
 
-func (c *fakeQueueClock) Advance(d time.Duration) {
+func (c *fakeQueueClock) Advance(d time.Duration) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cur = c.cur.Add(d)
+	return c.reads
 }
 
 // waitPolls waits until the pane has been read n more times, which gives a
@@ -480,13 +481,19 @@ func TestSessionsSendFailsOpenAfterTheDeadline(t *testing.T) {
 	// then once per poll. A third read means the deadline is fixed and the
 	// worker is polling the busy pane.
 	waitSessionsFor(t, "the worker to fix its deadline", func() bool { return clock.Reads() >= 3 })
-	clock.Advance(deadline - time.Second)
+	readsAtAdvance := clock.Advance(deadline - time.Second)
+	waitSessionsFor(t, "the worker to observe the pre-deadline clock", func() bool {
+		return clock.Reads() > readsAtAdvance
+	})
 	e.waitPolls(t, 10)
 	if typed := e.rt.typedTexts(); len(typed) != 0 {
 		t.Fatalf("delivered before the deadline: %v", typed)
 	}
 	// Past the deadline the send fails open, and is delivered exactly once.
-	clock.Advance(2 * time.Second)
+	readsAtAdvance = clock.Advance(2 * time.Second)
+	waitSessionsFor(t, "the worker to observe the expired deadline", func() bool {
+		return clock.Reads() > readsAtAdvance
+	})
 	waitSessionsFor(t, "fail-open delivery", func() bool { return len(e.rt.typedTexts()) == 1 })
 	waitSessionsFor(t, "queue to drain", func() bool { return sessionOf(t, e, callerRW, id)["queue"].(map[string]any)["length"] == float64(0) })
 	// The worker has exited with the queue empty, so nothing can type again.
