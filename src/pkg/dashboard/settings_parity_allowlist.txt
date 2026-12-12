@@ -331,7 +331,8 @@ governor.freeze_windows[].cycle_days # tuna-os pilot (lane freeze windows); yaml
 governor.freeze_windows[].end_day # tuna-os pilot (lane freeze windows); yaml-only
 governor.freeze_windows[].name # tuna-os pilot (lane freeze windows); yaml-only
 governor.freeze_windows[].start_day # tuna-os pilot (lane freeze windows); yaml-only
-governor.freeze_windows[].tz # tuna-os pilot (lane freeze windows); yaml-onlygovernor.max_open_hive_prs # open-PR backpressure limit; yaml-only
+governor.freeze_windows[].tz # tuna-os pilot (lane freeze windows); yaml-only
+governor.max_open_hive_prs # open-PR backpressure limit; yaml-only
 governor.ci.rerun_queue_limit # CI re-run back-off (#22615); yaml-only
 governor.stacked_prs.body_convention # stacked PRs (#22615); yaml-only
 governor.stacked_prs.enabled # stacked PRs (#22615); yaml-only
@@ -680,7 +681,8 @@ revert_sheriff.hold # tuna-os pilot (revert sheriff); yaml-only
 revert_sheriff.lookback # tuna-os pilot (revert sheriff); yaml-only
 revert_sheriff.max_per_day # tuna-os pilot (revert sheriff); yaml-only
 revert_sheriff.mode # tuna-os pilot (revert sheriff); yaml-only
-revert_sheriff.repos[] # tuna-os pilot (revert sheriff); yaml-onlyrepos.<key>.review_preflight.block_severity # TODO #19069 (review preflight; Settings control pending)
+revert_sheriff.repos[] # tuna-os pilot (revert sheriff); yaml-only
+repos.<key>.review_preflight.block_severity # TODO #19069 (review preflight; Settings control pending)
 repos.<key>.review_preflight.cache_ttl # TODO #19069 (review preflight; Settings control pending)
 repos.<key>.review_preflight.dependencies # TODO #19069 (review preflight; Settings control pending)
 repos.<key>.review_preflight.ignore[].expires # TODO #19069 (review preflight; Settings control pending)

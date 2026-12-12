@@ -145,6 +145,7 @@ var withheldReasonTags = map[string]string{
 	contributorAdmissionReasonDependencyUnknown: "Dependency unclear",
 	contributorAdmissionReasonOwnerGrace:        "Owner's first pick",
 	contributorAdmissionReasonCoveringPRStalled: "Stalled PR covers it",
+	contributorAdmissionReasonOpenPRGuardRateLimited: "GitHub rate limited",
 	contributorAdmissionReasonHeld:              "On hold",
 	contributorAdmissionReasonAwaitingTriage:    "Awaiting triage",
 	filterUnsupportedForge:                      "Forge not supported",
