@@ -47,8 +47,8 @@ type ReviewersConfig struct {
 }
 
 // ReviewerAutoscaleConfig is review.reviewers.autoscale
-// (hivecommons/hive#14685). Opt-in: the zero value keeps the static
-// agents.<reviewer>.replicas behaviour.
+// (hivecommons/hive#14685). Default-on: the zero value (nil Enabled) means
+// autoscale is enabled; set enabled: false to opt out.
 //
 // When enabled, the lane's base agent (Agent, or the first agent the review
 // swarm dispatches to; see ReviewerAutoscaleLane) is expanded to the
@@ -58,7 +58,7 @@ type ReviewersConfig struct {
 // role, prompt, beads dir, scoped token and cadence key family as
 // reviewer-2, so nothing downstream can tell them apart.
 type ReviewerAutoscaleConfig struct {
-	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	// Agent names the base reviewer agent that scales. It must be one the
 	// review swarm dispatches to, because the swarm's backlog is what the
 	// lane is sized against. Empty picks the first entry of
@@ -80,6 +80,12 @@ type ReviewerAutoscaleConfig struct {
 	// the cgroup guard reserves before adding one.
 	CPUPerReviewer   float64 `yaml:"cpu_per_reviewer,omitempty" json:"cpu_per_reviewer,omitempty"`
 	MemPerReviewerMB int     `yaml:"mem_per_reviewer_mb,omitempty" json:"mem_per_reviewer_mb,omitempty"`
+}
+
+// EffectiveEnabled returns whether the autoscale lane is enabled.
+// nil (not specified) defaults to true; explicit false disables it.
+func (a ReviewerAutoscaleConfig) EffectiveEnabled() bool {
+	return a.Enabled == nil || *a.Enabled
 }
 
 // EffectiveMin returns Min or its default, never above MaxAgentReplicas:
@@ -196,7 +202,7 @@ func (a ReviewerAutoscaleConfig) Clamp(n int) int {
 
 // Validate rejects a band that cannot be honoured.
 func (a ReviewerAutoscaleConfig) Validate() error {
-	if !a.Enabled {
+	if !a.EffectiveEnabled() {
 		return nil
 	}
 	if a.Min < 0 || a.Max < 0 {
@@ -223,7 +229,7 @@ func (a ReviewerAutoscaleConfig) Validate() error {
 // ReviewerAutoscaleEnabled reports whether the lane is under autoscale
 // control and resolves to a base agent the review swarm dispatches to.
 func (c *Config) ReviewerAutoscaleEnabled() bool {
-	return c != nil && c.Review.Reviewers.Autoscale.Enabled && c.ReviewerAutoscaleAgent() != ""
+	return c != nil && c.Review.Reviewers.Autoscale.EffectiveEnabled() && c.ReviewerAutoscaleAgent() != ""
 }
 
 // reviewerAutoscaleReplicaCount is the replica count ExpandAgentReplicas

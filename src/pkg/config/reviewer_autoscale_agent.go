@@ -108,7 +108,7 @@ func (c *Config) ValidateReviewerAutoscaleAgent() error {
 	}
 	a := c.Review.Reviewers.Autoscale
 	name := strings.TrimSpace(a.Agent)
-	if !a.Enabled || name == "" {
+	if !a.EffectiveEnabled() || name == "" {
 		return nil
 	}
 	if why := c.reviewerAutoscaleIneligible(name); why != "" {
@@ -121,7 +121,7 @@ func (c *Config) ValidateReviewerAutoscaleAgent() error {
 // but resolves to no lane, so the reviewer count is not scaling: at most one
 // warning, carrying the reason. Empty when autoscale is off or has a lane.
 func ReviewerAutoscaleWarnings(cfg *Config) []string {
-	if cfg == nil || !cfg.Review.Reviewers.Autoscale.Enabled {
+	if cfg == nil || !cfg.Review.Reviewers.Autoscale.EffectiveEnabled() {
 		return nil
 	}
 	if _, reason := cfg.ReviewerAutoscaleLane(); reason != "" {

@@ -61,7 +61,7 @@ func TestScannerAutoscaleValidate(t *testing.T) {
 
 func TestScannerAutoscaleRejectsSharedLane(t *testing.T) {
 	cfg := scannerAutoscaleTestConfig(true, 1)
-	cfg.Review.Reviewers.Autoscale.Enabled = true
+	cfg.Review.Reviewers.Autoscale.Enabled = boolPtr(true)
 	cfg.Review.Reviewers.Autoscale.Agent = "scanner"
 	if err := cfg.ValidateAutoscaleLanes(); err == nil || !strings.Contains(err.Error(), "reviewer autoscale lane") {
 		t.Fatalf("shared lane must be rejected, got %v", err)

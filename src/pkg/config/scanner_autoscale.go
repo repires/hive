@@ -184,7 +184,7 @@ func (a ScannerAutoscaleConfig) Validate() error {
 // resolve to the same base agent. ExpandAgentReplicas would otherwise let
 // the reviewer lane win silently and the scanner lane would never scale.
 func (c *Config) ValidateAutoscaleLanes() error {
-	if c == nil || !c.Review.Reviewers.Autoscale.Enabled || !c.Scanner.Autoscale.Enabled {
+	if c == nil || !c.Review.Reviewers.Autoscale.EffectiveEnabled() || !c.Scanner.Autoscale.Enabled {
 		return nil
 	}
 	if rl, sl := c.ReviewerAutoscaleAgent(), c.ScannerAutoscaleAgent(); sl != "" && (rl == sl || c.Review.Reviewers.Autoscale.Agent == sl) {

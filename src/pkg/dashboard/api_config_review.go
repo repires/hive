@@ -402,7 +402,7 @@ func (s *Server) handleReviewConfigPut(w http.ResponseWriter, r *http.Request) {
 	autoscaleCfg := cfg.Review.Reviewers.Autoscale
 	if a := body.ReviewerAutoscale; a != nil {
 		if a.Enabled != nil {
-			autoscaleCfg.Enabled = *a.Enabled
+autoscaleCfg.Enabled = a.Enabled
 		}
 		if a.Agent != nil {
 			autoscaleCfg.Agent = sanitizeString(*a.Agent)

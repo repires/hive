@@ -499,7 +499,7 @@ func (c *Config) ExpandAgentReplicas() error {
 		}
 	}
 	reviewerLane := ""
-	if c.Review.Reviewers.Autoscale.Enabled {
+	if c.Review.Reviewers.Autoscale.EffectiveEnabled() {
 		reviewerLane = c.ReviewerAutoscaleAgent()
 	}
 	scannerLane := ""

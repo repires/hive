@@ -179,7 +179,7 @@ func TestReviewerAutoscaleReenabledStartsLaneFromDeclaredCount(t *testing.T) {
 		t.Fatalf("setup: %q", got)
 	}
 
-	cfg.Review.Reviewers.Autoscale.Enabled = false
+	cfg.Review.Reviewers.Autoscale.Enabled = boolPtr(false)
 	rt.Run(ctx, cfg, plan, rec, nil, logger, radAutoscaleT0.Add(time.Minute))
 	if got := radEnabledAgentNames(cfg); got != "adjudicator reviewer scanner" {
 		t.Fatalf("agents after autoscale was turned off = %q", got)
@@ -194,7 +194,7 @@ func TestReviewerAutoscaleReenabledStartsLaneFromDeclaredCount(t *testing.T) {
 		t.Fatalf("turning autoscale off is not a warning: %v", got)
 	}
 
-	cfg.Review.Reviewers.Autoscale.Enabled = true
+	cfg.Review.Reviewers.Autoscale.Enabled = boolPtr(true)
 	cfg.Review.Reviewers.Autoscale.Agent = "reviewer"
 	cfg.Review.Reviewers.Autoscale.Min = 2
 	rt.Run(ctx, cfg, plan, rec, nil, logger, radAutoscaleT0.Add(2*time.Minute))

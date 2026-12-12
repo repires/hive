@@ -109,7 +109,7 @@ func reviewStallResolvedConfig(cfg *config.Config) string {
 	}
 	return fmt.Sprintf("review.require_approval=%t, review.fan_out=%t (effective=%t), review.reviewer_agents=%d, review.reviewers.autoscale.enabled=%t, governor.review_gate.mode=%s, auto_merge.contributor_lane.require_reviewer_verdict=%s",
 		cfg.Review.RequireApproval, cfg.Review.FanOut, cfg.Review.EffectiveFanOut(),
-		len(cfg.Review.ReviewerAgents), cfg.Review.Reviewers.Autoscale.Enabled,
+		cfg.Review.Reviewers.Autoscale.EffectiveEnabled(),
 		cfg.Governor.ReviewGate.ModeOrDefault(), verdict)
 }
 

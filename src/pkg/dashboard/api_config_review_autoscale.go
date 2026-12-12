@@ -32,7 +32,7 @@ func reviewerAutoscaleResolution(cfg *config.Config) reviewerAutoscaleResolved {
 	a := cfg.Review.Reviewers.Autoscale
 	agent, reason := cfg.ReviewerAutoscaleLane()
 	return reviewerAutoscaleResolved{
-		Enabled:        a.Enabled,
+		Enabled:        a.Enabled != nil && *a.Enabled,
 		Agent:          strings.TrimSpace(a.Agent),
 		EffectiveAgent: agent,
 		Reason:         reason,

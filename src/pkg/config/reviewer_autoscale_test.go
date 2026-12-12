@@ -14,7 +14,7 @@ func autoscaleTestConfig(enabled bool, replicas int) *Config {
 			"reviewer": {ID: "reviewer", Enabled: true, Role: "reviewer", Replicas: replicas},
 		},
 	}}
-	cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Enabled: enabled, Min: 1, Max: 4}
+	cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Enabled: &enabled, Min: 1, Max: 4}
 	return cfg
 }
 
@@ -49,24 +49,24 @@ func TestReviewerAutoscaleDefaults(t *testing.T) {
 // entrypoint provisions replica names only up to MaxAgentReplicas, so a
 // replica the autoscaler started past the cap could not read its token.
 func TestReviewerAutoscaleMinAboveCapStaysAtCap(t *testing.T) {
-	a := ReviewerAutoscaleConfig{Enabled: true, Min: MaxAgentReplicas + 1}
+	a := ReviewerAutoscaleConfig{Enabled: boolPtr(true), Min: MaxAgentReplicas + 1}
 	if a.EffectiveMin() != MaxAgentReplicas || a.EffectiveMax() != MaxAgentReplicas {
 		t.Fatalf("band = %d..%d, want both capped at %d", a.EffectiveMin(), a.EffectiveMax(), MaxAgentReplicas)
 	}
 }
 
 func TestReviewerAutoscaleValidate(t *testing.T) {
-	cases := []struct {
-		name string
-		cfg  ReviewerAutoscaleConfig
-		want string
-	}{
-		{"disabled anything goes", ReviewerAutoscaleConfig{Min: 9, Max: 1}, ""},
-		{"min above max", ReviewerAutoscaleConfig{Enabled: true, Min: 3, Max: 2}, "min 3 is greater than max 2"},
-		{"max above cap", ReviewerAutoscaleConfig{Enabled: true, Max: MaxAgentReplicas + 1}, "exceeds the replica cap"},
-		{"bad cooldown", ReviewerAutoscaleConfig{Enabled: true, Cooldown: "soon"}, "cooldown"},
-		{"ok", ReviewerAutoscaleConfig{Enabled: true, Min: 1, Max: 4, Cooldown: "5m"}, ""},
-	}
+cases := []struct {
+	name string
+	cfg  ReviewerAutoscaleConfig
+	want string
+}{
+	{"disabled anything goes", ReviewerAutoscaleConfig{Min: 9, Max: 1, Enabled: boolPtr(false)}, ""},
+	{"min above max", ReviewerAutoscaleConfig{Enabled: boolPtr(true), Min: 3, Max: 2}, "min 3 is greater than max 2"},
+	{"max above cap", ReviewerAutoscaleConfig{Enabled: boolPtr(true), Max: MaxAgentReplicas + 1}, "exceeds the replica cap"},
+	{"bad cooldown", ReviewerAutoscaleConfig{Enabled: boolPtr(true), Cooldown: "soon"}, "cooldown"},
+	{"ok", ReviewerAutoscaleConfig{Enabled: boolPtr(true), Min: 1, Max: 4, Cooldown: "5m"}, ""},
+}
 	for _, tc := range cases {
 		err := tc.cfg.Validate()
 		if tc.want == "" && err != nil {
@@ -118,7 +118,7 @@ func autoscaleTwoReviewerRolesConfig() *Config {
 		},
 	}}
 	cfg.Review.ReviewerAgents = []string{"reviewer"}
-	cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Enabled: true, Min: 1, Max: 3}
+	cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Enabled: boolPtr(true), Min: 1, Max: 3}
 	return cfg
 }
 
@@ -152,7 +152,7 @@ func TestReviewerAutoscaleDefaultsToAnAgentTheSwarmDispatchesTo(t *testing.T) {
 			"reviewer":    {ID: "reviewer", Enabled: true, Role: "reviewer"},
 		},
 	}}
-	cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Enabled: true}
+	cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Enabled: boolPtr(true)}
 	if got := cfg.ReviewerAutoscaleAgent(); got != "qa" {
 		t.Fatalf("keyword lane = %q, want qa", got)
 	}
@@ -232,7 +232,7 @@ func TestReviewerAutoscaleNamedAgentMustTakeReviews(t *testing.T) {
 	if w := ReviewerAutoscaleWarnings(cfg); len(w) != 0 {
 		t.Fatalf("unexpected warnings: %v", w)
 	}
-	cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Agent: "scanner"}
+cfg.Review.Reviewers.Autoscale = ReviewerAutoscaleConfig{Agent: "scanner", Enabled: boolPtr(false)}
 	if err := cfg.ValidateReviewerAutoscaleAgent(); err != nil {
 		t.Fatalf("disabled autoscale refused: %v", err)
 	}

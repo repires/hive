@@ -52,7 +52,7 @@ func TestAdminMCPScannerSettingsPassesEndpointRefusals(t *testing.T) {
 			srv.authToken = "secret"
 			if tc.sharedLane {
 				srv.deps.Config.Review.ReviewerAgents = []string{"scanner"}
-				srv.deps.Config.Review.Reviewers.Autoscale.Enabled = true
+				srv.deps.Config.Review.Reviewers.Autoscale.Enabled = boolPtr(true)
 				srv.deps.Config.Review.Reviewers.Autoscale.Agent = "scanner"
 			}
 			h := srv.authenticate(srv.roleEnforcement(srv.securityHeaders(srv.mux)))

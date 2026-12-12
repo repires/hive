@@ -49,7 +49,7 @@ func TestReviewConfigGet_ReviewerAutoscaleResolvedAgent(t *testing.T) {
 	s := radReviewAutoscaleServer(t)
 	cfg := s.deps.Config
 
-	cfg.Review.Reviewers.Autoscale = config.ReviewerAutoscaleConfig{Enabled: true, Max: 2}
+	cfg.Review.Reviewers.Autoscale = config.ReviewerAutoscaleConfig{Enabled: boolPtr(true), Max: 2}
 	got := radReviewAutoscaleGet(t, s)
 	if want := (reviewerAutoscaleResolved{Enabled: true, EffectiveAgent: "reviewer"}); got != want {
 		t.Fatalf("no agent named: got %+v, want %+v", got, want)
@@ -62,7 +62,7 @@ func TestReviewConfigGet_ReviewerAutoscaleResolvedAgent(t *testing.T) {
 		t.Fatalf("named non-reviewer: got %+v, want no effective agent and a reason", got)
 	}
 
-	cfg.Review.Reviewers.Autoscale = config.ReviewerAutoscaleConfig{Agent: " reviewer "}
+	cfg.Review.Reviewers.Autoscale = config.ReviewerAutoscaleConfig{Enabled: boolPtr(false), Agent: " reviewer "}
 	got = radReviewAutoscaleGet(t, s)
 	if want := (reviewerAutoscaleResolved{Agent: "reviewer", EffectiveAgent: "reviewer"}); got != want {
 		t.Fatalf("autoscale off: got %+v, want %+v", got, want)
@@ -97,7 +97,7 @@ func TestReviewConfigPut_ReviewerAutoscaleAgentMustTakeReviews(t *testing.T) {
 	if code != http.StatusBadRequest || !strings.Contains(body, "adjudicator") || !strings.Contains(body, "review.reviewer_agents") {
 		t.Fatalf("non-reviewer agent: got %d %s, want 400 naming the agent and the reviewer list", code, body)
 	}
-	if a := cfg.Review.Reviewers.Autoscale; a.Enabled || a.Agent != "" || cfg.Review.MaxParallelReviews == 7 {
+	if a := cfg.Review.Reviewers.Autoscale; (a.Enabled != nil && *a.Enabled) || a.Agent != "" || cfg.Review.MaxParallelReviews == 7 {
 		t.Fatalf("a refused request changed the config: %+v max_parallel_reviews=%d", a, cfg.Review.MaxParallelReviews)
 	}
 	if code, body := put(map[string]any{"reviewer_autoscale": map[string]any{"enabled": true, "agent": "ghost"}}); code != http.StatusBadRequest || !strings.Contains(body, "not a declared agent") {
@@ -107,7 +107,7 @@ func TestReviewConfigPut_ReviewerAutoscaleAgentMustTakeReviews(t *testing.T) {
 	if code, body := put(map[string]any{"reviewer_autoscale": map[string]any{"enabled": true, "agent": "reviewer"}}); code != http.StatusOK {
 		t.Fatalf("reviewer agent: got %d %s", code, body)
 	}
-	if a := cfg.Review.Reviewers.Autoscale; !a.Enabled || a.Agent != "reviewer" {
+	if a := cfg.Review.Reviewers.Autoscale; !a.EffectiveEnabled() || a.Agent != "reviewer" {
 		t.Fatalf("reviewer agent not saved: %+v", a)
 	}
 
@@ -173,11 +173,11 @@ func TestAdminMCPReviewSettingsAutoscaleAgent(t *testing.T) {
 		!strings.Contains(got, "adjudicator") || !strings.Contains(got, "is not in review.reviewer_agents") {
 		t.Fatalf("confirm = %s, want the endpoint's 400 as a hive refusal", got)
 	}
-	if as := cfg.Review.Reviewers.Autoscale; as.Enabled || as.Agent != "" {
+	if as := cfg.Review.Reviewers.Autoscale; (as.Enabled != nil && *as.Enabled) || as.Agent != "" {
 		t.Fatalf("a refused write changed reviewer autoscale to %+v", as)
 	}
 
-	cfg.Review.Reviewers.Autoscale.Enabled = true
+	cfg.Review.Reviewers.Autoscale.Enabled = boolPtr(true)
 	reader := dashboardAdminMCPProvider{server: srv, role: config.RoleOwner, ownerVerified: true}
 	data, err := reader.Read(context.Background(), adminmcp.ToolSettingsRead, map[string]any{"section": "review"})
 	if err != nil {

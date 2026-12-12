@@ -89,7 +89,7 @@ func TestReviewStallSelfReportResolvedConfigAndNextStep(t *testing.T) {
 	for _, want := range []string{
 		"review.require_approval=false",
 		"review.fan_out=false (effective=false)",
-		"review.reviewers.autoscale.enabled=false",
+		"review.reviewers.autoscale.enabled=true",
 		"governor.review_gate.mode=enforce",
 		"| next step | set review.require_approval: true",
 	} {

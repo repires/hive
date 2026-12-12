@@ -86,7 +86,7 @@ func TestAdminMCPReviewSettingsIsOwnerOnlyAndReportsAfter(t *testing.T) {
 	if got := member(confirm(confirmationID(t, member(preview)))); !strings.Contains(got, "owner access required") {
 		t.Fatalf("a read-write member's confirm = %s, want the endpoint's owner refusal", got)
 	}
-	if as := srv.deps.Config.Review.Reviewers.Autoscale; as.Enabled || as.Max != 0 {
+	if as := srv.deps.Config.Review.Reviewers.Autoscale; (as.Enabled != nil && *as.Enabled) || as.Max != 0 {
 		t.Fatalf("a refused write changed reviewer autoscale to %+v", as)
 	}
 
@@ -94,7 +94,7 @@ func TestAdminMCPReviewSettingsIsOwnerOnlyAndReportsAfter(t *testing.T) {
 	if !strings.Contains(got, `"write_result"`) || !strings.Contains(got, `"after":{"reviewer_autoscale.enabled":true,"reviewer_autoscale.max":2}`) {
 		t.Fatalf("the owner's confirm = %s, want a write_result with the after state", got)
 	}
-	if as := srv.deps.Config.Review.Reviewers.Autoscale; !as.Enabled || as.Max != 2 || as.Min != 0 {
+	if as := srv.deps.Config.Review.Reviewers.Autoscale; !as.EffectiveEnabled() || as.Max != 2 || as.Min != 0 {
 		t.Fatalf("reviewer autoscale = %+v, want enabled with max 2 and min untouched", as)
 	}
 	if !srv.deps.Config.Review.FanOut {
@@ -117,7 +117,7 @@ func TestAdminMCPReviewSettingsPassesHandler400Through(t *testing.T) {
 	if !strings.Contains(got, `"hive-refusal"`) || !strings.Contains(got, `"status_code":400`) || !strings.Contains(got, "review.reviewers.autoscale: min 3 is greater than max 2") {
 		t.Fatalf("confirm = %s, want the endpoint's 400 as a hive refusal", got)
 	}
-	if as := srv.deps.Config.Review.Reviewers.Autoscale; as.Enabled || as.Min != 0 || as.Max != 0 {
+	if as := srv.deps.Config.Review.Reviewers.Autoscale; (as.Enabled != nil && *as.Enabled) || as.Min != 0 || as.Max != 0 {
 		t.Fatalf("a refused write changed reviewer autoscale to %+v", as)
 	}
 }

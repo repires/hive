@@ -659,7 +659,7 @@ Reviewer slots go first to merge-ready heads, then to heads starved of a reviewe
 
 ### Reviewer autoscale (`review.reviewers.autoscale`)
 
-By default the reviewer lane is a fixed pool: `agents.reviewer.replicas: 2` runs `reviewer` and `reviewer-2`, and when both have a kick in flight every other PR waits. `review.reviewers.autoscale` ([#14685](https://github.com/hivecommons/hive/issues/14685)) instead lets the lane grow and shrink with that wait. It is off by default.
+It is on by default (nil→true via EffectiveEnabled()).
 
 ```yaml
 review:
