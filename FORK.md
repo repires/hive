@@ -25,8 +25,8 @@ patch that upstream merges is dropped at the next rebase onto `v6`.
 This `v4` branch tracks the upstream `v4` branch, which upstream froze on
 2026-10-05. **The fleet does not run `v4`** — see "What the fleet runs" below.
 
-Current delta against `hivecommons:v4` (96 commits ahead, 1,278 behind on
-2026-12-09; the last sync was #30 on 2026-09-05). The table groups fork-only
+Current delta against `hivecommons:v4` (106 commits ahead, 1,278 behind on
+2026-12-12; the last sync was #30 on 2026-09-05). The table groups fork-only
 commits by theme and omits merge commits, the sync commits (#9, #30) and their
 conflict-resolution merges. Dispositions: **upstream candidate** (generic, not
 yet proposed upstream), **fork-only** (specific to Tuna OS, stays here), or
@@ -36,14 +36,14 @@ moves to `tuna/v6` or upstream, and is not extended here).
 | Commits | Change | Disposition |
 | --- | --- | --- |
 | `4955b9f` | Publish images to `ghcr.io/${{ github.repository_owner }}` instead of the hardcoded upstream org | Upstream candidate, tracked in [#2](https://github.com/tuna-os/hive/issues/2) and [#10](https://github.com/tuna-os/hive/issues/10) |
-| `1433a16`, `ede93b1` | Run CI on GitHub-hosted runners, pinned to explicit Ubuntu images (#284) | Fork-only: upstream's runner labels do not exist here. This is the "one deliberate delta" in `AGENTS.md` |
+| `1433a16`, `ede93b1` | Run CI on GitHub-hosted runners, pinned to explicit Ubuntu images (#284) | Fork-only: upstream's runner labels do not exist here. This is the deliberate delta in `AGENTS.md` |
 | `2f6421c` | Point the PR Verifier at the `pr-verifier` image's current org (#29) | Upstream candidate |
 | `3b4fc73`, `01f9ef8` | ACMM evaluation: report "GitHub did not answer" as unknown (#32) | Upstream candidate |
 | `f29a791` | `governor.acmm.repo_roots`: probe a configured sub-root (#35) | Upstream candidate |
 | `710064d`, `03782ee`, `1ca0af5`, `7c3be5a` | Escalation fixes: idempotent needs-human, ignore dependency bots, hold repo-wide CI failures (#51), require a human shared-CI control (#156) | Upstream candidate |
 | `500465f` | Positive-CI merge gate: absent check runs are not passing (#96) | Upstream candidate (ported from upstream's fix) |
 | `3ce31fd`, `dc8dac3`, `c177ff4`, `277f9ed`, `96da39e`, `373a39a` | Security fixes: protect API proxy event logs (#75), no `NODE_TLS_REJECT_UNAUTHORIZED=0` in the snapshot builder (#259), no `eval` of `HIVE_PRE_AGENT_HOOK` (#260), npm audit fixes (#130, #270, #269) | Upstream candidate. None of it runs on the fleet, which runs `tuna/v6` (below); `dc8dac3` and `c177ff4` do not apply cleanly to `tuna/v6` (see [#69](https://github.com/tuna-os/hive/issues/69)) |
-| `c274c5b`, `9fa426f`, `66589be`, `a5d821c` | Go 1.26.11 build with pinned deps (#201); flaky-test timeout widening (#104, #274, #280) | Upstream candidate |
+| `c274c5b`, `9fa426f`, `66589be`, `a5d821c` | Go 1.26.11 build with pinned deps (#201), later Go 1.26.12 (#252); flaky-test timeout widening (#104, #274, #280) | Upstream candidate |
 | `4664f33`, `654dd71`, `0821731`, `ed726ae` | Muse Code (`muse`) contributor backend and follow-up fixes (#48, #50, #52, #53), about 530 lines | **Feature exception**: awaiting upstreaming |
 | `1a1aef9` | `github-copilot` as a first-class rotation backend (#14), about 600 lines; `93e94ac` adds its token-resolution tests | **Feature exception**: awaiting upstreaming |
 | `39984b0`, `a8e32f0` | Opt-in dependency-aware change-set planner (#221); typed issue and release artifacts verified as non-code handoffs (#220) | **Feature exception**: awaiting upstreaming |
@@ -54,6 +54,9 @@ moves to `tuna/v6` or upstream, and is not extended here).
 | `aff6235`, `1b20eb5`, `48b263d`, `469f7f7`, `dbc7aa7`, `e1dae3e`, `d92a453` | Agent onboarding files (#34), root `tests/` runner (#254), e2e smoke test (#255), contract tests for `bin/` scripts, kick-outcome-tracker tests | Upstream candidate |
 | `b63270e`, `f55270163` | TunaOS Hive Constellation hub-front assets; embedded SaaS dashboard asset (#159) | Fork-only (branding); #159 is an upstream candidate |
 | `77b0c5d`, `5a5394780`, `14aa61a`, `b34178c`, `f6d9289` to `c748786`, `fa6506b`, `d286e63`, `fe426bd` and other docs commits | Fork scope, personas, observability notes, fleet records, Tuna OS examples, deployment roles, contribute-page text (#1, #13, #45, #79, #164 to #173, #177, #213, #217, #251, #277, #278, #305) | Fork-only docs, except #45, #251, #277 and #278, which are upstream candidates |
+| `e341848ca` | Self-reconcile `Unknown` convergence ops instead of latching retries (#285) | Upstream candidate |
+| `7af7b31ad`, `4f0def1e7`, `06ee0c052` | CI: `timeout-minutes` on hive workflow jobs, plus Go 1.26.12, pinned deps and CI Go pins (#252); golangci-lint Go version from `src/go.mod` (#276); one fast PR lane for `v2-tests`, full shards on schedule and push (#312) | Fork-only CI; the timeouts, Go bump and golangci-lint version are upstream candidates |
+| `f5de154ea`, `d89093d1b`, `db4102c44`, `e99f963a0`, `23b2771cd`, `f8e3ec27f` | Docs: `revert_sheriff` ignored on upstream v6.80.0 (#313), Hive coexistence for non-Hive agents (#316), podman setup output (#301), hold-PR review runbook (#304), fork contributing guide (#302), Node.js proxy and dashboard commands (#303) | Fork-only docs, except #303, which is an upstream candidate |
 
 None of the upstream candidates has an upstream pull request recorded yet; that
 work is tracked in [#2](https://github.com/tuna-os/hive/issues/2).
@@ -65,6 +68,7 @@ Drift measurements:
 | 2026-09-02 | n/a | 301 | before sync #9 |
 | 2026-09-24 | 37 | 1,273 | 19 days after sync #30 |
 | 2026-12-09 | 96 | 1,278 | upstream froze `v4` on 2026-10-05, so behind barely moves |
+| 2026-12-12 | 106 | 1,278 | ten commits since 2026-12-09; behind unchanged |
 
 Regenerate this table with `git log --oneline --no-merges hivecommons/v4..v4`.
 
