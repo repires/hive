@@ -13,18 +13,9 @@ import (
 	"syscall"
 )
 
-// agentStateDir is the directory holding the per-agent runtime state files:
-// .hive-mode-<name> / .hive-caps-<name> (the enforcement files gh-wrapper.sh
-// and the proxy read) and .hive-bootstrap-<name>.txt (the goose bootstrap
-// prompt, cat'ed by a launch command built from this same value, so writer and
-// reader can never disagree).
-//
-// A var (not const) as a TEST SEAM, matching the
-// ModeFileGlob/CapsFileGlob/SharedRepoParent convention: a test suite running
-// on a host that also runs a live hive must never write the live enforcement
-// files under /tmp — rewriting /tmp/.hive-mode-<agent> from a test would
-// change a REAL agent's GitHub enforcement mode (#4737/#4738). TestMain points
-// this at the per-run temp tree. Production value is unchanged.
+// agentStateDir holds per-agent runtime state files (.hive-mode-<name>,
+// .hive-caps-<name>, .hive-bootstrap-<name>.txt). A var as a TEST SEAM:
+// tests must never write live enforcement files under /tmp (#4737/#4738).
 var agentStateDir = "/tmp"
 
 const (
@@ -109,13 +100,14 @@ func (m *Manager) setupCodexHome(agent *AgentProcess) {
 	} else if err := writeFileAsUser(agentUser, configPath, codexConfigSeed(nil, agent.Config.CLIMemory.AutoMemoryEnabled())); err != nil {
 		m.logger.Warn("failed to seed codex config", "agent", agent.Name, "dir", dir, "error", err)
 	}
-	// Bridge auth: symlink the per-agent auth.json to the shared login file so a
-	// single sign-in propagates to all agents. `ln -sfn` is idempotent and
-	// overwrites a stale regular-file auth.json left by an earlier codex version.
-	// The symlink target need not exist yet (a later `codex login` creates it).
+	// Bridge auth to the shared login; a regular file is kept (#20002, codex_auth_link.go).
 	authLink := filepath.Join(dir, "auth.json")
-	if err := suExec(agentUser, "ln", "-sfn", codexSharedAuthFile, authLink).Run(); err != nil {
+	kept, err := linkCodexAuth(codexAuthLinkCommand(agentUser, codexSharedAuthFile, authLink))
+	switch {
+	case err != nil:
 		m.logger.Warn("failed to link codex auth", "agent", agent.Name, "link", authLink, "error", err)
+	case kept:
+		m.logger.Warn("kept a regular codex auth.json instead of replacing it with the shared login link; it may hold a login made in this agent's terminal after a logout, so other agents will not see it until it is moved into the shared file", "agent", agent.Name, "path", authLink, "shared", codexSharedAuthFile)
 	}
 }
 

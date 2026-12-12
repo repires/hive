@@ -88,7 +88,7 @@ func IsGitHubHost(host string) bool {
 // the "should I inspect this?" test; see NeedsInspection.
 func NeedsMITM(host string) bool {
 	host = canonicalHost(host)
-	return host == "api.github.com" || IsLinearHost(host)
+	return host == "api.github.com" || IsLinearHost(host) || IsForgeHost(host)
 }
 
 // NeedsInspection reports whether the proxy must terminate TLS for this host to
@@ -101,7 +101,7 @@ func NeedsMITM(host string) bool {
 // would still have been tunneled by the IsGitHubHost guard above it. Call sites
 // ask this instead, so a host added to NeedsMITM is actually inspected.
 func NeedsInspection(host string) bool {
-	return (IsGitHubHost(host) || IsLinearHost(host)) && NeedsMITM(host)
+	return (IsGitHubHost(host) || IsLinearHost(host) || IsForgeHost(host)) && NeedsMITM(host)
 }
 
 // copilotAPIHostSuffix matches the GitHub Copilot completion API hosts. The
@@ -531,10 +531,10 @@ func repoAutoMergeOffReason(repo string) string {
 //   - Independent of ACMM mode. Scope is roster membership, not autonomy: a
 //     MERGE-mode agent is refused on a repo it does not serve exactly as firmly
 //     as an ADVISORY one, which is why this is not another row in the mode table.
-//   - Same repo extraction as RepoFilterAllowed, and the same blind spot: a path
-//     with no repo in it (notably POST /graphql, whose target repo is in the
-//     body) is not matched. GraphQL writes stay gated by mode; closing that seam
-//     is a separate change and is called out in the docs rather than half-done.
+//   - Path-based extraction, as in RepoFilterAllowed. The GraphQL request arm
+//     separately resolves mutation targets from arguments and cached node IDs,
+//     then calls this same check with a synthetic /repos/{owner}/{name} path.
+//     Queries and unresolved mutations do not reach this scope check.
 //
 // serves is a live predicate rather than a snapshot so a scope edited in the
 // dashboard is in force on the very next request, with nothing to re-wire. Nil,

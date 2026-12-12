@@ -14,14 +14,23 @@
 // in a per-contributor FIFO ordered by PR age (oldest first), with a human
 // changes_requested outranking CI-red. Overflow that waits past its grace is
 // handed back to the hive (Overflow) instead of interrupting the human.
+//
+// CI pressure (hivecommons/hive#22651): while an item's repo is saturated in
+// enforce mode, the queue head is the item closest to merge (see
+// pkg/cipressure) rather than the oldest, and items not admitted are parked
+// in place until the level drops or the age boost admits them.
 package fixqueue
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hivecommons/hive/pkg/cipressure"
 )
 
 // Mode is how a dispatched fix reaches the contributor.
@@ -82,6 +91,9 @@ type Item struct {
 	RerouteFrom   string
 	RerouteBy     string
 	RerouteReason string
+	// Closeness is how close the PR is to merging; it orders and admits the
+	// item while its repo's CI is saturated (#22651).
+	Closeness cipressure.Closeness
 }
 
 // Rerouted reports whether the item is another author's PR rerouted here.
@@ -156,6 +168,7 @@ const (
 	ReasonRelayFailed       = "relay-failed"
 	ReasonRelayNotFree      = "relay-not-free"
 	ReasonRelayNeverReplied = "relay-never-reported"
+	ReasonRelayDeclined     = "relay-declined"
 	ReasonOverflow          = "overflow-grace-elapsed"
 	// ReasonUnspecified marks a removal through the plain Remove, whose
 	// caller gave no cause.
@@ -169,6 +182,9 @@ type Status struct {
 	Slots    int      `json:"slots"`
 	Mode     string   `json:"mode"`
 	Pending  []string `json:"pending,omitempty"`
+	// Parked lists the queued items held back because their repo's CI is
+	// saturated (#22651); they are dispatched once the level drops.
+	Parked []string `json:"parked,omitempty"`
 	// FocusUntil is set in preempt mode while the contributor's resumed
 	// primary task is protected from a second interruption.
 	FocusUntil *time.Time `json:"focus_until,omitempty"`
@@ -180,6 +196,21 @@ type Options struct {
 	// task must run after resuming before it may be preempted again.
 	MinFocusWindow time.Duration
 	Now            func() time.Time
+	// Epoch is folded into every dispatch ID this scheduler hands out. A hub
+	// restart builds a new scheduler whose per-contributor sequence starts
+	// again at zero while a relay may still hold a fix it was handed before
+	// the restart; without the epoch the first new dispatch reuses that ID
+	// for a different PR (hivecommons/hive#22175). Empty means a fresh
+	// random epoch, so two schedulers never share an ID space.
+	Epoch string
+	// Pressure is the CI pressure gate consulted on every dispatch; nil
+	// means cipressure.Default.
+	Pressure *cipressure.Gate
+	// Closeness fills an enqueued item's Closeness from the caller's
+	// published facts (#22651); nil leaves the caller's value alone, which
+	// reads as the rest tier. The scheduler never reports the facts itself,
+	// so it stays free of I/O.
+	Closeness func(repo string, number int) cipressure.Closeness
 }
 
 // DefaultMinFocusWindow is contribute.min_focus_window's default.
@@ -221,7 +252,31 @@ func New(opts Options) *Scheduler {
 	if opts.MinFocusWindow <= 0 {
 		opts.MinFocusWindow = DefaultMinFocusWindow
 	}
+	if opts.Epoch = strings.TrimSpace(opts.Epoch); opts.Epoch == "" {
+		opts.Epoch = newEpoch(opts.Now)
+	}
+	if opts.Pressure == nil {
+		opts.Pressure = cipressure.Default
+	}
 	return &Scheduler{opts: opts, by: map[string]*contributor{}}
+}
+
+// newEpoch returns a short random scheduler epoch. Should the system's
+// random source fail, the clock still separates one hub process from the
+// next.
+func newEpoch(now func() time.Time) string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return strconv.FormatInt(now().UnixNano(), 36)
+}
+
+// Epoch is the scheduler's dispatch-ID epoch (see Options.Epoch).
+func (s *Scheduler) Epoch() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.opts.Epoch
 }
 
 // SetLogger installs the enqueue/dequeue hook.
@@ -258,6 +313,9 @@ func (s *Scheduler) Enqueue(user string, it Item) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.get(user)
+	if s.opts.Closeness != nil {
+		it.Closeness = s.opts.Closeness(it.Repo, it.Number)
+	}
 	key := it.Key()
 	for _, d := range c.inflight {
 		if old, ok := d.items[key]; ok {
@@ -414,6 +472,38 @@ func (s *Scheduler) Release(user, id string) []Item {
 	return s.unwind(user, id, 0, false, false, "release", ReasonRelayNeverReplied)
 }
 
+// Drop settles an in-flight dispatch the relay declined before starting it
+// (task_declined, hivecommons/hive#22629) and leaves its items out of the
+// queue: a decline such as out_of_contributor_scope says the work does not
+// belong on this contributor, so putting it back would hand it straight to the
+// same relay again. No attempt is counted and no focus window is started.
+// The PR's stage engine re-nudges it if it still needs a fix, which can reach
+// the same relay again (Drop records no per-relay decline). It returns the
+// dropped items; nil when id is not in flight.
+func (s *Scheduler) Drop(user, id string) []Item {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.by[norm(user)]
+	if !ok {
+		return nil
+	}
+	for i, d := range c.inflight {
+		if d.id != id {
+			continue
+		}
+		c.inflight = append(c.inflight[:i], c.inflight[i+1:]...)
+		if d.mode == ModePreempt {
+			// The primary was never parked: no focus window.
+			c.preempted = false
+		}
+		out := d.public()
+		out.Reason = ReasonRelayDeclined
+		s.log("drop", user, out, len(c.queue))
+		return out.Items
+	}
+	return nil
+}
+
 func (s *Scheduler) unwind(user, id string, backoff time.Duration, countAttempt, backOff bool, event, reason string) []Item {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -463,16 +553,59 @@ func (s *Scheduler) Dispatch(user string, cap Capacity) *Dispatch {
 	return s.pop(user, c, cap.Mode())
 }
 
+// headLocked returns the index of the item the next dispatch hands out.
+// Without CI pressure that is the queue head. Items whose repo is saturated
+// compete by closeness to merge (age-boosted from EnqueuedAt); a parked item
+// is skipped, and items of unsaturated repos keep their queue order ahead of
+// any admitted pressured item. ok is false when every item is parked.
+func (s *Scheduler) headLocked(c *contributor) (idx int, ok bool) {
+	now, boost := s.opts.Now(), s.opts.Pressure.AgeBoost()
+	best, bestTier := -1, cipressure.Tier(-1)
+	for i, q := range c.queue {
+		tier := cipressure.Tier(-1) // unsaturated: ahead of every tier
+		if s.opts.Pressure.Saturated(q.Repo) {
+			if s.parkedItemLocked(q) {
+				continue
+			}
+			tier = cipressure.Effective(q.Closeness, now.Sub(q.EnqueuedAt), boost)
+		}
+		if best < 0 || tier < bestTier {
+			best, bestTier = i, tier
+		}
+	}
+	return best, best >= 0
+}
+
+// parkedItemLocked reports whether q is held back under CI pressure: its
+// repo is saturated and q is not admitted. A parked item is never handed
+// out, neither as the dispatch head nor coalesced into another's task.
+func (s *Scheduler) parkedItemLocked(q Item) bool {
+	return s.opts.Pressure.Saturated(q.Repo) &&
+		!cipressure.Admitted(q.Closeness, s.opts.Now().Sub(q.EnqueuedAt), s.opts.Pressure.AgeBoost())
+}
+
+// parkedLocked lists the keys headLocked skips as parked.
+func (s *Scheduler) parkedLocked(c *contributor) []string {
+	var out []string
+	for _, q := range c.queue {
+		if s.parkedItemLocked(q) {
+			out = append(out, q.Key())
+		}
+	}
+	return out
+}
+
 // dispatchableLocked holds the guards of Dispatch (boundary=false) and
 // DispatchAtBoundary (boundary=true).
 func (s *Scheduler) dispatchableLocked(c *contributor, cap Capacity, boundary bool) bool {
-	if len(c.queue) == 0 {
+	h, ok := s.headLocked(c)
+	if !ok {
 		return false
 	}
 	if boundary {
 		return len(c.inflight) < cap.BoundarySlots()
 	}
-	if len(c.inflight) >= cap.Slots() || s.opts.Now().Before(c.queue[0].NotBefore) {
+	if len(c.inflight) >= cap.Slots() || s.opts.Now().Before(c.queue[h].NotBefore) {
 		return false
 	}
 	return cap.Mode() != ModePreempt || (!c.preempted && !s.opts.Now().Before(c.focusUntil))
@@ -489,10 +622,11 @@ func (s *Scheduler) Next(user string, cap Capacity, boundary bool) []Item {
 	if !ok || !s.dispatchableLocked(c, cap, boundary) {
 		return nil
 	}
-	head := c.queue[0]
+	h, _ := s.headLocked(c)
+	head := c.queue[h]
 	out := []Item{head}
-	for _, q := range c.queue[1:] {
-		if coalesces(head, q) {
+	for i, q := range c.queue {
+		if i != h && coalesces(head, q) && !s.parkedItemLocked(q) {
 			out = append(out, q)
 		}
 	}
@@ -520,13 +654,34 @@ func (s *Scheduler) DispatchAtBoundary(user string, cap Capacity) *Dispatch {
 	return s.pop(user, c, ModeBoundary)
 }
 
-// pop takes the queue head plus every queued item sharing its cause.
+// BackingOff reports whether user's dispatch head (see headLocked) is still
+// waiting out the backoff of a failed or returned dispatch (Item.NotBefore).
+// DispatchAtBoundary ignores the backoff, since a relay that asked for work
+// is free to take it; a caller that pushes a fix to an idle relay that did
+// not ask checks it first, as Dispatch does (hivecommons/hive#22732).
+func (s *Scheduler) BackingOff(user string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.by[norm(user)]
+	if !ok {
+		return false
+	}
+	h, ok := s.headLocked(c)
+	return ok && s.opts.Now().Before(c.queue[h].NotBefore)
+}
+
+// pop takes the dispatch head (see headLocked) plus every queued item
+// sharing its cause that is not parked.
 func (s *Scheduler) pop(user string, c *contributor, mode Mode) *Dispatch {
-	head := c.queue[0]
+	h, _ := s.headLocked(c)
+	head := c.queue[h]
 	d := &dispatch{mode: mode, items: map[string]Item{head.Key(): head}, at: s.opts.Now()}
 	rest := c.queue[:0:0]
-	for _, q := range c.queue[1:] {
-		if coalesces(head, q) {
+	for i, q := range c.queue {
+		if i == h {
+			continue
+		}
+		if coalesces(head, q) && !s.parkedItemLocked(q) {
 			d.items[q.Key()] = q
 			continue
 		}
@@ -534,7 +689,7 @@ func (s *Scheduler) pop(user string, c *contributor, mode Mode) *Dispatch {
 	}
 	c.queue = rest
 	c.seq++
-	d.id = "fix-" + norm(user) + "-" + strconv.Itoa(c.seq)
+	d.id = "fix-" + norm(user) + "-" + s.opts.Epoch + "-" + strconv.Itoa(c.seq)
 	if mode == ModePreempt {
 		c.preempted = true
 	}
@@ -601,6 +756,7 @@ func (s *Scheduler) Status(user string, cap Capacity) Status {
 	for _, q := range c.queue {
 		st.Pending = append(st.Pending, q.Key())
 	}
+	st.Parked = s.parkedLocked(c)
 	for _, d := range c.inflight {
 		st.InFlight += len(d.items)
 	}

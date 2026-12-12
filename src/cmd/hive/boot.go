@@ -11,6 +11,7 @@ import (
 	"github.com/hivecommons/hive/crux"
 	"github.com/hivecommons/hive/crux/proxy"
 	cruxruntime "github.com/hivecommons/hive/crux/runtime"
+	"github.com/hivecommons/hive/crux/sessiontaint"
 	"github.com/hivecommons/hive/crux/toolapprove"
 	"github.com/hivecommons/hive/crux/trajectory"
 	"github.com/hivecommons/hive/crux/watchdog"
@@ -23,6 +24,7 @@ import (
 	"github.com/hivecommons/hive/pkg/dashboard"
 	"github.com/hivecommons/hive/pkg/dashboard/collect"
 	"github.com/hivecommons/hive/pkg/dashchat"
+	"github.com/hivecommons/hive/pkg/datajanitor"
 	"github.com/hivecommons/hive/pkg/defsrc"
 	"github.com/hivecommons/hive/pkg/effects"
 	"github.com/hivecommons/hive/pkg/forgestate"
@@ -31,10 +33,12 @@ import (
 	"github.com/hivecommons/hive/pkg/governor"
 	"github.com/hivecommons/hive/pkg/hub/spoke"
 	"github.com/hivecommons/hive/pkg/inbox"
+	"github.com/hivecommons/hive/pkg/issuewriting"
 	"github.com/hivecommons/hive/pkg/knowledge"
 	"github.com/hivecommons/hive/pkg/knowledge/connector"
 	"github.com/hivecommons/hive/pkg/mailallow"
 	"github.com/hivecommons/hive/pkg/meetings"
+	"github.com/hivecommons/hive/pkg/meetings/betty"
 	"github.com/hivecommons/hive/pkg/meetings/live"
 	"github.com/hivecommons/hive/pkg/meetings/schedule"
 	"github.com/hivecommons/hive/pkg/mention"
@@ -54,6 +58,7 @@ import (
 	"github.com/hivecommons/hive/pkg/search"
 	"github.com/hivecommons/hive/pkg/snapshot"
 	"github.com/hivecommons/hive/pkg/startrec"
+	"github.com/hivecommons/hive/pkg/taskworkflow"
 	"github.com/hivecommons/hive/pkg/tokens"
 	"github.com/hivecommons/hive/pkg/writeback"
 )
@@ -112,8 +117,17 @@ type boot struct {
 	// tests replace them.
 	configSaveSeq func() uint64
 	saveConfig    func() error
+	// loadConfigForReload reads the config from disk for a reload the
+	// persist path runs itself (hivecommons/hive#19561); nil means
+	// config.LoadWithDashboardOverlay(configPath). Tests replace it.
+	loadConfigForReload func() (*config.Config, error)
 	// sweepConfig is an immutable copy published outside long-running eval IO.
 	sweepConfig atomic.Pointer[config.Config]
+	// sweepConfigStale is set when a config save asks for sweepConfig to be
+	// republished, and cleared by publishSweepConfig. A save made while
+	// another goroutine holds cfgReloadMu leaves it set for that holder to
+	// publish at its next safe point (requestSweepConfigPublish).
+	sweepConfigStale atomic.Bool
 
 	// ghClientLive is the GitHub client provider that long-lived consumers
 	// (collectors, the scheduler's triage commenter) read on every use, and
@@ -124,6 +138,11 @@ type boot struct {
 	// priorArtSearcher is the prior-art gate's Searcher, shared by the
 	// scheduler's park and the issue relay's filing verdict (#13879).
 	priorArtSearcher atomic.Pointer[priorart.Searcher]
+	// issueWriting is the issues.write_for_floor_tier resolver, shared by
+	// the scheduler's filing kicks and the issue relay
+	// (issue_writing_wire.go), so both see the same contributor model list.
+	issueWriting     *issuewriting.Resolver
+	issueWritingOnce sync.Once
 	// searchIndexer is the portfolio search indexer once started
 	// (search.enabled); the prior-art gate's search source reads its
 	// backend through it (#14639).
@@ -158,23 +177,31 @@ type boot struct {
 	// userSessions is the one Sessions runtime behind /api/sessions; the
 	// dashboard dependencies are rebuilt, the runtime (and its workspace
 	// lock) is not. See userSessionRuntime.
-	userSessions                  *cruxruntime.UserSessions
-	ciFailureKicker               *ciFailureKicker
-	gov                           *governor.Governor
-	sched                         *scheduler.Scheduler
-	notifier                      *notify.Notifier
-	repoTargetMisconfigured       func() bool
-	repoTargetIssueMessage        func() string
-	advisoryIssues                map[string]int
-	advisoryStore                 *advisory.Store
-	agentMgr                      hostedRuntime
-	approvalDesk                  *toolapprove.Desk
-	approvalInbox                 *toolapprove.Inbox
-	dashChat                      *dashchat.Bot
-	issueClaims                   *claims.Ledger
-	dashSrv                       *dashboard.Server
+	userSessions            *cruxruntime.UserSessions
+	ciFailureKicker         *ciFailureKicker
+	gov                     *governor.Governor
+	sched                   *scheduler.Scheduler
+	notifier                *notify.Notifier
+	repoTargetMisconfigured func() bool
+	repoTargetIssueMessage  func() string
+	advisoryIssues          map[string]int
+	advisoryStore           *advisory.Store
+	agentMgr                hostedRuntime
+	approvalDesk            *toolapprove.Desk
+	approvalInbox           *toolapprove.Inbox
+	dashChat                *dashchat.Bot
+	issueClaims             *claims.Ledger
+	dashSrv                 *dashboard.Server
+	// agentActivityCh receives activity-driven agent-status broadcast requests
+	// (hivecommons/hive#22386). Buffered to avoid blocking the GitHub relay.
+	agentActivityCh chan struct{}
+	dataJanitor             *datajanitor.Janitor // set by wireDataJanitor; nil until bootCollectors
+	// taskEngine is nil unless workflow.tasks.enabled; it is published to the sandbox relay after the runner starts.
+	taskEngine                    atomic.Pointer[taskworkflow.Engine]
 	writeback                     *writeback.Gate
 	writebackOnce                 sync.Once
+	sessionTaintOnce              sync.Once
+	sessionTaint                  *sessiontaint.Observer
 	beadStores                    map[string]*beads.Store
 	beadStoreLoadFailures         int
 	tokenCollector                *tokens.Collector
@@ -194,6 +221,7 @@ type boot struct {
 	wd                            *watchdog.Reconciler
 	onDemandFromPack              map[string]bool
 	mentionWebhook                http.Handler
+	mentionEvents                 atomic.Pointer[mention.WebhookReceiver]
 	mentionStore                  *mention.Store
 	mentionPollerCancel           context.CancelFunc
 	refreshDashboard              func()
@@ -213,7 +241,6 @@ type boot struct {
 	ownerForHeartbeat             func() string
 	dashboardURLForHeartbeat      func() string
 	dashboardDependencies         func() *dashboard.Dependencies
-	wireSessionPrune              func()
 
 	// bootGitHub
 	appAuthFailure string
@@ -290,8 +317,9 @@ type boot struct {
 	// inferenceSink is the one per-agent inference usage ledger; the proxy
 	// records into it in-process and the hive callback's usage capability
 	// records into it for a sidecar runtime (#14138 stage 4).
-	inferenceSink   *tokens.InferenceSink
-	inferenceSinkMu sync.Mutex
+	inferenceSink     *tokens.InferenceSink
+	inferenceSinkMu   sync.Mutex
+	inferenceActivity func() map[string]time.Time
 
 	// bootHeartbeat
 	reporterName     string
@@ -368,10 +396,18 @@ type boot struct {
 	// opened. The customers sweep reads proven emails from it (#18742).
 	mailAllow *mailallow.Store
 	// customers is the people store behind the Customers section
-	// (hivecommons/hive#18742); nil when customers are off.
-	customers *customersDashboard
+	// (hivecommons/hive#18742); nil when customers are off. Atomic because
+	// a colony.db another process held at boot is attached later, from a
+	// background retry (#22690), while the sweeps read it.
+	customers atomic.Pointer[customersDashboard]
+	// customersEnricher holds the colony providers across enrichment
+	// passes (customers.enrichment); built on first use.
+	customersEnricher *customersEnricher
 	// meetingsLive is the Spektacular live loop (hivecommons/hive#18291).
 	meetingsLive *live.Runner
+	// meetingsGaps is the unanswered-question gap store, shared by the
+	// persona and the dashboard panel (meetings.persona.gaps).
+	meetingsGaps *betty.GapStore
 	// meetingsInboxSrc lists ended meetings in the inbox (#18293).
 	meetingsInboxSrc inbox.Source
 }

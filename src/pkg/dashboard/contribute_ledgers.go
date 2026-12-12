@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/hivecommons/hive/pkg/decisionpolicy"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/worksource"
 )
@@ -252,8 +253,11 @@ type noWorkVerdictRecord struct {
 	EvidencePR            int       `json:"evidence_pr,omitempty"`
 	EvidenceCommit        string    `json:"evidence_commit,omitempty"`
 	AlreadyDoneUnverified bool      `json:"already_done_unverified,omitempty"`
+	AwaitsNextRun         bool      `json:"awaits_next_run,omitempty"`
+	CitedMergedAt         time.Time `json:"cited_merged_at,omitempty"`
 	Blocked               bool      `json:"blocked,omitempty"`
 	WrongBase             bool      `json:"wrong_base,omitempty"`
+	OwnerAction           bool      `json:"owner_action,omitempty"`
 	TargetBranch          string    `json:"target_branch,omitempty"`
 }
 
@@ -562,6 +566,29 @@ func issueUpdatedAtFromMap(issue map[string]any) time.Time {
 	return t
 }
 
+// issueAuthorTrustedFromMap reads the enumerated issue's author_trusted
+// (github.Issue.AuthorTrusted). Absent or malformed reads as false: an
+// unknown author is not trusted, so the reporter-trust awaiting label keeps
+// withholding the issue.
+func issueAuthorTrustedFromMap(issue map[string]any) bool {
+	trusted, _ := issue["author_trusted"].(bool)
+	return trusted
+}
+
+// issueCreatedAtFromMap reads the enumerated issue's creation time, zero when
+// absent or malformed.
+func issueCreatedAtFromMap(issue map[string]any) time.Time {
+	s, _ := issue["created_at"].(string)
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
 // failedTaskRecord is the on-disk shape of one failed-task entry (#2435). It
 // preserves the last-failure time and the running consecutive-failure count so a
 // hub restart does not reset a quarantine — otherwise a bounce would re-admit a
@@ -786,19 +813,40 @@ func (h *ContributeWSHub) markTaskCompletedVerdict(repo string, number int, prUR
 // credential (projectbluefin/utah-packages#1175: labelled at 11:49:55, the
 // "not labelled" comment at 11:50:11, the label left on). The hub takes off a
 // label the hive added since dispatchedAt; one a person added stays.
+//
+// When GitHub fails the removal or the comment, the label would otherwise
+// stay for good: it withholds the issue from offers and kicks, so no second
+// verdict ever comes to try again. The failed part is queued, after the hold
+// it belongs to is booked, as a pending cleanup that a later pass retries
+// (contribute_already_done_cleanup.go). A part GitHub refuses for good (403,
+// 404, 410, 422) is logged as given up instead.
 func (h *ContributeWSHub) markAlreadyDoneUnverified(repo string, number int, reporter, reason string, evidence *VerdictEvidence, dispatchedAt time.Time) {
 	if h == nil || repo == "" || number <= 0 {
 		return
 	}
 	reason = truncateReasonBytes(reason)
 	hold := h.configuredAlreadyDoneUnverifiedHold()
+	cleanup := unverifiedAlreadyDoneCleanup{
+		Repo:         repo,
+		Number:       number,
+		DispatchedAt: dispatchedAt,
+		Reporter:     reporter,
+		HoldHours:    hold.Hours(),
+	}
 	// The label removal and the comment go out before the hold is booked so
 	// the hive's own activity does not count as newer issue activity that
 	// lifts the hold.
-	h.removeUnverifiedAlreadyDoneLabel(repo, number, dispatchedAt)
-	if err := h.noteAlreadyDoneUnverified(context.Background(), repo, number, reporter, hold); err != nil && h.logger != nil && err != ghpkg.ErrNoGitHubClient {
-		h.logger.Warn("[contribute-ws] unverified already-done verdict comment failed",
-			"repo", repo, "number", number, "error", err.Error())
+	labelCtx := context.Background()
+	if h.server != nil && h.server.deps != nil && h.server.deps.Ctx != nil {
+		labelCtx = h.server.deps.Ctx
+	}
+	labelCtx, cancel := context.WithTimeout(labelCtx, verdictSettleTimeout)
+	if _, err := h.removeUnverifiedAlreadyDoneLabel(labelCtx, repo, number, dispatchedAt); err != nil {
+		cleanup.Label = h.unverifiedAlreadyDoneRetryable(repo, number, unverifiedAlreadyDonePartLabel, 0, err)
+	}
+	cancel()
+	if _, err := h.noteAlreadyDoneUnverified(context.Background(), repo, number, reporter, hold); err != nil && err != ghpkg.ErrNoGitHubClient {
+		cleanup.Comment = h.unverifiedAlreadyDoneRetryable(repo, number, unverifiedAlreadyDonePartComment, 0, err)
 	}
 	rec := noWorkVerdictRecord{
 		RecordedAt:            time.Now(),
@@ -817,6 +865,13 @@ func (h *ContributeWSHub) markAlreadyDoneUnverified(repo string, number int, rep
 	h.noWorkVerdicts[key] = rec
 	h.completedMu.Unlock()
 	h.saveNoWorkVerdicts()
+	// After the hold: the retry pass posts a pending comment only while the
+	// hold it announces is on the books.
+	if cleanup.pending() {
+		h.queueUnverifiedAlreadyDoneCleanup(cleanup)
+	} else {
+		h.dropUnverifiedAlreadyDoneCleanup(repo, number)
+	}
 }
 
 func (h *ContributeWSHub) clearNoWorkVerdict(repo string, number int) {
@@ -923,13 +978,23 @@ func (h *ContributeWSHub) markTaskCompletedVerdictKeySignal(key string, prURL, v
 		// left alone: it exists to escalate, and this is already the ceiling.
 		cooldown = withPRCooldown
 		reason = truncateReasonBytes(reason)
+		// A one-shot owner write is re-nudged on a cadence rather than held
+		// for the full cooldown (#21368); a longer cooldown is never shortened
+		// past the nudge interval, a shorter one is left alone.
+		ownerAction := verdict == completionVerdictNeedsDecision && decisionpolicy.IsOwnerAction(reason)
+		if ownerAction {
+			if nudge := h.configuredOwnerActionNudge(); nudge < cooldown {
+				cooldown = nudge
+			}
+		}
 		h.noWorkVerdicts[key] = noWorkVerdictRecord{
 			RecordedAt:    time.Now(),
-			SuppressHours: withPRCooldown.Hours(),
+			SuppressHours: cooldown.Hours(),
 			Reporter:      reporter,
 			Reason:        reason,
 			Blocked:       verdict == completionVerdictBlocked,
 			NeedsDecision: verdict == completionVerdictNeedsDecision,
+			OwnerAction:   ownerAction,
 		}
 		verdictLedgerDirty = true
 	} else {
@@ -950,6 +1015,7 @@ func (h *ContributeWSHub) markTaskCompletedVerdictKeySignal(key string, prURL, v
 				SuppressHours: withPRCooldown.Hours(),
 				Reporter:      reporter,
 				Reason:        reason,
+				AwaitsNextRun: ghpkg.AwaitsNextGreenRun(reason),
 			}
 			verdictLedgerDirty = true
 		}
@@ -999,5 +1065,47 @@ func (h *ContributeWSHub) markTaskCompletedVerdictKeySignal(key string, prURL, v
 	}
 	if failureCleared {
 		h.saveFailedTasks()
+	}
+}
+
+// releaseIdleCompletionKey books a no-PR idle completion as a release of the
+// item, not a completion. The task_complete handler calls it in place of
+// markTaskCompletedVerdictKeySignal when the same report booked a push hold
+// for the reporting contributor, or arrived while that hold stood
+// (contribute_repo_push_hold.go): the agent's
+// work was lost to that contributor's fork, not to anything about the issue,
+// and the hold already keeps that contributor off the whole repository, so
+// the issue should be offered to others soon, not after the four-hour no-PR
+// cooldown.
+//
+// The item gets the release cooldown, the same stamp bookReleaseCooldownKey
+// books: failedTaskCooldownMinutes, no step toward quarantine. Of what
+// markTaskCompletedVerdictKeySignal books for a no-PR idle:
+//   - kept: the idle-completion record (bookIdleCompletionLocked), the reason
+//     the relay dropped the item. bookReleaseCooldownKey would drop it,
+//     because a release normally comes after the completion it replaces;
+//     here it is that completion's own reason, so it stays;
+//   - not booked: the completion cooldown (completedTasks and its duration
+//     and PR maps) and the no-PR streak, whose only use is to escalate the
+//     next completion cooldown;
+//   - left as it stands: the failure history. A completion with evidence
+//     clears it and a failure adds to it; a release does neither, as on the
+//     provider-quota path.
+//
+// An idle verdict books no no_work verdict and no claim, so nothing else is
+// skipped. Every other part of the task_complete settlement (run record,
+// profile counters, failure streak, quota hold) is the handler's and runs as
+// for any idle completion.
+func (h *ContributeWSHub) releaseIdleCompletionKey(key, reporter, reason, signal string) {
+	if key == "" {
+		return
+	}
+	h.completedMu.Lock()
+	h.failedTasks[key] = time.Now()
+	idleLedgerDirty := h.bookIdleCompletionLocked(key, "", completionVerdictIdle, reporter, reason, signal)
+	h.completedMu.Unlock()
+	h.saveFailedTasks()
+	if idleLedgerDirty {
+		h.saveIdleCompletions()
 	}
 }

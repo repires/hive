@@ -151,3 +151,81 @@ func TestSessionsAutostartDefaultOnAndEnvOverrides(t *testing.T) {
 		t.Error("unrecognised env value must fall back to config")
 	}
 }
+
+// Session publish (#21730) is off unless hive.yaml or HIVE_SESSIONS_PUBLISH
+// turns it on, so a hive that never sets the key keeps today's behaviour.
+func TestSessionsPublishDefaultOff(t *testing.T) {
+	t.Setenv(EnvSessionsPublish, "")
+	c := &Config{}
+	if c.SessionsPublishEnabled() || c.Dashboard.Sessions.PublishOrDefault() {
+		t.Error("publish must be off when dashboard.sessions.publish is unset")
+	}
+	var nilCfg *Config
+	if nilCfg.SessionsPublishEnabled() {
+		t.Error("nil config must keep the default (off)")
+	}
+}
+
+func TestSessionsPublishExplicitOn(t *testing.T) {
+	t.Setenv(EnvSessionsPublish, "")
+	c := &Config{}
+	c.Dashboard.Sessions.Publish = boolPtrSessions(true)
+	if !c.SessionsPublishEnabled() || !c.Dashboard.Sessions.PublishOrDefault() {
+		t.Error("explicit publish: true ignored")
+	}
+	t.Setenv(EnvSessionsPublish, "off")
+	if c.SessionsPublishEnabled() {
+		t.Error("env off did not override config true")
+	}
+	if !c.Dashboard.Sessions.PublishOrDefault() {
+		t.Error("PublishOrDefault must report the saved value, not the env")
+	}
+	t.Setenv(EnvSessionsPublish, "garbage")
+	if !c.SessionsPublishEnabled() {
+		t.Error("unrecognised env value must fall back to config")
+	}
+}
+
+// SessionsPublishSetting names what decided the effective value (#23355), so
+// Settings and the admin MCP never present an overridden saved value as live.
+func TestSessionsPublishSettingSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, env   string
+		saved       *bool
+		wantEnabled bool
+		wantSource  string
+	}{
+		{"unset", "", nil, false, SessionsPublishSourceDefault},
+		{"saved on", "", boolPtrSessions(true), true, SessionsPublishSourceConfig},
+		{"saved off", "", boolPtrSessions(false), false, SessionsPublishSourceConfig},
+		{"env off over saved on", "off", boolPtrSessions(true), false, SessionsPublishSourceEnv},
+		{"env on over unset", "true", nil, true, SessionsPublishSourceEnv},
+		{"unrecognised env falls back", "maybe", boolPtrSessions(true), true, SessionsPublishSourceConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvSessionsPublish, tc.env)
+			c := &Config{}
+			c.Dashboard.Sessions.Publish = tc.saved
+			enabled, source := c.SessionsPublishSetting()
+			if enabled != tc.wantEnabled || source != tc.wantSource {
+				t.Fatalf("SessionsPublishSetting() = %v, %q; want %v, %q", enabled, source, tc.wantEnabled, tc.wantSource)
+			}
+			if enabled != c.SessionsPublishEnabled() {
+				t.Fatal("SessionsPublishEnabled disagrees with SessionsPublishSetting")
+			}
+		})
+	}
+}
+
+func TestSessionsPublishExplicitOff(t *testing.T) {
+	t.Setenv(EnvSessionsPublish, "")
+	c := &Config{}
+	c.Dashboard.Sessions.Publish = boolPtrSessions(false)
+	if c.SessionsPublishEnabled() || c.Dashboard.Sessions.PublishOrDefault() {
+		t.Error("explicit publish: false ignored")
+	}
+	t.Setenv(EnvSessionsPublish, "1")
+	if !c.SessionsPublishEnabled() {
+		t.Error("env true did not override config false")
+	}
+}

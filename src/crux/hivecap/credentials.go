@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/hive/crux/agentmode"
 	"github.com/hivecommons/hive/crux/api/callback"
 	"github.com/hivecommons/hive/crux/config"
 )
@@ -84,14 +85,14 @@ func (w *AppTokenWriter) dir() string {
 // callback.ErrUnavailable; both leave the cache file untouched (a stale
 // token is better than none until it expires) and are returned so the
 // manager's condition reporting sees them.
-func (w *AppTokenWriter) WriteAgentToken(ctx context.Context, agentName, tier string, agentUID int) error {
+func (w *AppTokenWriter) WriteAgentToken(ctx context.Context, agentName string, tier agentmode.TokenTier, agentUID int) error {
 	if w == nil || w.caps == nil {
 		return errors.New("hivecap: no capabilities")
 	}
 	if w.injectOn != nil && w.injectOn() {
 		return fmt.Errorf("%w: agent %s", ErrProxyInjectionUnsupported, agentName)
 	}
-	resp, err := w.caps.MintToken(ctx, callback.MintTokenRequest{Agent: agentName, Tier: tier})
+	resp, err := w.caps.MintToken(ctx, callback.MintTokenRequest{Agent: agentName, Tier: string(tier)})
 	if err != nil {
 		return fmt.Errorf("minting scoped token for %s: %w", agentName, err)
 	}
@@ -103,15 +104,21 @@ func (w *AppTokenWriter) WriteAgentToken(ctx context.Context, agentName, tier st
 		return fmt.Errorf("creating agent token dir: %w", err)
 	}
 	cachePath := crux.AgentTokenCachePath(dir, agentName)
-	_, statErr := os.Stat(cachePath)
-	preCreated := statErr == nil
+	// Pre-created means the entrypoint's group-readable file, not just any
+	// file: one this writer created on an earlier write is 0600 and the agent
+	// still cannot read it.
+	existed, preCreated := false, false
+	if info, statErr := os.Stat(cachePath); statErr == nil {
+		existed = true
+		preCreated = crux.AgentTokenCachePreCreated(info)
+	}
 	f, err := os.OpenFile(cachePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, agentTokenCachePerms)
 	if err != nil {
 		return fmt.Errorf("opening agent token cache %s: %w", cachePath, err)
 	}
 	// Shared-UID mode has no private agent group; keep this owner-only even
 	// if a previous deployment pre-created a group-readable cache.
-	if agentUID == 0 && tier == crux.SharedUIDReadTokenTier {
+	if agentUID == 0 && tier == agentmode.TokenTierSharedUIDRead {
 		if err := f.Chmod(agentTokenCachePerms); err != nil {
 			_ = f.Close()
 			return fmt.Errorf("securing shared-UID token cache %s: %w", cachePath, err)
@@ -126,7 +133,7 @@ func (w *AppTokenWriter) WriteAgentToken(ctx context.Context, agentName, tier st
 	}
 	if !preCreated && agentUID > 0 {
 		w.logger().Warn("agent token cache was not pre-created by entrypoint — the agent CANNOT read it; ensure the sidecar's entrypoint created this file as dev:hive-<agent> 0640",
-			"agent", agentName, "uid", agentUID, "path", cachePath)
+			"agent", agentName, "uid", agentUID, "path", cachePath, "existing", existed)
 	}
 	w.logger().Info("per-agent token cached via hive callback", "agent", agentName, "tier", tier, "uid", agentUID, "pre_created", preCreated, "expires_at", resp.ExpiresAt)
 	return nil
@@ -156,13 +163,13 @@ func NewAgentMint(caps any, timeout time.Duration) AgentMint {
 func (m AgentMint) Enabled() bool { return m.caps != nil }
 
 // MintAgentToken asks hive for agentName's mint credential at tier.
-func (m AgentMint) MintAgentToken(agentName, tier string) (string, error) {
+func (m AgentMint) MintAgentToken(agentName string, tier agentmode.TokenTier) (string, error) {
 	if m.caps == nil {
 		return "", nil
 	}
 	ctx, cancel := background(m.timeout)
 	defer cancel()
-	resp, err := m.caps.MintAgentToken(ctx, callback.AgentMintRequest{Agent: agentName, Tier: tier})
+	resp, err := m.caps.MintAgentToken(ctx, callback.AgentMintRequest{Agent: agentName, Tier: string(tier)})
 	if errors.Is(err, callback.ErrNotConfigured) {
 		return "", nil
 	}

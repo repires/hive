@@ -44,16 +44,29 @@
     .oc-nav-label::after {
       content: ''; flex: 1; height: 1px; background: var(--border);
     }
+    /* Every sidebar entry reserves a leading gutter as wide as the reorder
+       grip plus the row gap. Reorderable entries (Dashboard group, agents)
+       draw their grip inside that gutter; entries without a grip (Collaborate,
+       Resources, Intelligence, Admin, Help, Filters) keep it empty, so all
+       groups line up at the same indent (#19282). */
+    :root {
+      --oc-nav-grip-w: 1.25rem;
+      --oc-nav-item-gap: var(--sp-3);
+      --oc-nav-item-pad-x: 12px;
+      --oc-nav-child-inset: calc(var(--oc-nav-grip-w) + var(--oc-nav-item-gap));
+    }
     .oc-nav-item {
-      display: flex; align-items: center; gap: var(--sp-3);
-      padding: 5px 12px; font-size: var(--fs-base); color: var(--muted);
+      display: flex; align-items: center; gap: var(--oc-nav-item-gap);
+      padding: 5px var(--oc-nav-item-pad-x) 5px calc(var(--oc-nav-item-pad-x) + var(--oc-nav-child-inset));
+      font-size: var(--fs-base); color: var(--muted);
       cursor: pointer; text-decoration: none; border-radius: var(--r);
       transition: background 0.15s, color 0.15s;
       margin: 1px 8px; position: relative;
       min-height: 28px; overflow: hidden;
     }
-    .oc-nav-drag-handle, .oc-nav-hide-toggle { width: 1.25rem; height: 1.25rem; min-width: 1.25rem; padding: var(--sp-0); margin: var(--sp-0); border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--muted); line-height: 1; cursor: grab; opacity: 0; display: inline-flex; align-items: center; justify-content: center; touch-action: none; }
+    .oc-nav-drag-handle, .oc-nav-hide-toggle { width: var(--oc-nav-grip-w); height: var(--oc-nav-grip-w); min-width: var(--oc-nav-grip-w); padding: var(--sp-0); margin: var(--sp-0); border: 1px solid transparent; border-radius: var(--r-sm); background: transparent; color: var(--muted); line-height: 1; cursor: grab; opacity: 0; display: inline-flex; align-items: center; justify-content: center; touch-action: none; }
     .oc-nav-hide-toggle { cursor: pointer; margin-left: auto; font-size: var(--fs-xs); }
+    .oc-nav-item > .oc-nav-drag-handle:first-child { margin-left: calc(-1 * var(--oc-nav-child-inset)); }
     .oc-nav-item:hover .oc-nav-drag-handle, .oc-nav-drag-handle:focus-visible, .oc-nav-drag-handle[aria-pressed="true"], .oc-nav-item:hover .oc-nav-hide-toggle, .oc-nav-hide-toggle:focus-visible, .oc-nav-hide-toggle[aria-pressed="true"] { opacity: 1; color: var(--text); border-color: var(--border); background: var(--surface-2); outline: none; }
     .oc-nav-drag-handle:active, .oc-nav-drag-handle[aria-pressed="true"] { cursor: grabbing; background: var(--surface); }
     .oc-nav-hide-toggle:hover { color: var(--amber); }
@@ -68,6 +81,22 @@
     /* The hover-revealed row actions (⚙/✕) take the right edge — fade the
        passive mode icon out so they never overlap it at any sidebar width. */
     .oc-nav-item:hover .oc-nav-mode { opacity: 0; }
+    /* Queue-effect category badge and filter chips (hivecommons/hive#22462). */
+    .oc-nav-qe { flex-shrink: 0; font-size: var(--fs-2xs); margin-left: var(--sp-1); transition: opacity 0.15s; }
+    .oc-nav-item:hover .oc-nav-qe { opacity: 0; }
+    .qe-produces { color: var(--yellow); }
+    .qe-resolves { color: var(--green); }
+    .qe-gates { color: var(--blue); }
+    .qe-paused, .qe-none { color: var(--muted); }
+    .oc-nav-item[hidden] { display: none; }
+    .oc-qe-chips { display: flex; flex-wrap: wrap; gap: var(--sp-1); padding: var(--sp-1) var(--sp-2); }
+    .oc-qe-chip { font-size: var(--fs-2xs); padding: var(--sp-0) var(--sp-2); border: 1px solid var(--border); border-radius: var(--r-pill); background: transparent; cursor: pointer; }
+    .oc-qe-chip.active { border-color: currentColor; background: var(--surface); }
+    .oc-qe-chip-count { color: var(--muted); }
+    .gov-agent-meta { font-size: var(--fs-xs); color: var(--muted); margin-left: var(--sp-2); }
+    .gov-agent-meta .gov-agent-qe.qe-produces { color: var(--yellow); }
+    .gov-agent-meta .gov-agent-qe.qe-resolves { color: var(--green); }
+    .gov-agent-meta .gov-agent-qe.qe-gates { color: var(--blue); }
     .oc-nav-item:hover { background: var(--bg); color: var(--text); }
     .oc-nav-item .oc-nav-actions {
       display: none; position: absolute; right: 4px; top: 50%;
@@ -167,3 +196,89 @@
       transition: width 0.5s ease, background 0.5s ease;
     }
 
+
+    /* ── Drain mode (#22459) ─────────────────────────────────────────────── */
+    .oc-drain {
+      margin: var(--sp-2) var(--sp-3) var(--sp-3);
+      padding: var(--sp-3) var(--sp-4);
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      background: var(--surface);
+      font-size: var(--fs-sm);
+    }
+    .oc-drain.drain-engaged {
+      border-color: var(--yellow);
+      background: color-mix(in srgb, var(--yellow) 10%, transparent);
+    }
+    .oc-drain-toggle {
+      display: flex;
+      align-items: center;
+      gap: var(--sp-3);
+      cursor: pointer;
+      user-select: none;
+    }
+    .oc-drain-toggle input {
+      margin: 0;
+      cursor: pointer;
+    }
+    .oc-drain-text {
+      flex: 1;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .oc-drain-until {
+      color: var(--muted);
+      font-size: var(--fs-2xs);
+      white-space: nowrap;
+    }
+    .oc-drain.oc-drain-settings {
+      margin: 0 0 var(--sp-4);
+      max-width: 28rem;
+    }
+    .oc-drain-controls {
+      display: flex;
+      gap: var(--sp-2);
+      margin-top: var(--sp-3);
+    }
+    .oc-drain-controls select,
+    .oc-drain-controls input {
+      min-width: 0;
+      padding: var(--sp-1) var(--sp-2);
+      border: 1px solid var(--border);
+      border-radius: var(--r-sm);
+      background: var(--bg);
+      color: var(--text);
+      font-size: var(--fs-2xs);
+    }
+    .oc-drain-controls input {
+      flex: 1;
+    }
+    /* A producer the engaged Drain mode has paused. */
+    .oc-nav-item.drain-paused .oc-nav-text {
+      opacity: 0.55;
+    }
+    .oc-effect-badge {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 14px;
+      border-radius: var(--r-pill);
+      font-size: var(--fs-2xs);
+      font-weight: 700;
+      line-height: 1;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .oc-effect-badge.oc-effect-produces {
+      color: var(--yellow);
+      border-color: var(--yellow);
+    }
+    .oc-effect-badge.oc-effect-resolves {
+      color: var(--green);
+      border-color: var(--green);
+    }
+    .oc-effect-badge.oc-effect-gates {
+      color: var(--muted);
+    }

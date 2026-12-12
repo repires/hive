@@ -12,11 +12,11 @@ import (
 
 	"github.com/hivecommons/hive/crux"
 
+	"github.com/hivecommons/hive/crux/agentlimits"
 	"github.com/hivecommons/hive/crux/claude"
 	"github.com/hivecommons/hive/crux/config"
 	"github.com/hivecommons/hive/crux/effects"
 	"github.com/hivecommons/hive/crux/keystore"
-	"github.com/hivecommons/hive/crux/pushbroker"
 	"github.com/hivecommons/hive/crux/sandbox"
 	"github.com/hivecommons/hive/crux/taskmcp"
 	"github.com/hivecommons/hive/crux/watchdog"
@@ -214,18 +214,18 @@ type AgentProcess struct {
 	StartedAt *time.Time
 	LastKick  *time.Time
 	// KicksUndeliverable counts consecutive kicks that could not be delivered
-	// because the pane never became safe for input. It resets on successful
-	// delivery or restart and is surfaced so operators can distinguish "due
-	// now" from "due but still busy".
+	// because the pane never became safe for input. It resets on delivery or
+	// restart, so operators can tell "due now" from "due but still busy".
 	KicksUndeliverable int
 	// ConsecutiveKickFailures survives restarts and resets only on delivery.
 	ConsecutiveKickFailures int
 	LastKickError           string
 	// BusySince is the first undeliverable-kick time in the current busy run.
 	BusySince time.Time
-	// LastTranscriptActivity is the newest events.jsonl mtime seen under this
-	// agent's own Copilot session-state tree.
+	// LastTranscriptActivity is the newest backend transcript mtime seen;
+	// LastInferenceActivity is the last translator-authenticated request.
 	LastTranscriptActivity time.Time
+	LastInferenceActivity  time.Time
 	CodeWork               *crux.CodeWork
 	BusyCondition          string
 	BusyConditionMessage   string
@@ -317,8 +317,15 @@ type AgentProcess struct {
 	// with m.mu HELD for the entire delivery, so a poller that had to take
 	// m.mu to read this would serialize behind the very delivery it is trying
 	// to observe.
-	kickDelivering   atomic.Bool
-	lastTokenRestart time.Time // cooldown for auto-restart after token detection
+	kickDelivering atomic.Bool
+	// Inference prompt dismissal single-flight and timeout-WARN dedupe; see dismissInferencePrompts.
+	promptDismissRunning       atomic.Bool
+	promptDismissTimeoutWarned atomic.Bool
+	lastTokenRestart           time.Time // cooldown for auto-restart after token detection
+	// Last prompt-timeout WARN pane dump (UnixNano) and dumps demoted to INFO
+	// since; atomics as concurrent kick waits run without m.mu (#19376).
+	promptTimeoutDumpAt          atomic.Int64
+	promptTimeoutDumpsSuppressed atomic.Int64
 	// copilotModelFallbackRequested is the --model id (if any) the poller has
 	// already surfaced via LastError for paneShowsCopilotModelFallback
 	// (#9927): a restart cannot fix a rejected id — the CLI will substitute
@@ -394,14 +401,14 @@ type AgentProcess struct {
 	LastPaneChange          time.Time
 	consentSeenAt           time.Time // watcher: when a consent screen was first seen in the pane
 	lastConsentDismiss      time.Time // watcher: cooldown for re-running dismissInferencePrompts
+	claudeHeadlessTurnCmd   string    // headless_turns per-kick claude line, rebuilt on every launch pass (claude_headless.go)
 	lastInferKickAt         time.Time // stall watchdog: when the last kick was delivered to an inference agent
 	lastInferKickPane       string    // stall watchdog: hash of the visible pane just after kick delivery
 	lastInferKickVisible    string    // stall watchdog: visible pane text just after kick delivery
 	stallNudgeSent          bool      // stall watchdog: at most one nudge per kick
 	lastSessionStallRestart time.Time // session-liveness: last restart for a hung Copilot session
-	// SessionRSSMB is the last sampled RSS of the CLI process tree (MiB);
-	// SessionRecycles counts #14842 policy recycles; lastSessionRecycle
-	// enforces the per-agent backoff after one.
+	// SessionRSSMB is the last sampled CLI process-tree RSS (MiB); SessionRecycles
+	// counts #14842 policy recycles; lastSessionRecycle enforces the backoff after one.
 	SessionRSSMB       int
 	SessionRecycles    int
 	lastSessionRecycle time.Time
@@ -450,7 +457,7 @@ type AgentProcess struct {
 	TransientNudges             int       // total transient-API-error nudges sent (surfaced to the dashboard)
 	launchGen                   int       // increments per launch; stale deliverStartupKick goroutines check it and drop
 	lastCLILaunchAt             time.Time // when the CLI was last typed into the pane; dates watchdog boot grace on relaunch (#17320)
-	lastInferKickMarks          int       // no-action watchdog: tool-marker count in pane+scrollback just after kick delivery
+	noActionWatch                         // no-action watchdog kick baseline; see manager_kick.go
 	ProviderErrorClass          string
 	ProviderErrorLine           string
 	ProviderErrorBackoffUntil   time.Time
@@ -630,6 +637,7 @@ type Manager struct {
 	claudeAuthToken           string
 	claudeOperatorToken       string                   // HIVE_CLAUDE_OAUTH_TOKEN, read once at construction; a dashboard sign-in never replaces it
 	claudeOperatorModeLogOnce sync.Once                // one-time "re-bridge and watchdog suspended" log for operator-token mode (claude_operator_token_mode.go)
+	plukLogsDirDeniedWarned   atomic.Bool              // errPlukLogsDirDenied already reported at WARN (pluk_dirs.go, #21173)
 	claudeSharedRefresh       claudeSharedRefreshState // hive's own refresh of the shared Claude login (claude_shared_refresh.go)
 	sessionLogins             sessionLoginCache        // user-session login copies already judged (usersession_login.go)
 	uidMap                    *UIDMap
@@ -637,6 +645,7 @@ type Manager struct {
 	uidMapPath                string
 	appAuth                   AppTokenMinter
 	appNotInstalledWarned     sync.Map        // agent name -> struct{}: not-installed mint failure already logged
+	tokenConditionAgents      sync.Map        // agent name -> struct{}: a token delivery condition may be open
 	agentMint                 AgentMintIssuer // optional, opt-in mint credential (nil ⇒ off)
 
 	// sharedPoolRenewInterval overrides the lease watcher tick (zero means
@@ -647,7 +656,6 @@ type Manager struct {
 	// bobAPIKeyResolver resolves the IBM bobshell API key at LAUNCH time (not
 	// boot), so a key an operator adds via a Secret/PVC file or the config UI
 	// takes effect without restarting the hive. Returns "" when unconfigured.
-	//
 	// Stored as an atomic.Pointer, NOT under m.mu, for the same reason as
 	// isGatewayBackend above: it is read from launchInTmux/agentEnvPairs, which
 	// already hold m.mu.Lock(). Re-locking a non-reentrant RWMutex on the same
@@ -773,7 +781,8 @@ type Manager struct {
 	// — the process never reaches MarkReady, /api/health stays "starting", and
 	// the startup probe kills the pod (a cluster-wide crash-loop we hit live).
 	// An atomic read is lock-free and safe from any lock context.
-	isGatewayBackend atomic.Pointer[func(backend string) bool]
+	isGatewayBackend       atomic.Pointer[func(backend string) bool]
+	inferenceContextWindow atomic.Pointer[func(agentName string) (window int, model string)] // see SetInferenceContextWindowLookup
 
 	// persistPauseCallback, when set, persists an agent's paused state to
 	// the on-disk config so it survives restarts. Nil in tests / bare setups.
@@ -833,8 +842,18 @@ type Manager struct {
 	oomKillsPrimed       bool
 	crashOOMSuspect      map[string]bool
 	oomKillFilesOverride []string
+	// Per-agent memory/CPU cgroups (resource_limits.go, #22206).
+	resourceLimitsOnce   sync.Once
+	resourceLimits       *agentlimits.Controller
+	resourceLimitsWarn   sync.Once
+	resourceLimitsAgents atomic.Int64
 	sandboxConfig        config.AgentSandboxConfig
 	sandboxLauncher      sandbox.Launcher
+	// sandboxActive counts sandbox kicks whose workspace currently exists.
+	// Guarded by m.mu. It drives agent_sandbox.max_concurrent: a kick that
+	// would exceed the cap is queued instead of stacking another tree on
+	// /data (hivecommons/hive#21499).
+	sandboxActive int
 	// sandboxJobLauncherFactory builds the Kubernetes Job launcher for an
 	// agent on sandbox.runtime: job (#6311). Nil means the real in-cluster
 	// launcher; tests inject a fake through setSandboxJobLauncherFactoryForTest.
@@ -848,7 +867,7 @@ type Manager struct {
 	sandboxRunner                   sandboxCommandRunner
 	// sandboxRunPersister overrides persistSandboxRun in tests.
 	sandboxRunPersister  func(workDir string, entry SandboxRunHistoryEntry) error
-	sandboxPushMinter    pushbroker.TokenMinter
+	sandboxGit           sandboxGitWiring
 	sandboxPRClient      PRCreator
 	sandboxMutation      effects.Boundary
 	sandboxAuditCallback atomic.Pointer[func(agent, action, detail string)]
@@ -994,6 +1013,7 @@ func NewManagerWithOptions(agents map[string]config.AgentConfig, logger *slog.Lo
 		}
 		m.idToName[agentID] = name
 	}
+	m.noteAgentCountLocked()
 
 	return m
 }
@@ -1112,6 +1132,10 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 	// AgentProcess fields (they read only immutable Name/UID/tmuxSession/
 	// tmuxSocket and Config), so running them lock-free is race-free.
 	if err := m.awaitUIDIsolation(ctx, agent); err != nil {
+		return err
+	}
+
+	if err := m.ensureAgentIdentityForStart(ctx, name, agent); err != nil {
 		return err
 	}
 
@@ -1331,11 +1355,21 @@ func (m *Manager) waitForInputPromptForAgentReason(agent *AgentProcess, abort fu
 					"waited", inputPromptTimeout)
 				return false, kickPromptNotReadyReason
 			}
-			m.logger.Warn("prompt timeout — dumping pane",
-				"agent", agent.Name,
-				"session", agent.tmuxSession)
 			output := m.captureTmuxPaneForAgent(agent)
 			dialogTitle, hasDialog := claudePermissionDialog(output)
+			// Several kicks queued for one stuck agent each run this wait
+			// and time out together; one WARN dump per agent per window is
+			// the diagnostic, the rest are the same pane again. A single
+			// stuck agent dumping ~30 times a minute filed a fleet
+			// self-report on its own (#19376); the stall itself is still
+			// self-reported by markKickUndeliverableLocked.
+			if !m.claimPromptTimeoutDump(agent, time.Now()) {
+				return false, m.promptTimeoutAlreadyDumped(agent, dialogTitle, hasDialog)
+			}
+			m.logger.Warn("prompt timeout — dumping pane",
+				"agent", agent.Name,
+				"session", agent.tmuxSession,
+				"suppressed_since_last_dump", agent.promptTimeoutDumpsSuppressed.Swap(0))
 			m.logger.Warn("pane content at timeout",
 				"agent", agent.Name,
 				"len", len(output),
@@ -1444,6 +1478,7 @@ func (m *Manager) Stop(name string) error {
 func (m *Manager) AddAgent(name string, cfg config.AgentConfig) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.noteAgentCountLocked()
 	cfg = withTaskMCPConnection(cfg, m.project.TaskMCPURL, taskmcp.LaunchScope{}, "")
 
 	if !AgentAvailableAtACMMLevel(name, m.project.ACMMLevel) {
@@ -1495,16 +1530,12 @@ func (m *Manager) AddAgent(name string, cfg config.AgentConfig) {
 }
 
 func (m *Manager) removeAgentsBelowACMMGateLocked(level int) {
+	defer m.noteAgentCountLocked()
 	for name, existing := range m.agents {
 		if AgentAvailableAtACMMLevel(name, level) {
 			continue
 		}
-		if existing.cancel != nil {
-			existing.cancel()
-		}
-		_ = m.tmuxCmd(existing, "kill-session", "-t", existing.tmuxSession).Run()
-		delete(m.idToName, existing.ID)
-		delete(m.agents, name)
+		m.removeAgentLocked(name, existing, true)
 		m.logger.Info("audit: agent removed by ACMM gate", "name", name, "id", existing.ID, "level", level, "session", existing.tmuxSession)
 	}
 }
@@ -1515,6 +1546,7 @@ func (m *Manager) removeAgentsBelowACMMGateLocked(level int) {
 func (m *Manager) ReconcileAgents(configs map[string]config.AgentConfig) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.noteAgentCountLocked()
 	var added []string
 	allowedConfigs := make(map[string]config.AgentConfig, len(configs))
 
@@ -1579,32 +1611,35 @@ func (m *Manager) ReconcileAgents(configs map[string]config.AgentConfig) []strin
 		if _, ok := allowedConfigs[name]; ok {
 			continue
 		}
-		if existing.cancel != nil {
-			existing.cancel()
-		}
-		_ = m.tmuxCmd(existing, "kill-session", "-t", existing.tmuxSession).Run()
-		delete(m.idToName, existing.ID)
-		delete(m.agents, name)
+		m.removeAgentLocked(name, existing, true)
 		m.logger.Info("audit: agent removed by reconcile", "name", name, "id", existing.ID, "session", existing.tmuxSession)
 	}
 	return added
 }
 
+func (m *Manager) removeAgentLocked(name string, agent *AgentProcess, killSession bool) {
+	if agent.cancel != nil {
+		agent.cancel()
+	}
+	if killSession {
+		_ = m.tmuxCmd(agent, "kill-session", "-t", agent.tmuxSession).Run()
+	}
+	delete(m.idToName, agent.ID)
+	delete(m.agents, name)
+	m.clearCondition(crux.ClassCavemanPluginMissing, name)
+}
+
 func (m *Manager) RemoveAgent(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.noteAgentCountLocked()
 
 	agent, ok := m.agents[name]
 	if !ok {
 		return
 	}
 
-	if agent.cancel != nil {
-		agent.cancel()
-	}
-
-	delete(m.idToName, agent.ID)
-	delete(m.agents, name)
+	m.removeAgentLocked(name, agent, false)
 	m.logger.Info("audit: agent removed", "name", name, "id", agent.ID)
 	m.audit(AuditAgentRemoved, name, auditFields(
 		"outcome", "success",
@@ -1612,24 +1647,4 @@ func (m *Manager) RemoveAgent(name string) {
 		"model", agent.effectiveModel(),
 		"id", agent.ID,
 	))
-}
-
-func (m *Manager) bobPreflightUnlocked(agent *AgentProcess) {
-	if agent == nil {
-		return
-	}
-	backend := agent.Config.Backend
-	if agent.BackendOverride != "" {
-		backend = agent.BackendOverride
-	}
-	if backend != bobBackend || m.bobAPIKey() == "" {
-		return
-	}
-	// Bob shared-home repair and readability probes touch /data/home and run
-	// subprocesses. Keep them in unlocked prep phases so a slow PVC or UID
-	// probe cannot block AllStatuses()/heartbeat while boot launches stagger
-	// across the agent fleet.
-	m.ensureBobAuthSettings(agent.Name, bobSharedHome)
-	m.verifyBobKeyReadable(agent.Name, m.bobKeyFilePath(), agent.UID)
-	_ = m.verifyBobStateDirsWritable(agent.Name, bobStateHome(agent.Name, agent.UID, backend), m.workDir+"/"+agent.Name, agent.UID)
 }

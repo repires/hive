@@ -266,6 +266,9 @@ func (s *Scheduler) renderReviewerLaneTemplate(agentName string, actionable *git
 		"REVIEWER_HANDOFF_LABEL":         func() string { return ReviewerHandoffLabel },
 		"REVIEWER_HANDOFF_PREFIX":        func() string { return ReviewerHandoffNextStepPrefix },
 		"REVIEWER_CLOSE_AUTHORITY":       func() string { return reviewerCloseAuthority(level) },
+		// What happens to a repaired PR once green depends on the ACMM hold
+		// gate (hivecommons/hive#20044), so the template takes it as a value.
+		"REVIEWER_MERGE_AFTER_GREEN": func() string { return s.reviewerLaneMergeAfterGreen(agentName) },
 	}
 	body, failClosed := s.substituteTemplateWithVars(tmpl, actionable, agentName, nil, extra)
 	if failClosed || strings.TrimSpace(body) == "" {
@@ -370,8 +373,8 @@ func (s *Scheduler) buildReviewerMessageHardcoded(agentName string, level int, w
 	b.WriteString("Reading a PR's checks once to judge it is fine. **Never watch, poll, or sleep on\n")
 	b.WriteString("CI** — no `gh run watch`, no `gh run view` loops, no repeated `gh pr checks`,\n")
 	b.WriteString("`gh pr view --json statusCheckRollup`, or `gh pr status`. If you repaired or\n")
-	b.WriteString("pushed to a PR, that ends your work on it for this kick; the automerge sweep\n")
-	b.WriteString("merges it the moment its checks are green. The budget is per KICK, not per PR:\n")
+	b.WriteString("pushed to a PR, that ends your work on it for this kick; " + s.reviewerLaneMergeAfterGreen(agentName) + ".\n")
+	b.WriteString("The budget is per KICK, not per PR:\n")
 	b.WriteString("at most **two** CI-status commands in total across every PR on the list, and\n")
 	b.WriteString("none once the kick is ten minutes old — the harness nudges you past either\n")
 	b.WriteString("line. Move to the next PR instead.\n")
@@ -413,6 +416,9 @@ type ciFailingRow struct {
 	CreatedAt     time.Time `json:"created_at"`
 	Mergeable     string    `json:"mergeable"`
 	CIStatus      string    `json:"ci_status"`
+	// HiveBotAuthored is the writer's verdict that one of this hive's own
+	// identities authored the PR (writeMergeEligible, hivecommons/hive#23127).
+	HiveBotAuthored bool `json:"hive_bot_authored"`
 }
 
 // reviewerWorkRows returns the adjudicable escalated rows of raw
@@ -431,6 +437,12 @@ func reviewerWorkRows(data []byte) []ciFailingRow {
 	for _, pr := range append(payload.Items, payload.Escalated...) {
 		if !pr.Escalated {
 			continue // still in the automated fix lane — not the reviewer's
+		}
+		if !pr.HiveBotAuthored {
+			// The contract's author invariant, applied here so the agent is
+			// never handed a PR it must skip (hivecommons/hive#23127).
+			// Fails closed: a row without the marker is not listed.
+			continue
 		}
 		key := fmt.Sprintf("%s#%d", pr.Repo, pr.Number)
 		if seen[key] {
@@ -462,9 +474,12 @@ func reviewerWorkRows(data []byte) []ciFailingRow {
 // "escalated" list, which carries escalated PRs that are NOT red — conflicted
 // (CI never runs), green or pending ones (hivecommons/hive#9477). Without it
 // such a PR dropped out of the lane the moment its checks stopped failing.
-// Rows are ESCALATED hive-authored PRs only —
-// writeMergeEligible builds the file exclusively from the hive's own PR
-// enumeration with per-agent attribution, so every row is hive work; rows
+// Rows are ESCALATED PRs that one of this hive's own identities authored:
+// writeMergeEligible classifies every enumerated PR, including other bots'
+// (a github-actions[bot] bump PR the escalation sweep tracks as a bot PR), so
+// only rows it marked hive_bot_authored are listed — the contract tells the
+// agent to skip any other author, and listing one only buys a kick that ends
+// in a skip (hivecommons/hive#23127); rows
 // whose Labels carry ReviewerPassedLabel, ReviewerRecommendCloseLabel or
 // ReviewerHandoffLabel are excluded (one reviewer pass per PR, ever — whatever the verdict was).
 // Output is capped at reviewerMaxPRsPerKick rows, oldest first by the PR's

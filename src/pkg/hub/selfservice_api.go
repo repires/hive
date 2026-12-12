@@ -6,7 +6,9 @@ package hub
 //
 // A signed-in hub user registers a hive they run on their own infrastructure,
 // proves they administer every repo it will work on with THEIR OWN stored
-// GitHub token, and receives a random heartbeat key exactly once. They can list
+// GitHub token (or, where that token cannot see the role, through a hub GitHub
+// App installed on the repo, selfservice_app_proof.go), and receives a random
+// heartbeat key exactly once. They can list
 // their own entries, rotate a key, and revoke a hive; a hub admin can revoke
 // anyone's. The whole family sits behind HIVE_HUB_SELFSERVICE_REGISTRATION
 // (default off) and answers 404 when the flag is off so a hub that does not
@@ -35,6 +37,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/hivecommons/hive/pkg/config"
 )
 
 const (
@@ -101,9 +105,11 @@ const (
 	selfServiceRefusedDuplicateID    = "duplicate_id"
 	selfServiceRefusedInvalidRepos   = "invalid_repos"
 	selfServiceRefusedInvalidURL     = "invalid_dashboard_url"
+	selfServiceRefusedInvalidUpdate  = "invalid_update"
 	selfServiceRefusedCap            = "per_user_cap"
 	selfServiceRefusedNoToken        = "no_github_token"
 	selfServiceRefusedNotAdmin       = "not_repo_admin"
+	selfServiceRefusedUnverifiable   = "admin_unverifiable"
 	selfServiceRefusedNoGitHubLogin  = "no_github_login"
 	selfServiceRefusedOwnershipError = "ownership_check_error"
 )
@@ -159,45 +165,89 @@ func (s *HubServer) ownershipChecker() *selfServiceOwnershipChecker {
 	return defaultSelfServiceOwnershipChecker()
 }
 
-// repoAdmin reports whether token's user has permissions.admin on owner/repo.
-// A 401, 403 or 404 means "no" (GitHub answers 404 for a private repo the
-// token cannot see); any other non-2xx is an error, reported by status only so
-// nothing GitHub echoes back can reach a log or a response. The RFC requires
-// admin specifically; maintain is not accepted (unlike the lite-enrollment
-// check, which has different stakes).
-func (c *selfServiceOwnershipChecker) repoAdmin(ctx context.Context, token, owner, repo string) (bool, error) {
+// selfServiceRepoAdminResult is what one read-only ownership call learned.
+// repoAdmin uses only admin; the github-user-token proof
+// (selfservice_v1_proof.go) uses the rest to say why a proof failed.
+type selfServiceRepoAdminResult struct {
+	// status is GitHub's HTTP status for GET /repos/{owner}/{repo}.
+	status int
+	admin  bool
+	// permissionsReported is false when GitHub answered 200 without a
+	// permissions object, which is how an org restricting the token's access
+	// shows up: the repo is visible, the caller's role is not.
+	permissionsReported bool
+	// ssoRequired is set when GitHub answered 403 with an X-GitHub-SSO
+	// header: the token is not authorized for the org's SAML single sign-on.
+	ssoRequired bool
+	// scopes are the classic OAuth scopes GitHub reported for the token;
+	// scopesKnown is false when GitHub sent no X-OAuth-Scopes header (a
+	// fine-grained token or a GitHub App token).
+	scopes      []string
+	scopesKnown bool
+}
+
+// repoAdminDetail is repoAdmin with the detail a clear refusal needs. A 401,
+// 403 or 404 is a result, not an error; any other non-2xx is an error.
+func (c *selfServiceOwnershipChecker) repoAdminDetail(ctx context.Context, token, owner, repo string) (selfServiceRepoAdminResult, error) {
+	var res selfServiceRepoAdminResult
 	u, err := url.JoinPath(c.apiBase, "repos", owner, repo)
 	if err != nil {
-		return false, fmt.Errorf("build GitHub repo URL: %w", err)
+		return res, fmt.Errorf("build GitHub repo URL: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return false, fmt.Errorf("build GitHub ownership check: %w", err)
+		return res, fmt.Errorf("build GitHub ownership check: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("GitHub ownership check failed: %w", err)
+		return res, fmt.Errorf("GitHub ownership check failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	res.status = resp.StatusCode
+	res.scopes, res.scopesKnown = selfServiceTokenScopes(resp.Header)
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-		return false, nil
+		res.ssoRequired = resp.StatusCode == http.StatusForbidden && strings.TrimSpace(resp.Header.Get("X-GitHub-SSO")) != ""
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, selfServiceOwnershipErrorBodyLimit))
+		return res, nil
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, selfServiceOwnershipErrorBodyLimit))
-		return false, fmt.Errorf("GitHub ownership check returned HTTP %d", resp.StatusCode)
+		return res, fmt.Errorf("GitHub ownership check returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
-		Permissions struct {
+		Permissions *struct {
 			Admin bool `json:"admin"`
 		} `json:"permissions"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return false, fmt.Errorf("decode GitHub ownership check: %w", err)
+		return res, fmt.Errorf("decode GitHub ownership check: %w", err)
 	}
-	return payload.Permissions.Admin, nil
+	if payload.Permissions != nil {
+		res.permissionsReported = true
+		res.admin = payload.Permissions.Admin
+	}
+	return res, nil
+}
+
+// selfServiceTokenScopes reads GitHub's X-OAuth-Scopes header. known is false
+// when the header is absent (fine-grained and App tokens carry no scopes).
+func selfServiceTokenScopes(h http.Header) (scopes []string, known bool) {
+	values, known := h[http.CanonicalHeaderKey("X-OAuth-Scopes")]
+	if !known {
+		return nil, false
+	}
+	scopes = []string{}
+	for _, v := range values {
+		for _, scope := range strings.Split(v, ",") {
+			if scope = strings.TrimSpace(scope); scope != "" {
+				scopes = append(scopes, scope)
+			}
+		}
+	}
+	return scopes, true
 }
 
 // selfServiceRegisterRequest is the body of POST /api/hub/selfservice/hives.
@@ -225,8 +275,8 @@ type selfServiceHiveView struct {
 	Online bool `json:"online"`
 }
 
-// selfServiceKeySnippets are copy-paste deployment stubs that reference the
-// three variables a self-hosted spoke needs. The key is substituted ONCE into
+// selfServiceKeySnippets are copy-paste deployment stubs for a self-hosted
+// spoke. The heartbeat bearer and hub verification key are returned only in
 // the response; the templates themselves carry only the variable names.
 type selfServiceKeySnippets struct {
 	DockerCompose string `json:"docker_compose"`
@@ -237,7 +287,8 @@ type selfServiceKeySnippets struct {
 // selfServiceSpokeImage is the image the snippets reference.
 const selfServiceSpokeImage = "ghcr.io/hivecommons/hive:stable"
 
-func selfServiceSnippets(hubURL, hiveID, rawKey string) selfServiceKeySnippets {
+func (s *HubServer) selfServiceSnippets(hubURL, hiveID, rawKey string) selfServiceKeySnippets {
+	publicKey := ssoPublicKeyFromSeed(s.ssoSigningSeedForHive(hiveID, time.Now()))
 	compose := fmt.Sprintf(`services:
   hive:
     image: %s
@@ -245,8 +296,9 @@ func selfServiceSnippets(hubURL, hiveID, rawKey string) selfServiceKeySnippets {
       HIVE_HUB_URL: %q
       HIVE_ID: %q
       HIVE_HEARTBEAT_KEY: %q
-`, selfServiceSpokeImage, hubURL, hiveID, rawKey)
-	podman := fmt.Sprintf("podman run -d --name hive \\\n  -e HIVE_HUB_URL=%q \\\n  -e HIVE_ID=%q \\\n  -e HIVE_HEARTBEAT_KEY=%q \\\n  %s\n", hubURL, hiveID, rawKey, selfServiceSpokeImage)
+      HIVE_SSO_PUBLIC_KEY: %q
+`, selfServiceSpokeImage, hubURL, hiveID, rawKey, publicKey)
+	podman := fmt.Sprintf("podman run -d --name hive \\\n  -e HIVE_HUB_URL=%q \\\n  -e HIVE_ID=%q \\\n  -e HIVE_HEARTBEAT_KEY=%q \\\n  -e HIVE_SSO_PUBLIC_KEY=%q \\\n  %s\n", hubURL, hiveID, rawKey, publicKey, selfServiceSpokeImage)
 	k8s := fmt.Sprintf(`apiVersion: v1
 kind: Secret
 metadata:
@@ -256,7 +308,8 @@ stringData:
   HIVE_HUB_URL: %q
   HIVE_ID: %q
   HIVE_HEARTBEAT_KEY: %q
-`, hubURL, hiveID, rawKey)
+  HIVE_SSO_PUBLIC_KEY: %q
+`, hubURL, hiveID, rawKey, publicKey)
 	return selfServiceKeySnippets{DockerCompose: compose, Podman: podman, Kubernetes: k8s}
 }
 
@@ -451,7 +504,7 @@ func (s *HubServer) handleSelfServiceRegister(w http.ResponseWriter, r *http.Req
 		"hive":     selfServiceView(stored, false),
 		"key":      rawKey,
 		"hub_url":  hubURL,
-		"snippets": selfServiceSnippets(hubURL, stored.ID, rawKey),
+		"snippets": s.selfServiceSnippets(hubURL, stored.ID, rawKey),
 	})
 }
 
@@ -466,6 +519,15 @@ func (s *HubServer) selfServiceRegisterCore(w http.ResponseWriter, r *http.Reque
 	if user == nil {
 		writeJSONError(w, http.StatusUnauthorized, "not authenticated")
 		return SelfServiceHive{}, "", false
+	}
+	// Only the v1 route reads a proof method; the v6 route always proves with
+	// the stored sign-in token, as before.
+	var proof hubV1Proof
+	if v1 {
+		var ok bool
+		if proof, ok = hubV1ReadProof(w, r); !ok {
+			return SelfServiceHive{}, "", false
+		}
 	}
 	var body selfServiceRegisterRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, selfServiceRequestBodyLimit())).Decode(&body); err != nil {
@@ -523,11 +585,11 @@ func (s *HubServer) selfServiceRegisterCore(w http.ResponseWriter, r *http.Reque
 		return SelfServiceHive{}, "", false
 	}
 
-	if !s.selfServiceProveOwnership(w, r, login, id, user, repos) {
+	if !s.hubV1ProveOwnership(w, r, login, id, user, repos, proof) {
 		return SelfServiceHive{}, "", false
 	}
 
-	now := time.Now().UTC()
+	now := s.selfService.clock().UTC()
 	// The cap is enforced again inside the store, under the lock that inserts
 	// the record: the count above ran before up to selfServiceMaxRepos() GitHub
 	// calls, so concurrent POSTs from one user could all have passed it.
@@ -558,12 +620,14 @@ func (s *HubServer) selfServiceRegisterCore(w http.ResponseWriter, r *http.Reque
 }
 
 // selfServiceProveOwnership checks that user administers every repo in repos,
-// with the user's OWN stored GitHub token. It is a read (GET /repos/{o}/{r})
-// and nothing else. It writes the refusal and returns false when any repo
-// fails; true means every repo passed.
+// with the user's OWN stored GitHub token. When that token cannot see the role
+// (private or org-restricted repo), the account it belongs to is checked
+// through a hub GitHub App installed on the repo (selfservice_app_proof.go).
+// Every call is a read and nothing else. It writes the refusal and returns
+// false when any repo fails; true means every repo passed.
 func (s *HubServer) selfServiceProveOwnership(w http.ResponseWriter, r *http.Request, login, id string, user *SaaSUser, repos []string) bool {
-	// Ownership proof with the user's OWN token, never the hub's App token: the
-	// question is what this person administers, not what the hub can see.
+	// The question is what this person administers, not what the hub can see:
+	// the stored token names the person, and the App is asked only about them.
 	if strings.TrimSpace(user.EncryptedToken) == "" {
 		s.auditSelfServiceRefused(login, id, selfServiceRefusedNoToken)
 		writeJSONError(w, http.StatusForbidden, "no GitHub token is stored for your account; sign out and back in with GitHub, then retry")
@@ -576,27 +640,121 @@ func (s *HubServer) selfServiceProveOwnership(w http.ResponseWriter, r *http.Req
 		return false
 	}
 	checker := s.ownershipChecker()
+	var appProof *selfServiceAppProof
+	appProofTried := false
 	for _, repo := range repos {
 		owner, name, _ := strings.Cut(repo, "/")
-		admin, err := checker.repoAdmin(r.Context(), token, owner, name)
+		res, err := checker.repoAdminDetail(r.Context(), token, owner, name)
 		if err != nil {
 			s.auditSelfServiceRefused(login, id, selfServiceRefusedOwnershipError, "repo", repo)
 			s.logger.Warn("self-service registration: ownership check failed", "user", login, "hive", id, "repo", repo, "error", err)
 			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("could not verify your permission on %s; try again", repo))
 			return false
 		}
-		if !admin {
-			s.auditSelfServiceRefused(login, id, selfServiceRefusedNotAdmin, "repo", repo)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error": fmt.Sprintf("your GitHub account is not an admin of %s", repo),
-				"repo":  repo,
-			})
-			return false
+		if res.admin {
+			continue
 		}
+		if !appProofTried {
+			appProof, appProofTried = s.newSelfServiceAppProof(checker, token), true
+		}
+		// Installing the App only helps when this hub holds an App key to check
+		// the role through; otherwise the message must not send users to it.
+		installURL := ""
+		if appProof != nil {
+			installURL = s.selfServiceAppInstallURL(appProof.keys)
+		}
+		reason, msg := selfServiceStoredTokenRefusalFor(repo, res, installURL, appProof != nil)
+		if reason != selfServiceReasonUnverifiable {
+			installURL = ""
+		}
+		if reason == selfServiceReasonUnverifiable {
+			if appProof != nil {
+				verdict, appID, err := appProof.repoAdmin(r.Context(), owner, name)
+				switch {
+				case err != nil:
+					s.logger.Warn("self-service registration: GitHub App role check failed", "user", login, "hive", id, "repo", repo, "app_id", appID, "error", err)
+				case verdict == selfServiceAppAdmin:
+					s.logger.Info("self-service registration: admin role verified through the hub GitHub App", "user", login, "hive", id, "repo", repo, "app_id", appID)
+					continue
+				case verdict == selfServiceAppNotAdmin:
+					reason, msg, installURL = selfServiceReasonNotAdmin, fmt.Sprintf("your GitHub account is not an admin of %s", repo), ""
+				}
+			}
+		}
+		s.auditSelfServiceRefused(login, id, selfServiceRefusedNotAdmin, "repo", repo, "github_status", res.status)
+		if reason == selfServiceReasonUnverifiable {
+			s.auditSelfServiceRefused(login, id, selfServiceRefusedUnverifiable, "repo", repo, "github_status", res.status)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		body := map[string]string{"error": msg, "repo": repo, "reason": reason}
+		if installURL != "" {
+			body["install_url"] = installURL
+		}
+		_ = json.NewEncoder(w).Encode(body)
+		return false
 	}
 	return true
+}
+
+const (
+	selfServiceReasonNotAdmin     = "not_admin"
+	selfServiceReasonUnverifiable = "admin_unverifiable"
+)
+
+// selfServiceStoredTokenRefusal separates "GitHub says you are not an admin"
+// from "GitHub would not show us your role". The sign-in token carries no
+// scopes, so for a private or org-restricted repo GitHub answers 404 or omits
+// permissions; that proves nothing about the user's role and must not read as
+// a verdict.
+func selfServiceStoredTokenRefusal(repo string, res selfServiceRepoAdminResult) (reason, msg string) {
+	return selfServiceStoredTokenRefusalFor(repo, res, "", true)
+}
+
+// selfServiceAppInstallURL is the install page of the hub's own github.com App:
+// the slug of the first App key the hub holds, else the public default.
+func (s *HubServer) selfServiceAppInstallURL(keys []fleetAppKey) string {
+	slug := config.DefaultGitHubAppSlug
+	if len(keys) > 0 {
+		if k := normalizeFleetAppSlug(keys[0].AppID, keys[0].AppSlug); k != "" {
+			slug = k
+		}
+	}
+	return config.DefaultGitHubBaseURL + "/apps/" + url.PathEscape(slug) + "/installations/new"
+}
+
+// selfServiceStoredTokenRefusalFor is selfServiceStoredTokenRefusal with the
+// App advice made honest: installURL (when set) is spelled out so a user need
+// not search GitHub for the App, and appCheck=false (the hub holds no App key)
+// drops the advice to install an App that could not change the outcome.
+func selfServiceStoredTokenRefusalFor(repo string, res selfServiceRepoAdminResult, installURL string, appCheck bool) (reason, msg string) {
+	if res.status == http.StatusOK && res.permissionsReported {
+		return selfServiceReasonNotAdmin, fmt.Sprintf("your GitHub account is not an admin of %s", repo)
+	}
+	install := "install the Hive GitHub App on the repo"
+	if installURL != "" {
+		install = fmt.Sprintf("install the Hive GitHub App on the repo (open %s and select %s)", installURL, repo)
+	}
+	oauth := "for an org that restricts OAuth apps, approve the Hive OAuth app for that org at github.com/settings/applications, then sign out and back in and retry"
+	var fix string
+	if appCheck {
+		fix = "This does not mean you are not an admin. Check the owner/name spelling, then " + install + " so the hub can check your role through it and retry; for an org that restricts OAuth apps you can instead approve the Hive OAuth app for that org at github.com/settings/applications, then sign out and back in and retry"
+	} else {
+		fix = "This does not mean you are not an admin. Check the owner/name spelling and retry; " + oauth
+	}
+	switch {
+	case res.status == http.StatusForbidden && res.ssoRequired:
+		if appCheck {
+			msg = fmt.Sprintf("could not verify your admin role on %s: the org requires SAML single sign-on for your sign-in token. Authorize it for the org, or %s, then retry", repo, install)
+		} else {
+			msg = fmt.Sprintf("could not verify your admin role on %s: the org requires SAML single sign-on for your sign-in token. Authorize it for the org, then retry", repo)
+		}
+	case res.status == http.StatusOK:
+		msg = fmt.Sprintf("could not verify your admin role on %s: GitHub did not report your permissions (the org restricts third-party app access). %s", repo, fix)
+	default:
+		msg = fmt.Sprintf("could not verify your admin role on %s: GitHub did not show this repo to your sign-in token (HTTP %d; a private repo looks missing to it). %s", repo, res.status, fix)
+	}
+	return selfServiceReasonUnverifiable, msg
 }
 
 // selfServiceOwnedHive loads the hive named in the path and checks login owns
@@ -622,7 +780,8 @@ func (s *HubServer) handleSelfServiceRotate(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	rawKey, err := s.selfService.rotate(h.ID)
+	policy := currentSelfServiceKeyRotationPolicy()
+	rawKey, rotation, err := s.selfService.rotateWithPolicy(h.ID, "", policy)
 	if err != nil {
 		if errors.Is(err, errSelfServiceNotFound) {
 			writeJSONError(w, http.StatusNotFound, "self-hosted hive not found")
@@ -632,15 +791,15 @@ func (s *HubServer) handleSelfServiceRotate(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusInternalServerError, "could not persist the new key")
 		return
 	}
-	s.logger.Info("audit: selfservice_hive_rotated", "user", login, "hive", h.ID, "overlap", selfServiceKeyRotationOverlap.String())
+	s.auditSelfServiceRotated(login, h.ID, policy, rotation)
 	hubURL := hubPublicURL()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"id":       h.ID,
 		"key":      rawKey,
 		"hub_url":  hubURL,
-		"overlap":  selfServiceKeyRotationOverlap.String(),
-		"snippets": selfServiceSnippets(hubURL, h.ID, rawKey),
+		"overlap":  policy.window.String(),
+		"snippets": s.selfServiceSnippets(hubURL, h.ID, rawKey),
 	})
 }
 

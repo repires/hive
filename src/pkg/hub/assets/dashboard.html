@@ -12,9 +12,52 @@
   <title>My Hives — Hive Hub</title>
   <link rel="stylesheet" href="/tokens.css">
   <link rel="stylesheet" href="/components.css">
+  <!-- Hub skin engine (RFC #22969 S-32): compiled skin CSS for the hub
+       surface. The server-rendered href is the safe default; the boot script
+       below points it at the viewer's pick before first paint, and a skin
+       that cannot load (unknown id, a hub build without the engine) falls
+       back to that default rather than leaving the page unstyled. -->
+  <link id="hive-skin-css" rel="stylesheet" href="/api/skin.css?surface=hub">
+  <script>
+    /* Skin boot, in the head so the pick applies before first paint. Resolve
+       order mirrors the spoke's: ?skin=off safe mode keeps the safe default
+       for this tab; ?skin=<id> is a try-on for this tab; otherwise the
+       localStorage pick; otherwise the server-rendered default. */
+    (function () {
+      var link = document.getElementById('hive-skin-css');
+      if (!link) return;
+      var pick = '';
+      try {
+        var q = new URLSearchParams(window.location.search).get('skin');
+        if (q === 'off') return;
+        pick = q || localStorage.getItem('hive.skin.selected.hub') || '';
+      } catch (e) { return; }
+      if (!pick) return;
+      hubSkinWireFallback(link);
+      link.setAttribute('href', '/api/skin.css?surface=hub&skin=' + encodeURIComponent(pick));
+    })();
+    /* A skin that cannot load (unknown id, removed preset) must never leave
+       the dashboard unstyled: whoever rewrote the link drops it back to the
+       safe default look. Wired before any rewrite, guarded so it fires once. */
+    function hubSkinWireFallback(link) {
+      if (link.dataset.skinFallbackWired) return;
+      link.dataset.skinFallbackWired = '1';
+      link.addEventListener('error', function () {
+        link.setAttribute('href', '/api/skin.css?surface=hub');
+      });
+    }
+  </script>
   <style>
     :root {
+      /* The hub's own names, mapped onto the ADR-0018 tokens every skin
+         overrides (RFC #22969 S-32): /api/skin.css redefines --brand,
+         --surface-*, --text*, --line* on :root, and these aliases follow, so
+         a skin dresses the hub without the hub learning per-skin names. */
       --hub-dashboard-accent: var(--brand);
+      --hub-dashboard-surface: var(--surface-2);
+      --hub-dashboard-line: var(--line-subtle);
+      --hub-dashboard-text: var(--text);
+      --hub-dashboard-muted: var(--text-muted);
       --facet-rail-w: 34px;
       --facet-tray-w: 240px;
     }
@@ -110,6 +153,62 @@
     .benchmarks-pointer { margin-top: var(--sp-3); padding: var(--sp-3) var(--sp-5); border: 1px solid var(--line); border-radius: var(--r-sm); font-size: var(--fs-sm); color: var(--muted); }
     .benchmarks-pointer a { color: var(--amber); font-weight: 700; }
 
+    /* ── Hub skin card (RFC #22969 S-45) ──
+       Colored through the --hub-dashboard-* aliases so a skin restyles its
+       own switcher along with the page. */
+    .hub-skin-card { position: relative; display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-3); padding: var(--sp-3) var(--sp-5); border: 1px solid var(--hub-dashboard-line); border-radius: var(--r-sm); font-size: var(--fs-sm); color: var(--hub-dashboard-muted); width: fit-content; background: color-mix(in srgb, var(--hub-dashboard-surface) 55%, transparent); }
+    .hub-skin-name { color: var(--hub-dashboard-text); font-weight: 700; }
+    .hub-skin-dots { display: inline-flex; gap: 3px; align-items: center; }
+    .hub-skin-dot { width: 10px; height: 10px; border-radius: var(--r-pill); border: 1px solid var(--hub-dashboard-line); display: inline-block; }
+    .hub-skin-change { background: none; border: 1px solid var(--hub-dashboard-line); color: var(--hub-dashboard-accent); border-radius: var(--r-pill); padding: var(--sp-1) var(--sp-4); font-size: var(--fs-xs); font-weight: 700; cursor: pointer; font-family: inherit; }
+    .hub-skin-change:hover, .hub-skin-change:focus-visible { border-color: var(--hub-dashboard-accent); }
+    .hub-skin-gallery { color: var(--hub-dashboard-muted); }
+    .hub-skin-gallery:hover, .hub-skin-gallery:focus-visible { color: var(--hub-dashboard-text); }
+    .hub-skin-picker { position: absolute; z-index: 60; margin-top: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--hub-dashboard-line); border-radius: var(--r); background: var(--hub-dashboard-surface); box-shadow: var(--shadow-raised); display: flex; flex-direction: column; gap: var(--sp-1); max-height: 45vh; overflow-y: auto; min-width: 230px; }
+    .hub-skin-option { display: flex; align-items: center; gap: var(--sp-3); background: none; border: 0; border-radius: var(--r-sm); color: var(--hub-dashboard-text); padding: var(--sp-2) var(--sp-3); font-size: var(--fs-sm); font-family: inherit; cursor: pointer; text-align: left; }
+    .hub-skin-option:hover, .hub-skin-option:focus-visible { background: color-mix(in srgb, var(--hub-dashboard-accent) 12%, transparent); }
+    .hub-skin-option[aria-pressed="true"] { background: color-mix(in srgb, var(--hub-dashboard-accent) 18%, transparent); font-weight: 700; }
+    .hub-skin-more { color: var(--hub-dashboard-muted); font-size: var(--fs-xs); padding: var(--sp-2) var(--sp-3); }
+    .hub-skin-more:hover, .hub-skin-more:focus-visible { color: var(--hub-dashboard-text); }
+
+    /* ── Skin Jam banner and Skin of the Week (RFC #22969 S-50) ──
+       Spotlight surfaces over the marketplace catalogue, both filled by
+       loadHubSkinSpotlight() from the public /api/skins/jam and
+       /api/skins/week and hidden whenever those answer nothing. Colored
+       through the --hub-dashboard-* aliases like the skin card, so a skin
+       restyles its own spotlight along with the page. */
+    .hub-skin-jam { display: flex; align-items: baseline; gap: var(--sp-3); flex-wrap: wrap; margin-top: var(--sp-3); padding: var(--sp-3) var(--sp-5); border: 1px solid color-mix(in srgb, var(--hub-dashboard-accent) 45%, var(--hub-dashboard-line)); border-radius: var(--r-sm); font-size: var(--fs-sm); color: var(--hub-dashboard-muted); width: fit-content; background: color-mix(in srgb, var(--hub-dashboard-accent) 10%, transparent); }
+    .hub-skin-jam-title { color: var(--hub-dashboard-text); font-weight: 800; letter-spacing: 0.02em; }
+    .hub-skin-jam-text { color: var(--hub-dashboard-muted); }
+    .hub-skin-jam-link { color: var(--hub-dashboard-accent); font-weight: 700; white-space: nowrap; }
+    .hub-skin-jam-link:hover, .hub-skin-jam-link:focus-visible { color: var(--hub-dashboard-text); }
+    .hub-skin-week { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-3); padding: var(--sp-3) var(--sp-5); border: 1px solid var(--hub-dashboard-line); border-radius: var(--r-sm); font-size: var(--fs-sm); color: var(--hub-dashboard-muted); width: fit-content; background: color-mix(in srgb, var(--hub-dashboard-surface) 55%, transparent); }
+    .hub-skin-week-label { font-size: var(--fs-xs); font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: var(--hub-dashboard-accent); }
+    .hub-skin-week-name { color: var(--hub-dashboard-text); font-weight: 700; }
+    .hub-skin-week-meta { color: var(--hub-dashboard-muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+    .hub-skin-week-link { color: var(--hub-dashboard-accent); font-weight: 700; white-space: nowrap; }
+    .hub-skin-week-link:hover, .hub-skin-week-link:focus-visible { color: var(--hub-dashboard-text); }
+
+    /* ── Hub getting-started gate (hub half of the spoke gate, #23061) ──
+       While the viewer's only hive is still being set up, the gate owns the
+       first screen: every other .content child hides. Colored through the
+       --hub-dashboard-* aliases so a skin restyles the gate with the page. */
+    body.hub-gate-open .content > *:not(#hub-onboarding-gate) { display: none; }
+    #hub-onboarding-gate { max-width: 640px; margin: 0 auto; }
+    .hub-gate-card { display: flex; flex-direction: column; gap: var(--sp-4); border: 1px solid var(--hub-dashboard-line); border-radius: var(--r-lg); background: color-mix(in srgb, var(--hub-dashboard-surface) 80%, transparent); padding: var(--sp-8); box-shadow: var(--shadow-card); }
+    .hub-gate-card h2 { font-size: var(--fs-2xl); margin: var(--sp-0); }
+    .hub-gate-progress-line { color: var(--hub-dashboard-muted); font-size: var(--fs-sm); }
+    #hub-gate-progress-bar { width: 100%; height: 8px; }
+    .hub-gate-note { color: var(--hub-dashboard-muted); font-size: var(--fs-sm); }
+    .hub-gate-step { border: 1px solid var(--hub-dashboard-line); border-radius: var(--r); padding: var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-2); }
+    .hub-gate-step.done { opacity: 0.75; }
+    .hub-gate-step-head { display: flex; align-items: center; gap: var(--sp-3); }
+    .hub-gate-step-head h3 { font-size: var(--fs-md); margin: var(--sp-0); flex: 1; }
+    .hub-gate-step-state { font-size: var(--fs-xs); font-weight: 700; color: var(--hub-dashboard-muted); }
+    .hub-gate-step.done .hub-gate-step-state { color: var(--status-ok); }
+    .hub-gate-step p { margin: var(--sp-0); color: var(--hub-dashboard-muted); font-size: var(--fs-sm); }
+    .hub-gate-open { align-self: flex-start; text-decoration: none; }
+
     /* ── Table ── */
     /* Status filter chips above the My Hives table. --chip-color is set inline
        per chip so one rule serves every state colour. */
@@ -179,6 +278,7 @@
     .alert-row-hive { font-weight: 700; color: var(--text); }
     .alert-row-reason { color: var(--muted); }
     .alert-row-age { color: var(--muted); font-size: var(--fs-xs); margin-left: auto; white-space: nowrap; }
+    .release-tracking-off { font-size: var(--fs-xs); color: var(--muted); }
     .alert-ack-btn { background: none; border: 1px solid var(--border); color: var(--muted); border-radius: 5px; padding: 1px 8px; font-size: 0.66rem; font-family: inherit; cursor: pointer; }
     .alert-ack-btn:hover { color: var(--text); border-color: var(--muted); }
     .alert-panel-more { margin-top: var(--sp-4); font-size: 0.7rem; color: var(--muted); background: none; border: none; font-family: inherit; cursor: pointer; text-decoration: underline; padding: var(--sp-0); }
@@ -186,6 +286,11 @@
     .cluster-health-message.error { color: var(--red); background: var(--surface); border: 1px solid var(--red); }
     .cluster-health-message.info { color: var(--muted); background: var(--surface); border: 1px solid var(--border); }
     .cluster-health-message.warn { color: var(--amber); background: var(--surface); border: 1px solid var(--amber); }
+
+    .customers-share-setting { padding: var(--sp-5); margin-bottom: var(--sp-6); border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); font-size: var(--fs-base); }
+    .customers-share-setting h3 { font-size: var(--fs-base); margin-bottom: var(--sp-2); }
+    .customers-share-setting p:last-child { font-size: var(--fs-sm); color: var(--muted); margin-top: var(--sp-2); }
+    .customers-share-counts { font-size: var(--fs-sm); margin-top: var(--sp-2); }
 
     /* ── Hive search + facets ──
        The facet panel is a CLICK-TOGGLED left tray, collapsed by default so the
@@ -210,6 +315,21 @@
     #hive-search { flex: 1; min-width: 0; padding: 8px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); color: var(--text); font-size: 0.85rem; font-family: inherit; }
     #hive-search:focus { outline: none; border-color: var(--hub-dashboard-accent); }
     #hive-search-clear { flex: none; }
+    /* "Does this build contain PR #N?" (#18915). Tokens only. */
+    #hive-contains-row { display: flex; align-items: center; gap: 10px; margin-bottom: var(--sp-3); }
+    #hive-contains-q { flex: 1; min-width: 0; padding: var(--sp-4) var(--sp-6); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); color: var(--text); font-size: var(--fs-sm); font-family: inherit; }
+    #hive-contains-q:focus { outline: none; border-color: var(--hub-dashboard-accent); }
+    .hive-contains-label { flex: none; color: var(--muted); font-size: var(--fs-sm); }
+    #hive-contains-row[hidden], #hive-contains-result[hidden], #hive-contains-clear[hidden] { display: none; }
+    .hive-contains-result { margin-bottom: var(--sp-5); padding: var(--sp-3) var(--sp-4); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); font-size: var(--fs-sm); }
+    .hive-contains-head { color: var(--muted); margin-bottom: var(--sp-2); }
+    .hive-contains-item { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); padding: var(--sp-1) 0; }
+    .hive-contains-sha { font-family: monospace; color: var(--muted); }
+    .hive-contains-note { color: var(--muted); font-size: var(--fs-2xs); }
+    .hive-contains-chip { display: inline-block; padding: var(--sp-1) var(--sp-4); border-radius: var(--r-pill); font-size: var(--fs-2xs); border: 1px solid var(--border); white-space: nowrap; }
+    .hive-contains-chip.yes { color: var(--green); border-color: var(--green); }
+    .hive-contains-chip.no { color: var(--red); border-color: var(--red); }
+    .hive-contains-chip.unknown { color: var(--yellow); border-color: var(--yellow); }
     /* Collapsed rail width and expanded tray width. The layout grid reserves
        only the rail; the tray overhangs it. */
     :root { --facet-rail-w: 34px; --facet-tray-w: 240px; }
@@ -779,6 +899,23 @@
       .upgrade-progress-mono { font-family: monospace; font-size: var(--fs-base); color: var(--muted); }
       .upgrade-progress-mono.is-target { color: var(--green); }
       .upgrade-progress-warn { color: var(--red); }
+      /* Paused-hive pill in the My Hives row (#19778): a warn badge-status
+         from components.css; a button when the viewer may resume. */
+      .hive-paused-pill { margin-left: var(--sp-3); vertical-align: middle; font-family: inherit; cursor: help; }
+      button.hive-paused-pill { appearance: none; cursor: pointer; }
+      /* HIVE_HUB_MODE=self-hosted (#20199): a hub that provisions no hives
+         hides every hosted-fleet control. applyHubMode() sets the root class
+         from hub_mode in /api/auth/user; !important wins over the inline
+         display the pollers write. Mode unset: the class is never set. */
+      .hub-self-hosted .hosted-fleet-only { display: none !important; }
+      /* GitHub login link panel (#20467). */
+      .github-link-panel { margin-top: var(--sp-4); padding: var(--sp-4) var(--sp-5); border: 1px solid var(--line); border-radius: var(--r); font-size: var(--fs-base); }
+      .github-link-panel p { margin: 0 0 var(--sp-3); }
+      .github-link-panel form { display: inline-flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+      .github-link-panel input[name="login"] { font: inherit; padding: var(--sp-1) var(--sp-3); }
+      .github-link-notice { font-weight: 600; }
+      .github-link-notice[data-status="warn"] { color: var(--amber); }
+      .github-link-notice[data-status="error"] { color: var(--red); }
   </style>
 </head>
 <body>
@@ -804,24 +941,91 @@
       <a class="text-brand" href="/dashboard">My Hives</a>
       <a href="/fleet" id="nav-fleet" style="display:none" title="Fleet health — agents the governor expects on but that can't work">Fleet</a>
       <a href="/api/docs" target="_blank">API</a>
-      <a href="https://kubestellar.io/docs/hive/overview/introduction" target="_blank" rel="noopener">Docs</a>
+      <a href="https://docs.hivecommons.dev/docs/hive/overview/introduction" target="_blank" rel="noopener">Docs</a>
+      <a href="/skins" title="Skin marketplace — browse and install skins for your dashboards">Skins</a>
       <a href="https://hivecommons.dev/benchmarks/" target="_blank" rel="noopener" title="Real PR outcomes per model and agent across the fleet">Benchmarks</a>
       <span id="nav-user" class="nav-user"></span>
     </nav>
     <div class="header-right">
+      <!-- Ask AI help opener (#19181): stays empty unless the hub serves the
+           panel script below, which it does only when Ask is on. -->
+      <span id="hive-ask-slot"></span>
       <span id="hub-version"></span>
       <a href="#" class="header-link" onclick="fetch('/api/auth/logout',{method:'POST'}).then(function(){location.href='/'});return false;">Logout</a>
     </div>
   </header>
 
   <div class="content">
+    <!-- Hub getting-started gate (RFC #22969; the hub half of the spoke gate
+         #23061 landed). While the viewer's ONLY hive is still being set up —
+         forge app not configured, no model provider signed in — My Hives
+         shows the setup path instead of the fleet table. The state is the
+         spoke's own onboarding status ({done, steps}), read through
+         GET /api/saas/hives/{id}/onboarding; the step actions live in the
+         hive's dashboard, so each step links there. Presentation only: every
+         hub API keeps answering while the gate is up, and an unreachable or
+         older spoke (status unknown) never gates the page. -->
+    <div id="hub-onboarding-gate" hidden>
+      <div class="hub-gate-card" data-hive-section="hub-onboarding-gate">
+        <p class="section-label">Getting started</p>
+        <h2 id="hub-gate-hive-name">Your hive</h2>
+        <p class="hub-gate-progress-line"><span id="hub-gate-progress-text"></span></p>
+        <progress id="hub-gate-progress-bar" max="2" value="0"></progress>
+        <p class="hub-gate-note" id="hub-gate-note">Finish these steps to open the dashboard. Agents keep working while this gate is up.</p>
+        <div id="hub-gate-steps"></div>
+        <a class="hv-btn btn-primary hub-gate-open" id="hub-gate-open" href="#" target="_blank" rel="noopener">Open your hive dashboard</a>
+      </div>
+    </div>
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:var(--sp-8)">
       <div>
         <p class="section-label">Dashboard</p>
         <h1>My Hives</h1>
         <p class="subtitle">Hive instances you own or have access to</p>
-        <p style="margin-top:var(--sp-4);padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--hub-dashboard-accent) 8%,transparent);font-size:0.85rem">👋 New to Hive? Read the <a href="https://docs.kubestellar.io/docs/hive/getting-started" target="_blank" rel="noopener" style="color:var(--amber);font-weight:700">Getting Started Guide</a> before diving in.</p>
+        <p id="profile-share-link" hidden><a href="/profile-share">Profile sharing</a></p>
+        <!-- GitHub login link (#19992, UI #20467): shown only to a non-GitHub
+             sign-in on a hub with GitHub OAuth configured. loadGitHubLink()
+             fills it from GET /api/auth/github-link. -->
+        <div id="github-link-panel" class="github-link-panel" hidden></div>
+        <p style="margin-top:var(--sp-4);padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--hub-dashboard-accent) 8%,transparent);font-size:0.85rem">👋 New to Hive? Read the <a href="https://docs.hivecommons.dev/docs/hive/getting-started" target="_blank" rel="noopener" style="color:var(--amber);font-weight:700">Getting Started Guide</a> before diving in.</p>
         <p id="benchmarks-pointer" class="benchmarks-pointer">📊 See how models perform across the fleet &mdash; merge rate, CI first-try and estimated cost per PR, from real hive output. <a href="https://hivecommons.dev/benchmarks/" target="_blank" rel="noopener">Open the benchmarks ↗</a></p>
+        <!-- Hub skin card (RFC #22969 S-45): the look this dashboard wears,
+             swappable in one click. The built-ins come from the public
+             /api/skins; the Gallery link opens the marketplace storefront
+             (the hub's /skins redirects there too). The card stays hidden
+             when the skin engine does not answer, so a hub build without
+             skins keeps today's page exactly. -->
+        <div id="hub-skin-card" class="hub-skin-card" hidden>
+          <span class="hub-skin-dots" id="hub-skin-dots" aria-hidden="true"></span>
+          <span class="hub-skin-name" id="hub-skin-name">Skin</span>
+          <button type="button" class="hub-skin-change" id="hub-skin-change" aria-expanded="false" aria-controls="hub-skin-picker">Change</button>
+          <a class="hub-skin-gallery" href="/skins" target="_blank" rel="noopener" title="Browse the skin marketplace">Gallery ↗</a>
+          <div id="hub-skin-picker" class="hub-skin-picker" hidden>
+            <button type="button" class="hub-skin-option" data-hub-skin="">
+              <span class="hub-skin-dots" aria-hidden="true"></span>
+              <span>Default (safe mode)</span>
+            </button>
+            <a class="hub-skin-more" href="/skins" target="_blank" rel="noopener">More skins in the gallery ↗</a>
+          </div>
+        </div>
+        <!-- Skin Jam banner (RFC #22969 S-50): the two-week launch jam,
+             admin-set on the hub (skin-jam.json in the catalogue root) and
+             shown only while its window is open. Presentation only. -->
+        <div id="hub-skin-jam" class="hub-skin-jam" hidden>
+          <span class="hub-skin-jam-title" id="hub-skin-jam-title">Skin Jam</span>
+          <span class="hub-skin-jam-text" id="hub-skin-jam-text"></span>
+          <a class="hub-skin-jam-link" id="hub-skin-jam-link" href="/skins" target="_blank" rel="noopener">Enter ↗</a>
+        </div>
+        <!-- Skin of the Week (RFC #22969 S-50): the catalogue's spotlight
+             pick — admin-pinned or top-rated — with a live preview link.
+             Presentation only; hidden when the catalogue is empty. -->
+        <div id="hub-skin-week" class="hub-skin-week" hidden>
+          <span class="hub-skin-dots" id="hub-skin-week-dots" aria-hidden="true"></span>
+          <span class="hub-skin-week-label">Skin of the Week</span>
+          <span class="hub-skin-week-name" id="hub-skin-week-name">Skin</span>
+          <span class="hub-skin-week-meta" id="hub-skin-week-meta"></span>
+          <a class="hub-skin-week-link" id="hub-skin-week-preview" href="/skins" target="_blank" rel="noopener">Preview ↗</a>
+          <a class="hub-skin-week-link" id="hub-skin-week-detail" href="/skins" target="_blank" rel="noopener">Gallery ↗</a>
+        </div>
         <p id="latest-image-sha" style="font-size:0.7rem;color:var(--muted);margin-top:var(--sp-2)"></p>
         <!-- Image-pulls bar chart: per-release container-image PULLS of the
              public spoke image (ghcr.io/hivecommons/hive), bucketed by the
@@ -857,10 +1061,10 @@
              /get-started (files a provision request via POST
              /api/saas/request-provision). Shown when the user has NO hosted
              quota (cannot self-create); hidden otherwise. No new modal. -->
-        <a class="hv-btn btn-primary btn-primary" id="btn-request-hive" href="/get-started" style="display:none;text-decoration:none" title="We host the hive for you — files a provision request">Request a hive</a>
+        <a class="hv-btn btn-primary btn-primary hosted-fleet-only" id="btn-request-hive" href="/get-started" style="display:none;text-decoration:none" title="We host the hive for you — files a provision request">Request a hive</a>
         <!-- Self-create path, for users who DO have hosted quota. Hidden when the
              user has no quota (the Request-a-hive link above takes over). -->
-        <button class="hv-btn btn-primary btn-primary" id="btn-add-hive" disabled onclick="document.getElementById('create-modal').style.display='flex';hiveHubRememberModalOpen(document.getElementById('create-modal'))">+ Add Hosted Hive</button>
+        <button class="hv-btn btn-primary btn-primary hosted-fleet-only" id="btn-add-hive" disabled onclick="document.getElementById('create-modal').style.display='flex';hiveHubRememberModalOpen(document.getElementById('create-modal'))">+ Add Hosted Hive</button>
       </div>
     </div>
 
@@ -884,7 +1088,11 @@
     <!-- Usage renders ABOVE the attention strip on purpose: the strip's drift
          pills filter the hive list, so the strip and the list it narrows must
          sit directly adjacent with no unrelated card between them. -->
-    <div id="usage-panel" style="display:none;margin-bottom:var(--sp-8)"></div>
+    <!-- data-hive-section registers the hub's panels as skin sections (RFC
+         #22969 S-32): a skin's layout rules (order, collapse, spans) and its
+         CSS target hub panels by these names, the same way spoke sections
+         are registered. -->
+    <div id="usage-panel" data-hive-section="usage-panel" style="display:none;margin-bottom:var(--sp-8)"></div>
     <div id="hive-drift-summary" style="display:none"></div>
     <div id="fleet-summary-tiles" style="display:none"></div>
     <div id="fleet-alerts-panel" style="display:none"></div>
@@ -914,6 +1122,13 @@
           <input type="text" id="hive-search" placeholder="Search hives — org, repo, cluster, branch, user… (space = OR)" oninput="onHiveSearchInput()" autocomplete="off">
           <button type="button" id="hive-search-clear" class="filter-chip filter-chip-clear" onclick="clearHiveSearch()">Clear</button>
         </div>
+        <div id="hive-contains-row" hidden>
+          <label class="hive-contains-label" for="hive-contains-q">Contains</label>
+          <input type="text" id="hive-contains-q" placeholder="Does each running build contain PR # or commit SHA?" onkeydown="if(event.key==='Enter'){event.preventDefault();runBuildContains()}" autocomplete="off">
+          <button type="button" id="hive-contains-go" class="filter-chip" onclick="runBuildContains()">Check</button>
+          <button type="button" id="hive-contains-clear" class="filter-chip filter-chip-clear" hidden onclick="clearBuildContains()">Clear</button>
+        </div>
+        <div id="hive-contains-result" class="hive-contains-result" role="status" aria-live="polite" hidden></div>
         <div id="hives-container"><div class="loading">Loading your hives...</div></div>
       </div>
     </div>
@@ -930,7 +1145,7 @@
       <div id="selfservice-list"></div>
     </div>
 
-    <div id="public-hives-section" style="display:none;margin-top:48px">
+    <div id="public-hives-section" data-hive-section="public-hives-section" style="display:none;margin-top:48px">
       <h2 style="font-size:1.3rem;color:var(--hub-dashboard-accent);margin-bottom:var(--sp-6)">Public Hives</h2>
       <div id="public-hives-container"></div>
     </div>
@@ -947,8 +1162,9 @@
         <!-- NPS feedback from every hive's dashboard (#9610). Double gated:
              this section is hidden until the admin check passes, and
              /api/admin/nps is behind requireAdmin. Free text is rendered with
-             textContent only, never as markup. Empty/disabled fleets still show
-             the existing no-responses state instead of hiding the section. -->
+             textContent only, never as markup. A hub with NPS switched off and
+             no stored response hides the whole section (#20197); an enabled
+             hub with no responses yet keeps the no-responses state. -->
         <div id="nps-container"></div>
       </div>
     </div>
@@ -968,9 +1184,10 @@
             <div>
               <div class="hub-admins-title">Hub admins</div>
               <div class="fs-sm text-muted">Root admins come from hub configuration. Root admins can add or remove UI-granted admins.</div>
+              <div id="hub-admins-id-hint" class="fs-sm text-muted">Enter the admin's GitHub login.</div>
             </div>
             <form id="hub-admins-add" class="hub-admins-add" onsubmit="grantHubAdmin(event)">
-              <input id="hub-admins-login" class="hub-admins-login" type="text" placeholder="GitHub login" autocomplete="off">
+              <input id="hub-admins-login" class="hub-admins-login" type="text" placeholder="GitHub login" aria-label="GitHub login" autocomplete="off">
               <button class="hv-btn btn-primary" type="submit">Add admin</button>
             </form>
           </div>
@@ -1010,7 +1227,7 @@
     </div>
 
 
-    <div id="notifications-section" hidden>
+    <div id="notifications-section" data-hive-section="notifications-section" hidden>
       <h2>Hub Admin &mdash; Notifications</h2>
       <span id="notifications-save-status"></span>
       <div class="card">
@@ -1034,7 +1251,7 @@
       </div>
     </div>
 
-    <div id="cluster-health-section" style="display:none;margin-top:48px">
+    <div id="cluster-health-section" data-hive-section="cluster-health-section" class="hosted-fleet-only" style="display:none;margin-top:48px">
       <div onclick="toggleClusterHealth()" style="display:flex;align-items:center;gap:var(--sp-4);cursor:pointer;user-select:none;margin-bottom:var(--sp-6)">
         <span id="cluster-health-toggle" style="font-size:0.7rem;color:var(--muted);transition:transform 0.2s">&#9654;</span>
         <h2 style="font-size:1.3rem;color:var(--hub-dashboard-accent);margin:var(--sp-0)">Cluster Health</h2>
@@ -1052,31 +1269,48 @@
          the env/clusters.json defaults, which remain only as initial values.
          Admin-gated twice: hidden until the admin check passes, and the
          endpoints are behind requireAdmin. -->
-    <div id="scale-controls-section" style="display:none;margin-top:48px">
+    <div id="scale-controls-section" data-hive-section="scale-controls-section" style="display:none;margin-top:48px">
       <div onclick="toggleScaleControls()" style="display:flex;align-items:center;gap:var(--sp-4);cursor:pointer;user-select:none;margin-bottom:var(--sp-6)">
         <span id="scale-controls-toggle" style="font-size:0.7rem;color:var(--muted);transition:transform 0.2s">&#9654;</span>
         <h2 style="font-size:1.3rem;color:var(--hub-dashboard-accent);margin:var(--sp-0)">Scale Controls</h2>
-        <span id="scale-controls-summary" style="font-size:0.8rem;color:var(--muted);margin-left:var(--sp-4)"></span>
+        <span id="scale-controls-summary" class="hosted-fleet-only" style="font-size:0.8rem;color:var(--muted);margin-left:var(--sp-4)"></span>
       </div>
       <div id="scale-controls-body" style="display:none">
-        <div style="font-size:0.8rem;color:var(--muted);margin-bottom:var(--sp-5)">
+        <!-- The fleet knobs and per-cluster limits are hosted-fleet controls
+             (#20199); the optional feature panels stay in self-hosted mode. -->
+        <div class="hosted-fleet-only" style="font-size:0.8rem;color:var(--muted);margin-bottom:var(--sp-5)">
           Fleet throughput knobs. Blank/0 = use the default shown. Changes apply live
           (worker-count reductions apply on the next hub restart).
         </div>
-        <div id="scale-globals" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:var(--sp-5);margin-bottom:var(--sp-6)"></div>
-        <div style="font-size:0.85rem;color:var(--text);margin:var(--sp-5) var(--sp-0) var(--sp-4);font-weight:600">Per-cluster limits</div>
-        <div class="table-wrap"><table style="width:100%;font-size:0.85rem"><thead><tr>
+        <div id="scale-globals" class="hosted-fleet-only" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:var(--sp-5);margin-bottom:var(--sp-6)"></div>
+        <!-- Optional feature panels (#20197): each panel is hidden while its
+             feature is off, so a disabled feature takes no space. The one
+             optional-features-off line names what is off and how to turn it on. -->
+        <div id="customers-share-setting" class="customers-share-setting" hidden>
+          <h3>Customers profile sharing</h3>
+          <p>In force: <strong id="customers-share-effective">Unknown</strong> · Default: Off</p>
+          <p id="customers-share-counts" class="customers-share-counts" hidden></p>
+          <p>Set <code>HIVE_HUB_CUSTOMERS_SHARE_ENABLED</code> on the hub to enable the personal profile and consent page. The environment is authoritative; this setting cannot be changed here. A hive receives a person's real name, organization or country only after that person consents for that hive, and only values they entered themselves. Counts above are per hive; no person or value is shown.</p>
+        </div>
+        <div id="ask-setting" class="customers-share-setting" hidden>
+          <h3>Ask AI help <a href="https://github.com/hivecommons/hive/blob/v5/src/docs/hub-deployment.md#ask-ai-help" target="_blank" rel="noopener noreferrer" aria-label="Help: Ask AI help">?</a></h3>
+          <p>In force: <strong id="ask-effective">Unknown</strong> · Default: Off</p>
+          <p>Set <code>HIVE_ASK_ENABLED</code> and the Kapa values on the hub to show an Ask panel on this dashboard. When on, a signed-in person's question and the label of the section they are in are sent to Kapa.ai after they confirm a notice; nothing else is sent. The environment is authoritative; this setting cannot be changed here.</p>
+        </div>
+        <p id="optional-features-off" class="fs-sm text-muted" hidden></p>
+        <div class="hosted-fleet-only" style="font-size:0.85rem;color:var(--text);margin:var(--sp-5) var(--sp-0) var(--sp-4);font-weight:600">Per-cluster limits</div>
+        <div class="table-wrap hosted-fleet-only"><table style="width:100%;font-size:0.85rem"><thead><tr>
           <th style="text-align:left">Cluster</th><th style="text-align:right">Hives</th><th style="text-align:right">Pool avail</th>
           <th style="text-align:right">Max hives</th><th style="text-align:right">Pool min</th><th style="text-align:right">Pool target</th>
         </tr></thead><tbody id="scale-clusters-body"></tbody></table></div>
-        <div style="display:flex;align-items:center;gap:var(--sp-5);margin-top:14px">
+        <div class="hosted-fleet-only" style="display:flex;align-items:center;gap:var(--sp-5);margin-top:14px">
           <button class="hv-btn btn-primary btn-primary" onclick="saveScaleSettings()">Save Scale Settings</button>
           <span id="scale-save-status" style="font-size:0.8rem;color:var(--muted)"></span>
         </div>
       </div>
     </div>
 
-    <div id="reach-section" style="display:none;margin-top:48px">
+    <div id="reach-section" data-hive-section="reach-section" style="display:none;margin-top:48px">
       <div onclick="toggleReach()" style="display:flex;align-items:center;gap:var(--sp-4);cursor:pointer;user-select:none;margin-bottom:var(--sp-6)">
         <span id="reach-toggle" style="font-size:0.7rem;color:var(--muted);transition:transform 0.2s">&#9654;</span>
         <h2 style="font-size:1.3rem;color:var(--hub-dashboard-accent);margin:var(--sp-0)">PR Reach</h2>
@@ -1305,7 +1539,11 @@
       var pill = '<span class="journey-badge ' + tone + '" title="' + escAttr(tip) + '">' + esc(label) + '</span>';
       var fw = '<div class="fs-2xs text-muted">' + esc(c.frameworks.join(', ')) + '</div>';
       if (h.dashboardUrl && !h.dashboardUrl.includes('localhost')) {
-        return '<a href="' + escAttr(h.dashboardUrl) + '#config/governor/Compliance" target="_blank" title="Open this hive&#39;s Settings → Compliance tab" class="compliance-link">' + pill + '</a>' + fw;
+        /* Through the /open handoff when the row has one, so a hive that is
+           down or upgrading gets the hub's waiting page rather than the
+           router's error page (#20912); the fragment survives the redirects. */
+        var complianceBase = hiveOpenURL(h) || h.dashboardUrl;
+        return '<a href="' + escAttr(complianceBase) + '#config/governor/Compliance" target="_blank" title="Open this hive&#39;s Settings → Compliance tab" class="compliance-link">' + pill + '</a>' + fw;
       }
       return pill + fw;
     }
@@ -2747,7 +2985,8 @@
     }
 
     /* ---- Clickable user avatars ---------------------------------------
-       Every face in this dashboard is a link to that person's GitHub profile.
+       Every GitHub face in this dashboard is a link to that person's GitHub
+       profile. A face from another identity provider has no link.
        The avatar IS the affordance: a separate ↗ glyph or a separately-linked
        username next to it was two controls for one destination, so those are
        gone and the picture carries the click.
@@ -3118,7 +3357,92 @@
     // and the tooltip apply their own public-GitHub default.
     function hiveForgeHost(h) {
       if (!h) return '';
+      /* A hive on Forgejo, Gitea or GitLab reports that forge beside
+         githubHost, which for such a spoke is only the github.com default of
+         an empty github block (hivecommons/hive#20181). Its host comes from
+         the forge's base URL; '' when the spoke reported none. */
+      if (hiveForgeKind(h)) {
+        var base = hiveForgeBaseURL(h);
+        return base ? base.replace(/^https?:\/\//, '').split('/')[0] : '';
+      }
       return h.githubHost || h.github_host || h.default_forge || '';
+    }
+
+    // GITHUB_REPO_ICON_SVG is the GitHub mark shown beside a GitHub hive's repo.
+    var GITHUB_REPO_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" style="vertical-align:middle"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>';
+
+    // FORGE_KIND_LABELS names the non-GitHub forges a hive row can report
+    // (RegistryEntry.forgeKind). A kind not listed here renders as GitHub.
+    var FORGE_KIND_LABELS = {forgejo: 'Forgejo', gitea: 'Gitea', gitlab: 'GitLab'};
+
+    // hiveForgeKind returns the hive's non-GitHub forge kind, or '' for a
+    // GitHub hive (and for a spoke too old to report one).
+    function hiveForgeKind(h) {
+      var k = String((h && h.forgeKind) || '').toLowerCase();
+      return Object.prototype.hasOwnProperty.call(FORGE_KIND_LABELS, k) ? k : '';
+    }
+
+    // hiveForgeBaseURL returns the instance root of a non-GitHub hive's forge
+    // ("https://code.example.org"), or '' when it is not a plain http(s) URL.
+    // The hub sanitizes it already; this keeps the href safe on its own.
+    function hiveForgeBaseURL(h) {
+      if (!hiveForgeKind(h)) return '';
+      var u = String(h.forgeBaseUrl || '').replace(/\/+$/, '');
+      return /^https?:\/\/[A-Za-z0-9.-]+(:[0-9]+)?(\/[A-Za-z0-9._\/-]*)?$/.test(u) ? u : '';
+    }
+
+    // hiveRepoURL links owner/repo on the forge the hive's repos live on: the
+    // forge's base URL for Forgejo/Gitea/GitLab, else the GitHub host. A
+    // non-GitHub hive with no usable base URL gets '' (plain text), never a
+    // github.com link to a repository that does not exist there.
+    function hiveRepoURL(h, owner, repo) {
+      if (hiveForgeKind(h)) {
+        var base = hiveForgeBaseURL(h);
+        if (!base || !owner || !repo) return '';
+        return base + '/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo);
+      }
+      return ghRepoURL(hiveForgeHost(h), owner, repo);
+    }
+
+    // hiveForgePill is the Location pill for a hive row: githubHostPill for a
+    // GitHub hive, else the forge's host in its own colour, titled by kind.
+    function hiveForgePill(h) {
+      var kind = hiveForgeKind(h);
+      if (!kind) return githubHostPill(hiveForgeHost(h));
+      var label = FORGE_KIND_LABELS[kind];
+      return forgeHostPillHTML(hiveForgeHost(h) || label, 'var(--purple)', label);
+    }
+
+    // hiveHostLabel is the text the Location pill shows for a hive, so search
+    // and the host facet group a Forgejo hive under its own forge host, not
+    // github.com. Absent host on a GitHub hive means public GitHub.
+    function hiveHostLabel(h) {
+      var kind = hiveForgeKind(h);
+      if (kind) return hiveForgeHost(h) || FORGE_KIND_LABELS[kind];
+      return hiveForgeHost(h) || PAST_REQUESTS_DEFAULT_GITHUB_HOST;
+    }
+
+    // hiveForgeLabel names the forge a hive's repos live on, for tooltips.
+    function hiveForgeLabel(h) {
+      var kind = hiveForgeKind(h);
+      return kind ? FORGE_KIND_LABELS[kind] : 'GitHub';
+    }
+
+    // hiveAuthorIdentity is who the hive opens PRs/commits as: its forge user
+    // (forgejo.login, else ai_author) on a non-GitHub forge, else
+    // aiAuthorEffective. '' renders as "—".
+    function hiveAuthorIdentity(h) {
+      if (!h) return '';
+      return (hiveForgeKind(h) ? h.forgeLogin : h.aiAuthorEffective) || '';
+    }
+
+    // hiveRepoIconSVG is the 13px icon beside a hive's repo: the GitHub mark
+    // for a GitHub hive, a neutral git-branch glyph for any other forge.
+    function hiveRepoIconSVG(h) {
+      if (hiveForgeKind(h)) {
+        return '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" style="vertical-align:middle" role="img" aria-label="' + escAttr(hiveForgeLabel(h)) + '"><path d="M5 3.25a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Zm0 2.122a2.25 2.25 0 1 0-1.5 0v5.256a2.25 2.25 0 1 0 1.5 0V9.5h4.25A2.25 2.25 0 0 0 11.5 7.25v-.878a2.25 2.25 0 1 0-1.5 0v.878a.75.75 0 0 1-.75.75H5V5.372ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm6.5-8.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>';
+      }
+      return GITHUB_REPO_ICON_SVG;
     }
 
     function ghRepoURL(host, org, repo) {
@@ -3496,6 +3820,19 @@
       return (rank[role] || 0) >= (rank[tier] || 0);
     }
 
+    /* The role the hub's Manage Access endpoints honor (MyHiveEntry.accessRole).
+       On a self-registered spoke the heartbeat-reported owner shows as owner
+       but holds no hub access rights (#19653), so the Permissions entry must
+       not be offered on h.role alone. Falls back to h.role for a payload from
+       a hub that predates the field. */
+    function hubAccessRole(h) {
+      return typeof h.accessRole === 'string' ? h.accessRole : h.role;
+    }
+
+    function canManageAccess(h) {
+      return roleAtLeast(hubAccessRole(h), 'read-write');
+    }
+
     /* One-line description of what each grantable role allows. Shown as the
        native tooltip on every role <option>/<select> and as the inline hint
        under the Manage Access "Add User" role dropdown (#4144), so an owner
@@ -3620,20 +3957,24 @@
       }
       return lines.join('\n');
     }
-    function inlineAccessAvatar(a) {
+    function accessFace(a, px, label, extraStyle) {
       var uname = String(a.username || '');
-      var role = String(a.role || '');
-      var provider = a.provider || identityProviderFromKey(uname);
-      var extraStyle = 'border:1px solid ' + accessRoleColor(role) + ';background:var(--surface);flex:0 0 auto';
       // A non-GitHub key (ibmid/google/microsoft) has no github.com profile to
       // link to — linkedAvatar would build a 404'ing image and a link to
       // someone else's account by coincidence of URL-shape. userAvatar uses
       // the provider-stored avatar_url when present, else initials derived
       // from the real display label (never from the opaque provider:sub key).
-      var avatar = provider === 'github'
-        ? linkedAvatar(uname, INLINE_ACCESS_AVATAR_PX, accessAvatarTitle(a), extraStyle)
+      return (a.provider || identityProviderFromKey(uname)) === 'github'
+        ? linkedAvatar(uname, px, label, extraStyle)
         : userAvatar({display_name: a.display_label, avatar_url: a.avatar_url, github_username: uname},
-            INLINE_ACCESS_AVATAR_PX, extraStyle);
+            px, extraStyle);
+    }
+    function inlineAccessAvatar(a) {
+      var uname = String(a.username || '');
+      var role = String(a.role || '');
+      var provider = a.provider || identityProviderFromKey(uname);
+      var extraStyle = 'border:1px solid ' + accessRoleColor(role) + ';background:var(--surface);flex:0 0 auto';
+      var avatar = accessFace(a, INLINE_ACCESS_AVATAR_PX, accessAvatarTitle(a), extraStyle);
       if (provider === 'github') return avatar;
       // userAvatar returns a bare <img> with no title/tooltip and no profile
       // link (there is none to link to) — wrap it so the same rich tooltip
@@ -4097,7 +4438,10 @@
       var title = bad.map(function(a) { return a.restartProblem; }).join('\n');
       var label = 'agent restarts: ' + first.name + ' ×' + restartStormCount(first) + '/24h';
       if (bad.length > 1) label = bad.length + ' restart storms';
-      var reset = roleAtLeast(h.role, 'owner')
+      /* The reset is stored in the hub's SaaS record, so only a hive the hub
+         provisioned can take it; a heartbeat-registered spoke on a
+         self-hosted hub would only get a 404 (#20454). */
+      var reset = roleAtLeast(h.role, 'owner') && h.hubProvisioned
         /* Inline text action, not a full hv-btn: a padded button nested inside
            the pill inflates it to twice the height of its sibling pills. */
         ? '<button type="button" class="reset-agent-restarts" title="Reset restart counters for ' + escAttr(first.name) + '" data-hive-id="' + escAttr(h.id) + '" data-agent-name="' + escAttr(first.name) + '">reset</button>'
@@ -4159,6 +4503,30 @@
         '<div style="padding:0 0 1px 12px;color:var(--muted);font-size:0.65rem">' +
         esc('satisfies the method/model requirement') + '</div>';
     }
+
+    /* Per-event presentation: a colour and a short label per event kind, so the
+       timeline is scannable rather than a wall of text. Kinds come from the
+       Timeline* constants in timeline.go; unknown kinds fall through to a
+       neutral default so an older dashboard never renders a blank row. Defined
+       in this first script block because hoverEventRows reads it during
+       init()'s cached paint, before the timeline script block has run. */
+    var TIMELINE_KINDS = {
+      version_changed:   { label: 'Version',    color: '#3fb950' },
+      branch_changed:    { label: 'Branch',     color: '#60a5fa' },
+      went_offline:      { label: 'Offline',    color: '#f85149' },
+      came_online:       { label: 'Online',     color: '#3fb950' },
+      health_changed:    { label: 'Health',     color: '#f59e0b' },
+      upgrade_started:   { label: 'Upgrade',    color: '#60a5fa' },
+      upgrade_completed: { label: 'Upgraded',   color: '#3fb950' },
+      upgrade_stale:     { label: 'Stuck',      color: '#f85149' },
+      restarted:         { label: 'Restart',    color: '#f59e0b' },
+      acmm_changed:      { label: 'ACMM',       color: '#a371f7' },
+      agents_changed:    { label: 'Agents',     color: '#a371f7' },
+      github_app_changed:{ label: 'GitHub App', color: '#f59e0b' },
+      access:            { label: 'Access',     color: '#60a5fa' },
+      ownership:         { label: 'Ownership',  color: '#60a5fa' },
+      admin:             { label: 'Admin',      color: '#8b949e' }
+    };
 
     /* ---- Recent activity (hover panel) --------------------------------
        Events ride the My Hives payload as h.recentEvents (owner/admin only,
@@ -4359,8 +4727,7 @@
            TestSingleHoverPanelInvariant), not that the panel's contents are
            tooltip-free. */
         return '<div style="display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-1) var(--sp-0)">' +
-          linkedAvatar(a.username, PANEL_ACCESS_AVATAR_PX,
-            accessAvatarTitle(a), 'flex:0 0 auto') +
+          accessFace(a, PANEL_ACCESS_AVATAR_PX, accessAvatarTitle(a), 'flex:0 0 auto') +
           '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.username) + '</span>' +
           '<span style="color:' + rc + ';font-size:var(--fs-2xs);font-weight:600;white-space:nowrap">' + esc(a.role) + '</span>' +
           '</div>';
@@ -4550,15 +4917,14 @@
     }
 
     function dashboardLink(h) {
-      var isHosted = h.hiveType === 'hosted' || (h.id && (h.id.startsWith('hosted-') || h.id.startsWith('saas-')));
-      // Open hosted spokes via the hub's SSO handoff endpoint so the user's hub
-      // login follows them to the spoke (no second GitHub login), including for
-      // direct-route/firewalled spokes that the hub nginx can't front. The
-      // endpoint mints a signed, single-hive token and 302s to the spoke's /sso;
-      // if SSO can't be used it falls back to the plain dashboard URL. The
-      // visible label still shows the spoke host.
-      if (isHosted && h.id) {
-        var ssoHref = '/api/saas/hives/' + encodeURIComponent(h.id) + '/open';
+      // Open the spoke via the hub's SSO handoff endpoint (hiveOpenURL) so the
+      // user's hub login follows them to the spoke (no second GitHub login),
+      // including for direct-route/firewalled spokes that the hub nginx can't
+      // front. The endpoint mints a signed, single-hive token and 302s to the
+      // spoke's /sso; if SSO can't be used it falls back to the plain dashboard
+      // URL. The visible label still shows the spoke host.
+      var ssoHref = hiveOpenURL(h);
+      if (ssoHref) {
         var label = (h.dashboardUrl && !h.dashboardUrl.includes('localhost'))
           ? h.dashboardUrl.replace(/^https?:\/\//, '').substring(0, 30) + '...'
           : esc(h.id) + '.hive...';
@@ -4588,6 +4954,28 @@
       var isH = h.hiveType === 'hosted' || (h.id && (h.id.startsWith('hosted-') || h.id.startsWith('saas-')));
       if (isH && _hubSpokeDomain) return 'https://' + h.id + '.' + _hubSpokeDomain;
       return '';
+    }
+
+    /* hiveOpenURL is the single place the hive list decides whether a row
+       opens through the hub's SSO handoff (/api/saas/hives/<id>/open) or links
+       its dashboard directly; dashboardLink, spokeOpenLink and the hive-name
+       cell all read it so they cannot drift (#19617). Every row with somewhere
+       to go takes the handoff: hosted rows always (the hub derives their host),
+       any other row once it reports a dashboard URL. A self-hosted spoke that
+       holds HIVE_HUB_SECRET verifies the token and signs the user in; one
+       without a verification key answers /sso with its own GitHub sign-in, and
+       a hub with no secret redirects straight to the dashboard, so neither is
+       worse than a direct link. Self-service (SELFSERVICE_ID_PREFIX, byo-)
+       spokes never get the hub secret (#18060), so /open would only add a
+       click: they, and rows with no dashboard URL, get '' and the caller falls
+       back to resolvedBase(h) or plain text. */
+    function hiveOpenURL(h) {
+      if (!h || !h.id) return '';
+      var id = String(h.id);
+      if (id.indexOf(SELFSERVICE_ID_PREFIX) === 0) return '';
+      var isHosted = h.hiveType === 'hosted' || id.indexOf('hosted-') === 0 || id.indexOf('saas-') === 0;
+      if (!isHosted && !resolvedBase(h)) return '';
+      return '/api/saas/hives/' + encodeURIComponent(id) + '/open';
     }
 
     /* SSO_NAV_ATTR marks an anchor whose href is a DISPLAY url (the friendly
@@ -4689,12 +5077,29 @@
       }
     }
 
+    /* The viewer's own face links to their own profile, like every other
+       GitHub face in the dashboard. avatar_url comes from the auth payload (it
+       is GitHub's CDN URL, not derivable from the login), so this one builds
+       its <img> directly rather than via avatarImg — but the anchor, the
+       role tooltip, and the initials fallback on load failure are shared.
+       NAV_AVATAR_PX mirrors the .nav-avatar CSS rule's fixed 28px size, so
+       the fallback SVG matches the box it is replacing. Any other viewer
+       gets the <img> with no anchor, because their login is a display name
+       or an email, not a GitHub account. */
+    function navAvatarHTML(data, label) {
+      var img = '<img src="' + escAttr(data.avatar_url) + '" class="nav-avatar" alt="" ' +
+        'onerror="this.onerror=null;this.src=' + jsArg(avatarInitialsSVG(data.login, NAV_AVATAR_PX)) + '">';
+      return data.provider === 'github' ? avatarProfileLink(data.login, label, img) : img;
+    }
+
     async function loadUser() {
       try {
         var resp = await fetch('/api/auth/user');
         var data = await resp.json();
         applyImpersonationBanner(data);
+        applyHubMode(hubSelfHosted(data));
         if (data.authenticated) {
+          _personalProfileLinksAllowed = !data.impersonating;
           _isAdmin = !!data.hub_admin;
           _isRootAdmin = !!data.root_admin;
           /* The signed-in login is the ONE piece of viewer identity the hive
@@ -4708,17 +5113,8 @@
              normalizes to '' and renders the empty ＋ control. */
           _myCountry = normalizeCountryCode(data.country);
           var roleText = data.hub_admin ? 'Hub Admin' : 'User';
-          /* The viewer's own face links to their own profile, like every other
-             face in the dashboard. avatar_url comes from the auth payload (it is
-             GitHub's CDN URL, not derivable from the login), so this one builds
-             its <img> directly rather than via avatarImg — but the anchor, the
-             role tooltip, and the initials fallback on load failure are shared.
-             NAV_AVATAR_PX mirrors the .nav-avatar CSS rule's fixed 28px size, so
-             the fallback SVG matches the box it is replacing. */
           document.getElementById('nav-user').innerHTML =
-            avatarProfileLink(data.login, String(data.login || '') + ' — ' + roleText,
-              '<img src="' + escAttr(data.avatar_url) + '" class="nav-avatar" alt="" ' +
-              'onerror="this.onerror=null;this.src=' + jsArg(avatarInitialsSVG(data.login, NAV_AVATAR_PX)) + '">') +
+            navAvatarHTML(data, String(data.login || '') + ' — ' + roleText) +
             /* The viewer's country, immediately after their face — and, unlike
                every other flag in the dashboard, CLICKABLE, because this is the
                viewer's own record. Wrapped in a stable #nav-country host so a
@@ -4732,11 +5128,113 @@
             '<span id="nav-country">' + countryNavHTML(data.country) + '</span>' +
             '<span style="font-size:0.85rem">' + esc(data.login) + '</span>' +
             '<span style="font-size:0.65rem;color:var(--muted);margin-left:var(--sp-3)">' + roleText + '</span>';
+          /* Not awaited: the link panel is independent of the hive rows. An
+             admin viewing as someone else gets no panel, because every link
+             write is refused while impersonating. */
+          if (!data.impersonating) loadGitHubLink();
         }
       } catch(e) {}
     }
 
+    /* GitHub login link (#19992, UI #20467). A person signed in through an
+       OIDC provider proves a GitHub login by completing GitHub OAuth; the
+       start endpoint answers a 303 to GitHub, so it is a plain form POST (a
+       top-level navigation), not a fetch. The status payload carries when the
+       proof lapses (spokes refuse a proof older than 90 days) and whether
+       that is within a week, so the panel can ask for a new proof in time. */
+    var GITHUB_LINK_STATUS_PATH = '/api/auth/github-link';
+    var GITHUB_LINK_START_PATH = '/api/auth/github-link/start';
+    var GITHUB_LINK_UNLINK_PATH = '/api/auth/github-link/unlink';
+    /* The success redirect's query value (githubLinkDoneRedirect). */
+    var GITHUB_LINK_DONE_PARAM = 'linked';
+
+    function githubLinkDate(iso) {
+      var d = new Date(iso);
+      return isNaN(d.getTime()) ? String(iso || '') : d.toISOString().slice(0, 10);
+    }
+
+    /* A start form. With a login it re-proves that login (hidden field);
+       without one the person types the login GitHub must return. */
+    function githubLinkStartFormHTML(login, label) {
+      var field = login
+        ? '<input type="hidden" name="login" value="' + escAttr(login) + '">'
+        : '<label>GitHub login <input name="login" required maxlength="39" autocomplete="off" spellcheck="false" placeholder="your-github-login"></label>';
+      return '<form method="post" action="' + GITHUB_LINK_START_PATH + '">' + field +
+        '<button type="submit" class="hv-btn btn-primary btn-sm">' + esc(label) + '</button></form>';
+    }
+
+    /* The panel's HTML for a status payload, or '' when this viewer cannot
+       link (a GitHub sign-in, or a hub without GitHub OAuth). justLinked is
+       true right after the success redirect. */
+    function githubLinkPanelHTML(st, justLinked) {
+      if (!st || !st.linkable || !st.available) return '';
+      if (!st.github_login) {
+        return '<p>Link the GitHub login you use, so the hives you open from here show your contributor profile. ' +
+          'GitHub asks you to sign in, and the account it returns must be the login you type.</p>' +
+          githubLinkStartFormHTML('', 'Link GitHub');
+      }
+      var login = st.github_login;
+      var lapses = githubLinkDate(st.lapses_at);
+      var html = '';
+      if (justLinked) html += '<p class="github-link-notice" role="status">Linked GitHub login ' + esc(login) + '.</p>';
+      html += '<p>GitHub: <strong>' + esc(login) + '</strong> &middot; proven ' + esc(githubLinkDate(st.linked_at)) +
+        ' &middot; ' + (st.lapsed ? 'lapsed ' : 'lapses ') + esc(lapses) + '</p>';
+      if (st.lapsed) {
+        html += '<p class="github-link-notice" data-status="error" role="alert">Your GitHub link lapsed on ' + esc(lapses) +
+          '. Hives no longer use it. Prove it again to restore it.</p>';
+      } else if (st.lapse_soon) {
+        html += '<p class="github-link-notice" data-status="warn" role="alert">Your GitHub link lapses on ' + esc(lapses) +
+          '. Prove it again before then to keep it.</p>';
+      }
+      return html + githubLinkStartFormHTML(login, 'Prove again') +
+        ' <button type="button" class="hv-btn btn-sm" onclick="unlinkGitHub()">Unlink</button>';
+    }
+
+    async function loadGitHubLink() {
+      var panel = document.getElementById('github-link-panel');
+      if (!panel) return;
+      try {
+        var resp = await fetch(GITHUB_LINK_STATUS_PATH);
+        if (!resp.ok) { panel.hidden = true; return; }
+        var st = await resp.json();
+        var justLinked = new URLSearchParams(location.search).get('github_link') === GITHUB_LINK_DONE_PARAM;
+        var html = githubLinkPanelHTML(st, justLinked);
+        panel.innerHTML = html;
+        panel.hidden = !html;
+      } catch (e) { panel.hidden = true; }
+    }
+
+    async function unlinkGitHub() {
+      try {
+        var resp = await fetch(GITHUB_LINK_UNLINK_PATH, {method: 'POST'});
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      } catch (e) {
+        var panel = document.getElementById('github-link-panel');
+        if (panel) panel.insertAdjacentHTML('afterbegin',
+          '<p class="github-link-notice" data-status="error" role="alert">Could not unlink GitHub (' + esc(e.message) + '). Try again.</p>');
+        return;
+      }
+      if (history.replaceState) history.replaceState(null, '', location.pathname);
+      loadGitHubLink();
+    }
+
     var _userQuota = 0, _userUsed = 0, _isAdmin = false, _isRootAdmin = false;
+    /* HIVE_HUB_MODE=self-hosted (#20199, server side #20196): the hub
+       provisions no hives, so hosted-fleet controls are hidden and Register
+       your own hive is the only way to add one. False until loadUser() reads
+       hub_mode; an absent or any other value keeps the hosted dashboard. */
+    var _hubSelfHosted = false;
+    var HUB_MODE_SELF_HOSTED = 'self-hosted';
+    function hubSelfHosted(data) {
+      return !!data && String(data.hub_mode || '').toLowerCase() === HUB_MODE_SELF_HOSTED;
+    }
+    function applyHubMode(selfHosted) {
+      _hubSelfHosted = !!selfHosted;
+      document.documentElement.classList.toggle('hub-self-hosted', _hubSelfHosted);
+    }
+    var _personalProfileLinksAllowed = false;
+    var _profileShareHiveIDs = new Set();
+    var _profileShareHiveSignature = '';
     /* Lowercased login of the signed-in viewer, set by loadUser(). Empty until
        that resolves, and empty is safe: hiveAccessAvatars() then simply omits
        nobody, which is a cosmetic over-render for one paint rather than a
@@ -4792,6 +5290,13 @@
     var _releaseChannels = [];
     var _candidateBypassesSchedule = false;
     var _channelTargets = [];
+    /* HIVE_HUB_RELEASE_TRACKING_DISABLED (#20188), from /api/saas/my-hives.
+       With tracking off the latest image is never resolved, so every
+       "waiting for latest version" affordance (spinner, dimmed Upgrade, auto
+       checkbox, channel block, image-pulls line) would wait forever. When
+       set, those are hidden and RELEASE_TRACKING_OFF_HTML says why. */
+    var _releaseTrackingDisabled = false;
+    var RELEASE_TRACKING_OFF_HTML = '<span class="release-tracking-off" title="HIVE_HUB_RELEASE_TRACKING_DISABLED is set: the hub does not look up the latest release, so it offers no upgrade target to itself or its spokes">Release tracking is off</span>';
     var _stablePromotion = {auto_promote: true, soak_hours: 24, maintained_hives: []};
     /* Parent domain for hosted-tenant URLs, from the server (hub_spoke_domain).
        Empty until the first payload lands, and the link builders below treat
@@ -6308,8 +6813,9 @@
         /* The GitHub host is shown as a pill in the Location column, so it has
            to be searchable too — "github.ibm.com" is how an admin narrows to
            the GHE fleet. Absent means public GitHub, which is what the pill
-           renders, so search on that same default rather than nothing. */
-        h.githubHost || PAST_REQUESTS_DEFAULT_GITHUB_HOST
+           renders, so search on that same default rather than nothing. A
+           Forgejo/Gitea/GitLab hive searches on its forge host instead. */
+        hiveHostLabel(h)
       ];
       (h.repos || []).forEach(function(r) { parts.push(r); });
       (h.access || []).forEach(function(a) {
@@ -6329,6 +6835,90 @@
         if (hay.indexOf(terms[i]) !== -1) return true; /* OR */
       }
       return false;
+    }
+
+    /* "Does this build contain PR #N?" (#18915). The hub answers from git
+       ancestry of the commit each hive already reports: yes, no, or unknown.
+       Unknown is never a guess: the commit may be unresolvable, the PR missing,
+       or the lookup may have failed, and the reason says which. */
+    var _buildContainsSeq = 0;
+
+    /* One line per hive on top of the answer: how far behind its channel the
+       hive is, and the newest image commit next to the newest merged commit,
+       so "merged, not yet built" reads as such and not as a lost change. */
+    function buildContainsNote(row) {
+      if (!row) return '';
+      var parts = [];
+      if (row.commitsBehindTarget !== undefined && row.commitsBehindTarget !== null) {
+        parts.push(row.commitsBehindTarget + ' behind ' + (row.behindTargetRef || 'its channel'));
+      }
+      if (row.behindTargetSHA) parts.push('newest image ' + row.behindTargetSHA);
+      if (row.branchTipSHA) parts.push('newest merged ' + row.branchTipSHA);
+      return parts.join(' · ');
+    }
+
+    function renderBuildContains(resp, err, rowsById) {
+      if (err || !resp) return '<div class="hive-contains-head">' + esc(err || 'Lookup failed; try again.') + '</div>';
+      var q = resp.query || {};
+      var head = q.kind === 'pr' ? 'PR #' + q.pr : 'commit ' + (q.commit || '');
+      if (resp.commit) head += ' (tested as ' + resp.commit.slice(0, 7) + ')';
+      if (resp.reason) head += ': ' + resp.reason;
+      var html = '<div class="hive-contains-head">' + esc(head) + '</div>';
+      var hives = resp.hives || [];
+      if (!hives.length) return html + '<div class="hive-contains-note">No hives to check.</div>';
+      hives.forEach(function(h) {
+        var verdict = h.contains === 'yes' || h.contains === 'no' ? h.contains : 'unknown';
+        var note = buildContainsNote(rowsById && rowsById[h.id]);
+        var reason = h.reason || '';
+        html += '<div class="hive-contains-item">' +
+          '<span>' + esc(h.name || h.id) + '</span>' +
+          '<span class="hive-contains-sha">' + esc((h.commit || '').slice(0, 7) || 'no commit') + '</span>' +
+          (h.channel ? '<span class="hive-contains-note">' + esc(h.channel) + '</span>' : '') +
+          '<span class="hive-contains-chip ' + verdict + '" title="' + escAttr(reason) + '">' + esc(verdict) + '</span>' +
+          (reason ? '<span class="hive-contains-note">' + esc(reason) + '</span>' : '') +
+          (note ? '<span class="hive-contains-note">' + esc(note) + '</span>' : '') +
+          '</div>';
+      });
+      return html;
+    }
+
+    function clearBuildContains() {
+      _buildContainsSeq++;
+      var input = document.getElementById('hive-contains-q');
+      var out = document.getElementById('hive-contains-result');
+      var clearBtn = document.getElementById('hive-contains-clear');
+      if (input) input.value = '';
+      if (out) { out.hidden = true; out.innerHTML = ''; }
+      if (clearBtn) clearBtn.hidden = true;
+    }
+
+    function runBuildContains() {
+      var input = document.getElementById('hive-contains-q');
+      var out = document.getElementById('hive-contains-result');
+      var clearBtn = document.getElementById('hive-contains-clear');
+      if (!input || !out) return;
+      var q = (input.value || '').trim();
+      if (!q) { clearBuildContains(); return; }
+      var seq = ++_buildContainsSeq;
+      out.hidden = false;
+      out.textContent = 'Checking…';
+      if (clearBtn) clearBtn.hidden = false;
+      var rowsById = {};
+      (_allDashHives || []).forEach(function(h) { if (h && h.id) rowsById[h.id] = h; });
+      fetch('/api/saas/build-contains?q=' + encodeURIComponent(q), { credentials: 'same-origin' })
+        .then(function(resp) {
+          if (resp.status === 401) { window.location.href = '/login'; return null; }
+          return resp.json().then(function(body) { return { ok: resp.ok, body: body }; });
+        })
+        .then(function(r) {
+          if (!r || seq !== _buildContainsSeq) return;
+          out.innerHTML = r.ok
+            ? renderBuildContains(r.body, '', rowsById)
+            : renderBuildContains(null, (r.body && r.body.error) || 'Lookup failed; try again.');
+        })
+        .catch(function() {
+          if (seq === _buildContainsSeq) out.innerHTML = renderBuildContains(null, 'Lookup failed; try again.');
+        });
     }
 
     /* onHiveSearchInput debounces then re-renders from the unfiltered cache so
@@ -6523,7 +7113,7 @@
       /* Absent host means public GitHub — bucket it under the same label the
          pill renders, not FACET_UNKNOWN, so old spokes group with github.com
          rather than forming a meaningless "—" bucket. */
-      f[FACET_GITHUB_HOST] = h.githubHost || PAST_REQUESTS_DEFAULT_GITHUB_HOST;
+      f[FACET_GITHUB_HOST] = hiveHostLabel(h);
       var flags = hiveStatusFlags(h);
       f[FACET_STATUS] = flags.degraded ? 'Degraded' : (h.online ? 'Online' : 'Offline');
       return f;
@@ -7317,34 +7907,17 @@
       } catch(e) { hiveToast('Error: ' + e.message, 'error'); loadHives(); }
     }
 
-    /* hiveLabel derives the two-line name-cell label from the hive's PROJECT
-       (org + primary repo) rather than by splitting h.name.
-
-       Why not h.name: the hub synthesises name as org + "/" + primaryRepo on
-       every heartbeat (see RegistryEntry construction in server.go), so
-       splitting it back apart is a lossy round-trip of the two fields we
-       already have on the row — and it breaks whenever either field itself
-       contains a slash. Live fleet evidence: a URL-parsing bug put a HOST in
-       the org position, so the listing showed 'github.ibm.com / forthehive'.
-       Reading org/primaryRepo directly makes the label reflect the project.
-
-       Precedence, most specific first:
-         1. org + primaryRepo  — the real project, the whole point
-         2. h.name             — a hive that reported a name but no project
-         3. h.id               — last resort, never blank
-
-       Returns {line1, line2}. line2 is '' whenever there is no SECOND thing
-       worth saying, so the caller never renders an empty link or a stray '/'.
-       An unassigned placeholder (org 'available-*' or 'placeholder', no
-       primaryRepo) therefore keeps showing its org on line 1 with no empty
-       second line — the same headline it shows today.
+    /* Derive the name and repository lines from project metadata, preserving a
+       custom name when present and avoiding an empty or repeated second line.
+       Duplicate titles are disambiguated by hiveLabel below.
+       Unassigned placeholders keep their org as the headline.
 
        primaryRepo is rendered VERBATIM, including any embedded slash
        ('enricom-ibm/jackrabbit' is a real live value produced by the same
        corruption). Taking only the last segment would silently hide half of
        a legitimate value, and the repo path is what the adjacent GitHub link
        resolves to — the label and the link must agree. */
-    function hiveLabel(h) {
+    function hiveBaseLabel(h) {
       if (!h) return { line1: '', line2: '' };
       var org = h.org || '';
       var repo = h.primaryRepo || '';
@@ -7380,6 +7953,21 @@
          old label showed (org on top, repo below), just with the repo now
          qualified by its org. */
       return { line1: fallback, line2: (repoLine === fallback ? '' : repoLine) };
+    }
+
+    function hiveLabel(h) {
+      var label = hiveBaseLabel(h);
+      if (!h) return label;
+      var peers = (_allDashHives || []).filter(function(other) {
+        return other && other.id !== h.id && hiveBaseLabel(other).line1 === label.line1;
+      });
+      if (!peers.length) return label;
+      var repo = label.line2;
+      var repoUnique = repo && peers.every(function(other) {
+        return hiveBaseLabel(other).line2 !== repo;
+      });
+      label.line1 += ' — ' + (repoUnique ? repo : (h.id || repo));
+      return label;
     }
 
     /* hiveNameSortValue is the value the Hive column SORTS on. It must track
@@ -7753,7 +8341,8 @@
                label says so; the JSON field keeps its original name. */
             renderUsageSection('By org / repo', d.byOrg, 'org') +
             renderUsageSection('By owner', d.byOwner, 'owner') +
-            renderUsageSection('By cluster', d.byCluster, 'cluster') +
+            /* A self-hosted hub runs no clusters of its own (#20199). */
+            (_hubSelfHosted ? '' : renderUsageSection('By cluster', d.byCluster, 'cluster')) +
           '</div>' +
           zeroHtml +
           '<div style="margin-top:10px;font-size:0.66rem;color:var(--muted);line-height:1.4">' + esc(d.currencyNote || '') + '</div>' +
@@ -7785,6 +8374,11 @@
         _userUsed = data.saas_used || 0;
         _allDashHives = data.hives || [];
         _hiveRegistry = data.hives || [];
+        var showProfileShare = _personalProfileLinksAllowed && data.customersShareEnabled === true;
+        var profileShareIDs = showProfileShare ? (data.profileShareHiveIDs || []) : [];
+        document.getElementById('profile-share-link').hidden = !showProfileShare;
+        _profileShareHiveIDs = new Set(profileShareIDs);
+        _profileShareHiveSignature = JSON.stringify(profileShareIDs);
         /* The fleet reference polygon behind every kite. Captured here rather
            than derived in the browser: it is the average over the SAME
            population the server scored, and recomputing it client-side from
@@ -7806,6 +8400,7 @@
         if (data.latest_shas) _latestSHAs = data.latest_shas;
         if (data.tracked_branches) _trackedBranchesList = data.tracked_branches;
         if (data.release_channels) _releaseChannels = data.release_channels;
+        _releaseTrackingDisabled = !!data.release_tracking_disabled;
         _candidateBypassesSchedule = !!data.candidate_bypasses_schedule;
         if (data.channel_targets) _channelTargets = data.channel_targets;
         if (data.stable_promotion) _stablePromotion = data.stable_promotion;
@@ -7957,7 +8552,11 @@
              its own above it, so neither reads as a subheading of the other. */
           if (lines) lines = '<div style="font-size:0.7rem;color:var(--muted);margin-bottom:var(--sp-1)">Latest available images:</div>' + lines;
           lines = chLines + lines;
-          shaEl.innerHTML = lines ? lines :'<div style="display:flex;align-items:center;gap:var(--sp-3);font-size:0.7rem;color:var(--muted)"><span style="display:inline-block;width:12px;height:12px;border:2px solid rgba(255,255,255,0.2);border-top-color:var(--hub-dashboard-accent);border-radius:50%;animation:spin 1s linear infinite"></span>Resolving latest available images…</div>';
+          /* Tracking off (#20188): the channel and branch rows could only
+             ever read "unknown" and the empty state would spin forever, so
+             one line says why instead. */
+          if (_releaseTrackingDisabled) shaEl.innerHTML = '<div>' + RELEASE_TRACKING_OFF_HTML + '</div>';
+          else shaEl.innerHTML = lines ? lines :'<div style="display:flex;align-items:center;gap:var(--sp-3);font-size:0.7rem;color:var(--muted)"><span style="display:inline-block;width:12px;height:12px;border:2px solid rgba(255,255,255,0.2);border-top-color:var(--hub-dashboard-accent);border-radius:50%;animation:spin 1s linear infinite"></span>Resolving latest available images…</div>';
         }
         var hubHash = data.hub_git_hash || '';
         var hubBranch = data.hub_git_branch || STABLE_BRANCH_LABEL;
@@ -7965,7 +8564,9 @@
           var el = document.getElementById('hub-version');
           if (el) {
             var hubBranchLatest = _latestSHAs[hubBranch] || _latestSHA;
-            var hubLatestUnknown = !hubBranchLatest;
+            /* Tracking off (#20188): "unknown" is permanent, not a wait, so
+               the waiting spinner and dimmed Upgrade below must not render. */
+            var hubLatestUnknown = !hubBranchLatest && !_releaseTrackingDisabled;
             var isCurrent = hubBranchLatest && sameShaJS(hubHash, hubBranchLatest);
             var hubUpgradeBtn = '';
             // Distinguish two states, matching the per-hive badges:
@@ -8008,21 +8609,16 @@
             if (isCurrent) { _hubUpgrading = false; }
             var hubAutoCheck = '';
             if (_isAdmin) {
-              hubAutoCheck = ' <label style="margin-left:var(--sp-3);font-size:var(--fs-2xs);color:var(--muted);cursor:pointer;white-space:nowrap" title="Auto-upgrade hub when a new image is available"><input type="checkbox" ' + (_hubAutoUpgrade ? 'checked' : '') + ' onchange="toggleHubAutoUpgrade(this.checked)" style="vertical-align:middle;margin-right:var(--sp-1);cursor:pointer">auto</label>';
-              /* Upgrade kill switches (admin-only): checked = paused. Titles
-                 carry who/when; the dashboard banner repeats it prominently.
-                 Rendered as ONE compact bordered column so the pair reads as a
-                 control cluster, stays vertically aligned with the header row,
-                 and wraps as a unit instead of the second toggle dangling onto
-                 its own line. */
-              hubAutoCheck += ' <span style="display:inline-flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);margin-left:var(--sp-4);padding:3px 8px;border:1px solid var(--border);border-radius:var(--r);background:var(--surface);vertical-align:middle;line-height:1.2">' +
-                upgradePauseToggleHTML('hub', 'hub upgrades',
-                'Kill switch: freeze the hub on its current build — no self-upgrades (auto or manual) until resumed') +
-                upgradePauseToggleHTML('spokes', 'spoke upgrades',
-                'Kill switch: freeze ALL automatic image changes to spokes, fleet-wide, until resumed') +
-                '</span>';
+              /* Tracking off: hub auto-upgrade has no target to roll to, so
+                 the checkbox would control nothing. */
+              if (!_releaseTrackingDisabled) hubAutoCheck = ' <label style="margin-left:var(--sp-3);font-size:var(--fs-2xs);color:var(--muted);cursor:pointer;white-space:nowrap" title="Auto-upgrade hub when a new image is available"><input type="checkbox" ' + (_hubAutoUpgrade ? 'checked' : '') + ' onchange="toggleHubAutoUpgrade(this.checked)" style="vertical-align:middle;margin-right:var(--sp-1);cursor:pointer">auto</label>';
+              /* Upgrade kill switches (admin-only); see upgradePauseClusterHTML
+                 for when each one is shown. */
+              hubAutoCheck += upgradePauseClusterHTML();
             }
-            var hubStatusIcon = hubLatestUnknown
+            var hubStatusIcon = (_releaseTrackingDisabled && !hubBranchLatest)
+              ? ' ' + RELEASE_TRACKING_OFF_HTML
+              : hubLatestUnknown
               ? ' <span style="display:inline-block;width:10px;height:10px;border:2px solid rgba(255,255,255,0.2);border-top-color:var(--hub-dashboard-accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:middle;margin-left:3px" title="Resolving latest version…"></span>'
               : isCurrent ? '<span style="color:var(--green);margin-left:3px" title="hub is on latest">✓</span>' : '<span style="color:var(--red);margin-left:3px" title="hub is behind latest ' + esc(hubBranchLatest) + '">↑</span>';
             var hubBranchPill = '<span style="display:inline-block;padding:1px 6px;border-radius:var(--r-pill);font-size:var(--fs-2xs);background:rgba(59,130,246,0.15);color:#60a5fa;border:1px solid rgba(59,130,246,0.3);margin-right:var(--sp-2)">' + esc(hubBranch) + '</span>';
@@ -8051,6 +8647,10 @@
            back to server order every REFRESH cycle. With no sort key set this
            returns _allDashHives unchanged, i.e. the previous behaviour. */
         renderHives(sortedDashHives());
+        /* Getting-started gate: re-evaluate with every fleet render so a step
+           finishing on the spoke opens the hub page without a reload. Not
+           awaited; the gate is presentation only. */
+        hubGateEvaluate();
         /* Persist AFTER a successful render: a payload we could not render must
            never be cached, or the next page load would replay the same crash
            from localStorage before the network could correct it. */
@@ -8157,6 +8757,9 @@
     async function loadImagePulls() {
       var host = document.getElementById('image-pulls-spark');
       if (!host) return;
+      /* Tracking off (#20188): no release is ever recorded, so the chart
+         would say "collecting…" forever. Hide it. */
+      if (_releaseTrackingDisabled) { host.style.display = 'none'; return; }
       var data;
       try {
         var resp = await fetch('/api/hub/image-pulls');
@@ -8265,10 +8868,11 @@
         var accessMap = statusData.hives || {};
         var rows = otherHives.map(function(h) {
           var repoPath = h.org && h.primaryRepo ? h.org + '/' + h.primaryRepo : h.primaryRepo || '';
-          // Link on the hive's own GitHub instance (github_host) — a GHE repo must
-          // point at github.ibm.com, not 404 on github.com. Falls back to plain
-          // text when there is no org/repo to build a valid link from.
-          var repoHref = ghRepoURL(hiveForgeHost(h), h.org, h.primaryRepo);
+          // Link on the forge the hive's repos live on (hiveRepoURL): its own
+          // Forgejo/Gitea/GitLab instance, else github_host so a GHE repo points
+          // at github.ibm.com, not 404 on github.com. Falls back to plain text when
+          // there is no org/repo or forge base URL to build a valid link from.
+          var repoHref = hiveRepoURL(h, h.org, h.primaryRepo);
           var repoLink = repoPath ? (repoHref ? '<a href="' + repoHref + '" target="_blank" class="repo-link">' + esc(h.primaryRepo) + '</a>' : '<span class="repo-link">' + esc(h.primaryRepo) + '</span>') : '';
           var actionCell = '';
           var access = accessMap[h.id];
@@ -8683,6 +9287,35 @@
       }
       return line;
     }
+    /* The agents a whole-hive pause is holding: the fleet breaker (#15092)
+       tags every agent it pauses with pausedTrigger 'fleet-breaker'
+       (crux.BreakerTrigger), whether it was thrown from the hub's ⋮ menu or
+       the spoke's own top-bar chip. One predicate for the row's paused pill
+       and the menu's Pause/Resume item, so they cannot disagree. */
+    function hiveBreakerAgents(h) {
+      return ((h && h.agents) || []).filter(function(a) { return !!(a && a.paused && a.pausedTrigger === 'fleet-breaker'); });
+    }
+    /* hivePausedPill marks a paused hive in the My Hives row (#19778). Without
+       it a paused hive kept its green dot and IDLE mode, and only the ⋮ menu
+       reading "Resume hive" gave the state away. Rendered next to the mode
+       badge; a viewer who may resume (canResume: hosted, owner or admin — the
+       ⋮ item's own gate) gets it as a button that resumes, anyone else as a
+       label whose hover says who can. Empty for a hive that is not paused. */
+    function hivePausedPill(h, canResume) {
+      var held = hiveBreakerAgents(h);
+      if (!held.length) return '';
+      var title = 'Hive paused — the fleet breaker is holding ' + held.length +
+        (held.length === 1 ? ' agent' : ' agents') + ' (' + agentPauseProvenance(held[0]) + ').\n' +
+        (canResume
+          ? 'Click to resume: only the agents the pause stopped restart, on the spoke\'s next heartbeat.'
+          : 'The hive owner or a hub admin can resume it from this row\'s ⋮ menu.');
+      var attrs = 'class="hive-paused-pill badge-status" data-status="warn" title="' + escAttr(title) + '"';
+      if (canResume) {
+        return '<button type="button" ' + attrs + ' onclick="setHiveBreaker(' + jsArg(h.id) + ',' + jsArg(h.name || h.id) + ',false)" ' +
+          'aria-label="Hive paused — resume">⏸︎ paused · ▶︎ resume</button>';
+      }
+      return '<span ' + attrs + '>⏸︎ paused</span>';
+    }
     /* ── Spoke pointer ──
        Why: the hub is a LIST of hives, but a new owner lands here and looks
        for the Guide / settings / GitHub App install that live inside their
@@ -8779,16 +9412,17 @@
       renderSpokePointer(_spokePointerHives);
     }
 
-    /* spokeOpenLink mirrors the hive-name cell's href decision exactly: hosted
-       rows go through the hub's /open SSO handoff with the vanity host as the
-       display url (ssoDisplayLink); other rows link their resolved base. Empty
-       when the row itself would render a non-link name. */
+    /* spokeOpenLink mirrors the hive-name cell's href decision exactly: rows
+       hiveOpenURL routes go through the hub's /open SSO handoff with the
+       resolved base (vanity host) as the display url (ssoDisplayLink); other
+       rows link their resolved base. Empty when the row itself would render a
+       non-link name. */
     function spokeOpenLink(h, text, cls) {
       var rb = resolvedBase(h);
-      var isHostedRow = h.hiveType === 'hosted' || (h.id && (h.id.startsWith('hosted-') || h.id.startsWith('saas-')));
-      var dh = isHostedRow && h.id ? ('/api/saas/hives/' + encodeURIComponent(h.id) + '/open') : rb;
+      var openUrl = hiveOpenURL(h);
+      var dh = openUrl || rb;
       if (!dh) return '';
-      return ssoDisplayLink(dh, isHostedRow && rb ? rb : '', text, cls);
+      return ssoDisplayLink(dh, openUrl && rb ? rb : '', text, cls);
     }
 
     function spokePointerFixLine(h) {
@@ -8891,7 +9525,7 @@
         '|' + JSON.stringify(_dashFacetCollapsed) + '|' + JSON.stringify(_dashSectionCollapsed) +
         '|' + _dashGroupBy + '|' + JSON.stringify(_dashGroupCollapsed) +
         '|' + _dashActiveView + '|' + _dashDefaultView + '|' + JSON.stringify(_dashSavedViews) +
-        '|' + _dashFacetTrayOpen;
+        '|' + _dashFacetTrayOpen + '|' + _profileShareHiveSignature;
       if (!force && sig === _lastHivesJSON) return;
       _lastHivesJSON = sig;
       /* Status/facet filters describe ASSIGNED hives only. An unassigned
@@ -8920,6 +9554,8 @@
       if (filterBar) filterBar.style.display = allHives.length ? '' : 'none';
       var searchRow = document.getElementById('hive-search-row');
       if (searchRow) searchRow.style.display = allHives.length ? '' : 'none';
+      var containsRow = document.getElementById('hive-contains-row');
+      if (containsRow) containsRow.hidden = !allHives.length;
       /* Nothing renderable below means no rows to act on — drop the selection
          so the bulk bar can't linger over an empty or fully-filtered table. */
       if (!allHives.length || !hives.length) {
@@ -8954,11 +9590,11 @@
         document.getElementById('hives-container').innerHTML =
           '<div class="empty-state">' +
           '<p style="font-size:1.2rem;margin-bottom:var(--sp-4)">No hives yet</p>' +
-          '<p class="mb-6">Get started in one of two ways:</p>' +
+          '<p class="mb-6">' + (_hubSelfHosted ? 'Register a hive you run to attach it to this hub:' : 'Get started in one of two ways:') + '</p>' +
           '<div style="display:flex;gap:var(--sp-5);justify-content:center;flex-wrap:wrap;margin-bottom:var(--sp-5)">' +
           /* Request-a-hive → the EXISTING Request-a-Hive wizard at /get-started
              (POST /api/saas/request-provision). We host it for you. */
-          '<a class="hv-btn btn-primary btn-primary" href="/get-started" style="text-decoration:none" title="We host the hive for you">Request a hive</a>' +
+          '<a class="hv-btn btn-primary btn-primary hosted-fleet-only" href="/get-started" style="text-decoration:none" title="We host the hive for you">Request a hive</a>' +
           /* Register-your-own-hive → with HIVE_HUB_SELFSERVICE_REGISTRATION on,
              selfServiceCtaClick opens the registration form (#18145); with the
              flag off it falls through to the self-host guide at
@@ -9021,9 +9657,10 @@
           ? healthBadge(h)
           : (h.online ? healthBadge(h) : '<span class="online-dot off" title="' + escAttr(offlineDotTitle) + '" style="cursor:help"></span>');
         var rp = repoPath(h);
-        // Link on the hive's own GitHub instance (github_host) so a GHE repo
-        // points at github.ibm.com, not 404 on github.com.
-        var repoHref = ghRepoURL(hiveForgeHost(h), h.org, h.primaryRepo);
+        // Link on the forge the hive's repos live on (hiveRepoURL): its own
+        // Forgejo/Gitea/GitLab instance, else github_host so a GHE repo points
+        // at github.ibm.com, not 404 on github.com.
+        var repoHref = hiveRepoURL(h, h.org, h.primaryRepo);
         var repoLink = rp ? (repoHref ? '<a href="' + repoHref + '" target="_blank" class="repo-link">' + esc(h.primaryRepo) + '</a>' : '<span class="repo-link">' + esc(h.primaryRepo) + '</span>') : '';
         var repoCount = (h.repos || []).length;
         var isHosted = h.hiveType === 'hosted' || (h.id && (h.id.startsWith('hosted-') || h.id.startsWith('saas-')));
@@ -9040,6 +9677,11 @@
            live-ticking "claim pending · Nm" pill so a stuck assignment is
            obvious. Self-suppresses (empty) for every other row. */
         modeCell += claimPendingPill(h);
+        /* Pause/Resume hive (#15092) is owner-or-admin like its endpoint, and
+           only hosted hives take the instruction over the heartbeat. */
+        var canBreaker = isHosted && (h.role === 'owner' || _isAdmin);
+        /* A paused hive says so in the row, next to its mode (#19778). */
+        modeCell += hivePausedPill(h, canBreaker);
         var rb = resolvedBase(h);
         var contributeUrl = rb ? rb + '/contribute' : '';
         var actions = '';
@@ -9048,9 +9690,9 @@
           if (h.role === 'owner') {
             actions += '<br class="mb-2"><button class="hv-btn btn-danger btn-sm" onclick="removeLocalHive(\'' + esc(h.id) + '\')" title="Remove from registry (does not delete the hive)">Remove</button>';
           }
-        } else if (isHosted && (roleAtLeast(h.role, 'read-write'))) {
+        } else if (canManageAccess(h)) {
           actions = '<button class="hv-btn btn-primary btn-sm" onclick="openAccessModal(\'' + esc(h.id) + '\',\'' + esc(h.dashboardUrl || '') + '\')">Permissions</button>';
-          if (h.role === 'owner') {
+          if (isHosted && h.role === 'owner') {
             actions += '<button class="hv-btn btn-danger btn-sm" onclick="deleteHive(\'' + esc(h.id) + '\')">Delete</button>';
           }
         }
@@ -9059,6 +9701,7 @@
         var snapUrl = snapshotLink(h);
         var apiUrl = apiLink(h);
         var menuItems = [];
+        if (_profileShareHiveIDs.has(h.id)) menuItems.push('<a href="/profile-share?hive=' + encodeURIComponent(h.id) + '" class="hive-menu-item">Profile sharing</a>');
         if (_isAdmin && h.provStatus === 'available' && !h.assigning) menuItems.push('<div onclick="openAssignModal(\'' + esc(h.id) + '\')" class="hive-menu-item" style="color:#3fb950;font-weight:600">Assign / Claim</div><div style="border-top:1px solid #30363d;margin:var(--sp-2) var(--sp-0)"></div>');
         /* Reset assignment: escape hatch for a placeholder wedged at
            assigned && !claim_delivered (assignedUnclaimed) — its spoke never
@@ -9073,15 +9716,13 @@
         if (apiBase) menuItems.push('<a href="' + apiBase + '/api/docs" target="_blank" class="hive-menu-item">API Docs</a>');
         if (menuItems.length > 0 && (canConvert || isHosted || isLocal)) menuItems.push('<div style="border-top:1px solid #30363d;margin:var(--sp-2) var(--sp-0)"></div>');
         if (canConvert) menuItems.push('<div onclick="openConvert(this)" data-hive-id="' + esc(h.id) + '" data-dash-url="' + esc(h.dashboardUrl||'') + '" data-org="' + esc(h.org) + '" data-repos="' + esc((h.repos||[]).join(', ')) + '" data-primary="' + esc(h.primaryRepo) + '" data-level="' + (h.acmmLevel||1) + '" data-name="' + esc(h.name||'') + '" class="hive-menu-item">Convert to Hosted</div>');
-        if (isHosted && (roleAtLeast(h.role, 'read-write'))) menuItems.push('<div onclick="openAccessModal(\'' + esc(h.id) + '\',\'' + esc(h.dashboardUrl || '') + '\')" class="hive-menu-item">Permissions</div>');
+        if (canManageAccess(h)) menuItems.push('<div onclick="openAccessModal(\'' + esc(h.id) + '\',\'' + esc(h.dashboardUrl || '') + '\')" class="hive-menu-item">Permissions</div>');
         /* Timeline is owner-or-admin, matching the API's authorization. */
         if (isHosted && (h.role === 'owner' || _isAdmin)) menuItems.push('<div onclick="openTimelineModal(\'' + esc(h.id) + '\',\'' + esc(h.name || h.id) + '\')" class="hive-menu-item">Activity Timeline</div>');
         /* Pause/Resume hive (#15092): the spoke's own top-bar "running ⏸"
-           fleet breaker, reachable without opening its dashboard. Owner-or-
-           admin like the endpoint. The breaker is engaged when any agent
-           reports pausedTrigger 'fleet-breaker' (crux.BreakerTrigger). */
-        if (isHosted && (h.role === 'owner' || _isAdmin)) {
-          var breakerOn = (h.agents || []).some(function(a) { return a.paused && a.pausedTrigger === 'fleet-breaker'; });
+           fleet breaker, reachable without opening its dashboard. */
+        if (canBreaker) {
+          var breakerOn = hiveBreakerAgents(h).length > 0;
           menuItems.push('<div onclick="setHiveBreaker(\'' + esc(h.id) + '\',\'' + esc(h.name || h.id) + '\',' + (!breakerOn) + ')" class="hive-menu-item">' + (breakerOn ? '▶︎ Resume hive' : '⏸︎ Pause hive') + '</div>');
         }
         if (roleAtLeast(h.role, 'read-write') || _isAdmin) menuItems.push('<div onclick="openOpenRouterFundModal(\'' + esc(h.id) + '\',\'' + esc(h.name || h.id) + '\')" class="hive-menu-item">⚡ Fund with OpenRouter</div>');
@@ -9313,7 +9954,11 @@
             ', which this hive is running; ' + branchName + ' tip ' + branchTipSHA +
             ' is ' + imagePendingCount + ' ahead and its image status is ' + imagePendingStatus +
             '. Upgrade will appear after a newer immutable image is published.' + verificationNote;
-          var status = latestUnknown
+          /* Tracking off (#20188): no latest is ever coming, so neither the
+             "resolving" spinner nor a "behind" arrow is true. */
+          var status = (_releaseTrackingDisabled && !branchLatest)
+            ? ''
+            : latestUnknown
             ? ' <span style="display:inline-block;width:10px;height:10px;border:2px solid rgba(255,255,255,0.2);border-top-color:var(--hub-dashboard-accent);border-radius:50%;animation:spin 1s linear infinite;vertical-align:middle;margin-left:3px" title="Resolving latest version…"></span>'
             : channelImagePending ? '<span style="color:var(--yellow);margin-left:3px" title="' + escAttr(imagePendingTitle) + '">⏳</span>'
             : isCurrent ? '<span style="color:var(--green);margin-left:3px" title="' + escAttr('Current: running commit matches ' + behindRef + ' ' + (branchLatest || '') + stableLagNote) + '">✓</span>' : '<span style="color:var(--red);margin-left:3px" title="' + escAttr('Behind latest reachable image ' + (branchLatest || '') + ' (' + behindRef + ')') + '">↑</span>';
@@ -9395,7 +10040,7 @@
                upgrade, so a button would be a lie, but saying nothing made a
                behind hive read as current. Passive badge, no handler. */
             upgradeIcon = '<span title="' + escAttr('A newer build is available (' + branchLatest + ') — the hive owner or an admin can trigger the upgrade') + '" style="' + UPGRADE_STATE_BADGE_STYLE + '">Update available</span>';
-          } else if (latestUnknown && isHosted && h.role === 'owner') {
+          } else if (latestUnknown && !_releaseTrackingDisabled && isHosted && h.role === 'owner') {
             upgradeIcon = '<span title="Waiting for latest version…" style="font-size:0.7rem;color:var(--muted);white-space:nowrap;cursor:not-allowed;opacity:0.5">Upgrade</span>';
           }
           /* Auto-upgrade control: a single select replaces the old checkbox.
@@ -9640,7 +10285,7 @@
         return '<tr id="' + escAttr(hiveRowDomId(h.id)) + '"' + ((i % 2 === 1) ? ' class="hive-row-alt"' : '') + '>' +
           bulkCheckboxCell(h, section || 'all') +
           '<td class="hive-menu-cell" style="position:relative;width:30px;text-align:center;overflow:visible">' + ('<span role="button" tabindex="0" aria-haspopup="menu" aria-label="Manage hive" title="' + HIVE_MENU_HINT + '" onkeydown="hiveMenuKey(event)" style="cursor:pointer;font-size:1.1rem;color:var(--muted);user-select:none">⋮</span>' + pendingBadge + '<div class="hive-menu-dropdown" style="display:none;position:absolute;left:0;bottom:auto;background:#1c2128;border:1px solid #30363d;border-radius:8px;min-width:160px;padding:var(--sp-2) var(--sp-0);z-index:1000;box-shadow:0 8px 24px rgba(0,0,0,0.5)">' + menuItems.join('') + '</div>') + '</td>' +
-          '<td style="text-align:left;line-height:1.4">' + (function() { var isHostedRow = h.hiveType === 'hosted' || (h.id && (h.id.startsWith('hosted-') || h.id.startsWith('saas-'))); var dh = isHostedRow && h.id ? ('/api/saas/hives/' + encodeURIComponent(h.id) + '/open') : (rb ? esc(rb) : ''); /* Label derived from the PROJECT (org + primary repo), not by splitting h.name — see hiveLabel. */ var label = hiveLabel(h); var orgName = label.line1; var repoName = label.line2; /* rp is the repo path shown in the GitHub-icon tooltip; use the same doubling-safe path the label shows (repoDisplayLine / hiveLabel), never org + '/' + primaryRepo which doubles the owner on a github.io/GHE hive whose primaryRepo is already 'owner/repo'. */ var rp = repoName || ''; /* The icon href must resolve to a real GitHub path. When primaryRepo already carries 'owner/repo', that pair IS the owner/repo the URL needs (not org, which may be a mis-parsed host); otherwise fall back to org + primaryRepo. */ var hasRepoPath = h.primaryRepo && h.primaryRepo.indexOf('/') !== -1; var rpOwner = hasRepoPath ? h.primaryRepo.split('/')[0] : h.org; var rpName = hasRepoPath ? h.primaryRepo.split('/').slice(1).join('/') : h.primaryRepo; var rpHref = ghRepoURL(hiveForgeHost(h), rpOwner, rpName); var ghIcon = (rp && rpHref) ? '<a href="' + rpHref + '" target="_blank" style="opacity:0.5;vertical-align:middle" title="' + esc(rp) + '"><svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" style="vertical-align:middle"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a>' : (rp ? '<span style="opacity:0.5;vertical-align:middle" title="' + esc(rp) + '"><svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" style="vertical-align:middle"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></span>' : ''); /* vanityDisplay is the friendly host shown in the status bar on hover. rb is resolvedBase(h), which the hub has already overlaid with the claimed vanity_url; it is only a DISPLAY url here, never the click target — see ssoDisplayLink. Empty for a row with no vanity host, which falls back to today's /open href. Only meaningful on hosted rows: a non-hosted row's dh IS rb already. */ var vanityDisplay = isHostedRow && rb ? rb : ''; var link = function(text, bold) { if (dh) { return ssoDisplayLink(dh, vanityDisplay, text, bold ? 'hive-name-link' : 'hive-sub-link'); } var s = bold ? 'font-weight:700;color:inherit' : 'color:#6b7280;font-weight:400'; return '<span style="' + s + '">' + esc(text) + '</span>'; }; /* repoLink wraps the second line (the org/repo) in a link to the ACTUAL FORGE REPO (github.com / GHE host), NOT the spoke dashboard: the top line already opens the dashboard, so the repo path should take an operator to the code. rpHref is the same doubling-safe forge URL the GitHub icon uses (ghRepoURL(hiveForgeHost(h), rpOwner, rpName)); when it is empty (BYO/mis-parsed host) fall back to plain non-link text, never to the dashboard. */ var repoLink = function(text) { if (rpHref) { return '<a href="' + rpHref + '" target="_blank" rel="noopener" class="hive-sub-link" title="Open repository on ' + escAttr((hiveForgeHost(h) || 'github.com')) + '">' + esc(text) + '</a>'; } return '<span style="color:#6b7280;font-weight:400">' + esc(text) + '</span>'; }; var line1 = dot + ' ' + link(orgName, true) + heartbeatHeart(h) + nameEditAffordance(h); var fcPill = h.online ? failingCheckSummary(h) : ''; /* Forge egress broken, pod healthy: the labelled pill replaces the stale-advisory pill and the github_auth entry (failingChecks already drops it), but any other failing check still renders beside it. Not re-gated on h.online here because the hub already blanks forgeUnreachableLabel for offline hives (forgeUnreachableLabel in Go), so the rule cannot drift between the API and this row. */ var fuPill = forgeUnreachableSummary(h); /* Advisory-staleness pill sits right beside the failing-check pill: both are "something is quietly wrong with this working hive" signals, and advisoryStaleSummary already self-suppresses (empty string) unless the hub flagged the digest stale, so unaffected rows are pixel-identical. */ var advPill = h.online && !fuPill ? advisoryStaleSummary(h) : ''; /* Advisory finding-count pill rides beside the staleness pill and carries the "(top N)" marker when the spoke capped its digest. */ var advCountPill = h.online ? advisoryFindingsSummary(h) : ''; /* Dead-link pill is deliberately NOT gated on h.online: the entire point is a hive that IS online and heartbeating while its public URL is broken, so gating it the way the other pills are gated would hide exactly the case it exists to surface. */ var dlPill = deadLinkSummary(h); var privatePill = privateURLSummary(h); /* Inference-auth pill: like the dead-link pill it is NOT gated on h.online, because the hive being online while every inference call 401s is exactly the case it surfaces. */ var iaPill = inferenceAuthSummary(h); var rsPill = restartStormSummary(h); /* Inline access faces sit on the name cell's second line, immediately after this row's own role badge: the badge already answers "what am I on this hive", so the co-members read as the natural continuation of the same thought, in the one cell that is left-aligned and has room to grow. It also keeps them out of the 16 dense metric columns, none of which is about people. Empty string when the viewer is the only member, so those rows are pixel-identical to today. */ var accessFaces = hiveAccessAvatars(h); /* Keyed off repoName, not orgName: line 1 now always carries SOME identity, so the presence of a second line is decided purely by whether there is a repo to put on it. Without a repo the row still shows the GitHub icon, role badge, faces and failing-check pill on the compact variant. */ var line2 = repoName ? '<div style="padding-left:18px;font-size:0.8rem">' + repoLink(repoName) + ' ' + ghIcon + ' ' + roleBadge(h.role) + accessFaces + fuPill + fcPill + advPill + advCountPill + dlPill + privatePill + iaPill + rsPill + '</div>' : '<div style="padding-left:18px">' + ghIcon + ' ' + roleBadge(h.role) + accessFaces + fuPill + fcPill + advPill + advCountPill + dlPill + privatePill + iaPill + rsPill + '</div>'; var line3 = pendingPill ? '<div style="margin-top:var(--sp-2);padding-left:18px">' + pendingPill + '</div>' : ''; return line1 + line2 + line3; })() + '</td>' +
+          '<td style="text-align:left;line-height:1.4">' + (function() { var openUrl = hiveOpenURL(h); var dh = openUrl || (rb ? esc(rb) : ''); /* Label derived from the PROJECT (org + primary repo), not by splitting h.name — see hiveLabel. */ var label = hiveLabel(h); var orgName = label.line1; var repoName = label.line2; /* rp is the repo path shown in the GitHub-icon tooltip; use the same doubling-safe path the label shows (repoDisplayLine / hiveLabel), never org + '/' + primaryRepo which doubles the owner on a github.io/GHE hive whose primaryRepo is already 'owner/repo'. */ var rp = repoName || ''; /* The icon href must resolve to a real GitHub path. When primaryRepo already carries 'owner/repo', that pair IS the owner/repo the URL needs (not org, which may be a mis-parsed host); otherwise fall back to org + primaryRepo. */ var hasRepoPath = h.primaryRepo && h.primaryRepo.indexOf('/') !== -1; var rpOwner = hasRepoPath ? h.primaryRepo.split('/')[0] : h.org; var rpName = hasRepoPath ? h.primaryRepo.split('/').slice(1).join('/') : h.primaryRepo; var rpHref = hiveRepoURL(h, rpOwner, rpName); var ghIcon = (rp && rpHref) ? '<a href="' + rpHref + '" target="_blank" style="opacity:0.5;vertical-align:middle" title="' + esc(rp) + '">' + hiveRepoIconSVG(h) + '</a>' : (rp ? '<span style="opacity:0.5;vertical-align:middle" title="' + esc(rp) + '">' + hiveRepoIconSVG(h) + '</span>' : ''); /* vanityDisplay is the friendly host shown in the status bar on hover. rb is resolvedBase(h), which the hub has already overlaid with the claimed vanity_url; it is only a DISPLAY url here, never the click target — see ssoDisplayLink. Empty for a row with no vanity host, which falls back to today's /open href. Only set on rows hiveOpenURL routes through /open: a direct row's dh IS rb already. */ var vanityDisplay = openUrl && rb ? rb : ''; var link = function(text, bold) { if (dh) { return ssoDisplayLink(dh, vanityDisplay, text, bold ? 'hive-name-link' : 'hive-sub-link'); } var s = bold ? 'font-weight:700;color:inherit' : 'color:#6b7280;font-weight:400'; return '<span style="' + s + '">' + esc(text) + '</span>'; }; /* repoLink wraps the second line (the org/repo) in a link to the ACTUAL FORGE REPO (github.com / GHE host), NOT the spoke dashboard: the top line already opens the dashboard, so the repo path should take an operator to the code. rpHref is the same doubling-safe forge URL the repo icon uses (hiveRepoURL(h, rpOwner, rpName)); when it is empty (BYO/mis-parsed host) fall back to plain non-link text, never to the dashboard. */ var repoLink = function(text) { if (rpHref) { return '<a href="' + rpHref + '" target="_blank" rel="noopener" class="hive-sub-link" title="Open repository on ' + escAttr((hiveForgeHost(h) || 'github.com')) + '">' + esc(text) + '</a>'; } return '<span style="color:#6b7280;font-weight:400">' + esc(text) + '</span>'; }; var line1 = dot + ' ' + link(orgName, true) + heartbeatHeart(h) + nameEditAffordance(h); var fcPill = h.online ? failingCheckSummary(h) : ''; /* Forge egress broken, pod healthy: the labelled pill replaces the stale-advisory pill and the github_auth entry (failingChecks already drops it), but any other failing check still renders beside it. Not re-gated on h.online here because the hub already blanks forgeUnreachableLabel for offline hives (forgeUnreachableLabel in Go), so the rule cannot drift between the API and this row. */ var fuPill = forgeUnreachableSummary(h); /* Advisory-staleness pill sits right beside the failing-check pill: both are "something is quietly wrong with this working hive" signals, and advisoryStaleSummary already self-suppresses (empty string) unless the hub flagged the digest stale, so unaffected rows are pixel-identical. */ var advPill = h.online && !fuPill ? advisoryStaleSummary(h) : ''; /* Advisory finding-count pill rides beside the staleness pill and carries the "(top N)" marker when the spoke capped its digest. */ var advCountPill = h.online ? advisoryFindingsSummary(h) : ''; /* Dead-link pill is deliberately NOT gated on h.online: the entire point is a hive that IS online and heartbeating while its public URL is broken, so gating it the way the other pills are gated would hide exactly the case it exists to surface. */ var dlPill = deadLinkSummary(h); var privatePill = privateURLSummary(h); /* Inference-auth pill: like the dead-link pill it is NOT gated on h.online, because the hive being online while every inference call 401s is exactly the case it surfaces. */ var iaPill = inferenceAuthSummary(h); var rsPill = restartStormSummary(h); /* Inline access faces sit on the name cell's second line, immediately after this row's own role badge: the badge already answers "what am I on this hive", so the co-members read as the natural continuation of the same thought, in the one cell that is left-aligned and has room to grow. It also keeps them out of the 16 dense metric columns, none of which is about people. Empty string when the viewer is the only member, so those rows are pixel-identical to today. */ var accessFaces = hiveAccessAvatars(h); /* Keyed off repoName, not orgName: line 1 now always carries SOME identity, so the presence of a second line is decided purely by whether there is a repo to put on it. Without a repo the row still shows the GitHub icon, role badge, faces and failing-check pill on the compact variant. */ var line2 = repoName ? '<div style="padding-left:18px;font-size:0.8rem">' + repoLink(repoName) + ' ' + ghIcon + ' ' + roleBadge(h.role) + accessFaces + fuPill + fcPill + advPill + advCountPill + dlPill + privatePill + iaPill + rsPill + '</div>' : '<div style="padding-left:18px">' + ghIcon + ' ' + roleBadge(h.role) + accessFaces + fuPill + fcPill + advPill + advCountPill + dlPill + privatePill + iaPill + rsPill + '</div>'; var line3 = pendingPill ? '<div style="margin-top:var(--sp-2);padding-left:18px">' + pendingPill + '</div>' : ''; return line1 + line2 + line3; })() + '</td>' +
           '<td>' + locationCell + '</td>' +
           '<td style="white-space:nowrap">' + uptimeCell(h) + '</td>' +
           /* No white-space:nowrap on the cell itself: the stacked lines each
@@ -9661,8 +10306,8 @@
           '<td class="repos-cell" title="' + esc((h.repos || []).join('\n')) + '" style="cursor:' + (repoCount > 0 ? 'help' : 'default') + '">' +
             '<div style="' + STACKED_CELL_STYLE + '">' +
               '<div style="' + STACKED_LINE_STYLE + '">' + repoCount + '</div>' +
-              '<div style="' + STACKED_LINE_STYLE + '" title="GitHub instance these repos live on">' + githubHostPill(hiveForgeHost(h)) + '</div>' +
-              '<div class="repos-as" style="' + STACKED_LINE_STYLE + ';white-space:normal;overflow-wrap:anywhere;color:var(--muted)" title="GitHub identity this hive opens PRs/commits as (— = no GitHub App installed yet)">as: ' + esc(h.aiAuthorEffective || '—') + '</div>' +
+              '<div style="' + STACKED_LINE_STYLE + '" title="' + escAttr(hiveForgeLabel(h) + ' instance these repos live on') + '">' + hiveForgePill(h) + '</div>' +
+              '<div class="repos-as" style="' + STACKED_LINE_STYLE + ';white-space:normal;overflow-wrap:anywhere;color:var(--muted)" title="' + escAttr(hiveForgeKind(h) ? hiveForgeLabel(h) + ' user this hive opens PRs/commits as (— = no login configured: forgejo.login or project.ai_author)' : 'GitHub identity this hive opens PRs/commits as (— = no GitHub App installed yet)') + '">as: ' + esc(hiveAuthorIdentity(h) || '—') + '</div>' +
             '</div>' +
           '</td>' +
           /* MATURITY: the ACMM level badge and the Journey status stacked into
@@ -10156,6 +10801,39 @@
         '<button class="hv-btn btn-primary" onclick="toggleUpgradePause(\'' + target + '\', ' + (sw.paused ? 'false' : 'true') + ')" style="' + btnStyle + '" aria-label="' + escAttr((sw.paused ? 'Resume ' : 'Pause ') + label) + '">' + icon + '</button>' +
         '<span style="font-size:var(--fs-2xs);color:' + (sw.paused ? 'var(--red)' : 'var(--muted)') + ';font-weight:' + (sw.paused ? '700' : '400') + '">' + esc(label) + '</span>' +
         '</span>';
+    }
+    /* upgradePauseClusterHTML renders the hub-header kill-switch pair:
+       checked = paused, titles carry who/when, and the dashboard banner
+       repeats it prominently. ONE compact bordered column so the pair reads
+       as a control cluster, stays aligned with the header row, and wraps as a
+       unit instead of the second toggle dangling onto its own line.
+
+       A switch is only shown where it controls something (#20253):
+       - hub upgrades: hidden with release tracking off. The hub has no
+         target to roll to, and the Upgrade button and auto checkbox are
+         already gone (#20188), so there is no self-upgrade to freeze.
+       - spoke upgrades: hidden on a self-hosted hub (HIVE_HUB_MODE), which
+         provisions no hives and so changes no spoke images (#20199). With
+         tracking off on a hosted hub it stays: it still refuses branch
+         switches and digest unpins on provisioned hives.
+       A switch that is currently PAUSED is always shown, so an admin can
+       resume a pause set before the hub's configuration changed. With
+       neither switch shown the bordered cluster is dropped too. */
+    function upgradePauseClusterHTML() {
+      var hubPaused = !!(_upgradePause && _upgradePause.hub && _upgradePause.hub.paused);
+      var spokesPaused = !!(_upgradePause && _upgradePause.spokes && _upgradePause.spokes.paused);
+      var inner = '';
+      if (!_releaseTrackingDisabled || hubPaused) {
+        inner += upgradePauseToggleHTML('hub', 'hub upgrades',
+          'Kill switch: freeze the hub on its current build — no self-upgrades (auto or manual) until resumed');
+      }
+      if (!_hubSelfHosted || spokesPaused) {
+        inner += upgradePauseToggleHTML('spokes', 'spoke upgrades',
+          'Kill switch: freeze ALL automatic image changes to spokes, fleet-wide, until resumed');
+      }
+      if (!inner) return '';
+      return ' <span style="display:inline-flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);margin-left:var(--sp-4);padding:3px 8px;border:1px solid var(--border);border-radius:var(--r);background:var(--surface);vertical-align:middle;line-height:1.2">' +
+        inner + '</span>';
     }
     async function toggleUpgradePause(target, paused) {
       try {
@@ -11097,9 +11775,14 @@
          two instances are distinguishable at a glance without reading the
          text. An absent host is treated as public, matching the label below. */
       var isGHE = !!githubHost && githubHost !== PAST_REQUESTS_DEFAULT_GITHUB_HOST;
-      var border = isGHE ? 'var(--blue);color:var(--blue)' : 'var(--green);color:var(--green)';
-      return '<span style="font-size:var(--fs-xs);padding:1px 7px;border-radius:var(--r-pill);border:1px solid ' + border + '">' +
-        esc(githubHost || PAST_REQUESTS_DEFAULT_GITHUB_HOST) + '</span>';
+      return forgeHostPillHTML(githubHost || PAST_REQUESTS_DEFAULT_GITHUB_HOST, isGHE ? 'var(--blue)' : 'var(--green)', '');
+    }
+
+    // forgeHostPillHTML is the outlined host pill shared by githubHostPill and
+    // hiveForgePill: text in colour (a var(--…) token), with an optional title.
+    function forgeHostPillHTML(text, colour, title) {
+      return '<span' + (title ? ' title="' + escAttr(title) + '"' : '') + ' style="font-size:var(--fs-xs);padding:1px 7px;border-radius:var(--r-pill);border:1px solid ' + colour + ';color:' + colour + '">' +
+        esc(text) + '</span>';
     }
 
     // otherHivesCell summarises the rest of a requester's fleet: which other
@@ -11554,7 +12237,8 @@
       if (toggle) toggle.style.transform = _scaleControlsCollapsed ? '' : 'rotate(90deg)';
     }
     var SCALE_GLOBAL_KNOBS = [
-      { key: 'upgrade_wave_size', label: 'Upgrade wave size', hint: 'auto-upgrades per cluster per tick' },
+      { key: 'upgrade_wave_size', label: 'Upgrade wave size', hint: 'max hives upgrading at once per cluster' },
+      { key: 'upgrade_spread_minutes', label: 'Upgrade spread (minutes)', hint: 'scheduled upgrade starts are staggered across this much of the window' },
       { key: 'provision_workers', label: 'Provision workers', hint: 'total concurrent provisions (grows live; shrink needs restart)' },
       { key: 'provision_per_cluster', label: 'Provisions per cluster', hint: 'concurrent provisions per target cluster' },
       { key: 'kubectl_per_cluster', label: 'kubectl per cluster', hint: 'concurrent kubectl processes per cluster' }
@@ -11563,6 +12247,48 @@
       return '<input type="number" min="0" max="10000" id="' + id + '" value="' + (value || '') + '"' +
         ' placeholder="' + placeholder + '"' +
         ' style="width:90px;padding:var(--sp-3) var(--sp-4);background:var(--surface);border:1px solid var(--border);border-radius:var(--r);color:var(--text);font-size:0.85rem;text-align:right">';
+    }
+    /* Hub admin view of profile sharing (#19164): consent counts per hive
+       only. The endpoint returns no person, field choice or value, and is
+       absent (404) while the sharing switch is off. */
+    async function loadCustomerConsentCounts(enabled) {
+      var el = document.getElementById('customers-share-counts');
+      if (!el) return;
+      if (!enabled) { el.hidden = true; el.textContent = ''; return; }
+      try {
+        var resp = await fetch('/api/saas/admin/profile-share/counts', { credentials: 'same-origin', cache: 'no-store' });
+        if (!resp.ok) { el.hidden = true; return; }
+        var data = await resp.json();
+        var rows = data.hives || [];
+        el.hidden = false;
+        if (!rows.length) { el.textContent = 'No person has consented to share with any hive.'; return; }
+        el.innerHTML = 'Consents per hive: ' + rows.map(function(r) {
+          var line = '<strong>' + esc(r.name || r.hive_id) + '</strong> ' + (r.consents | 0);
+          if (r.awaiting_reconfirmation) line += ' (' + (r.awaiting_reconfirmation | 0) + ' awaiting reconfirmation)';
+          return line;
+        }).join(' · ');
+      } catch (e) { /* transient: next poll retries */ }
+    }
+    /* Optional feature panels (#20197): a panel shows only while its feature
+       is on; every feature that is off is named once in the
+       optional-features-off line with the env var that turns it on. */
+    var OPTIONAL_FEATURE_PANELS = [
+      {key: 'customers_share_enabled', panel: 'customers-share-setting', label: 'Customers profile sharing', env: 'HIVE_HUB_CUSTOMERS_SHARE_ENABLED'},
+      {key: 'ask_enabled', panel: 'ask-setting', label: 'Ask AI help', env: 'HIVE_ASK_ENABLED'}
+    ];
+    function applyOptionalFeaturePanels(eff) {
+      eff = eff || {};
+      var off = [];
+      OPTIONAL_FEATURE_PANELS.forEach(function(f) {
+        var on = eff[f.key] === true;
+        var panel = document.getElementById(f.panel);
+        if (panel) panel.hidden = !on;
+        if (!on) off.push(f.label + ' (' + f.env + ')');
+      });
+      var line = document.getElementById('optional-features-off');
+      if (!line) return;
+      line.hidden = off.length === 0;
+      line.textContent = off.length ? 'Optional features off: ' + off.join(', ') + '. See the hub deployment docs to enable them.' : '';
     }
     async function loadScaleSettings() {
       if (!_isAdmin) return;
@@ -11577,6 +12303,12 @@
         if (body) body.style.display = _scaleControlsCollapsed ? 'none' : '';
         if (toggle) toggle.style.transform = _scaleControlsCollapsed ? '' : 'rotate(90deg)';
         var eff = data.effective || {};
+        document.getElementById('customers-share-effective').textContent =
+          typeof eff.customers_share_enabled !== 'boolean' ? 'Unknown' : (eff.customers_share_enabled ? 'On' : 'Off');
+        document.getElementById('ask-effective').textContent =
+          typeof eff.ask_enabled !== 'boolean' ? 'Unknown' : (eff.ask_enabled ? 'On' : 'Off');
+        applyOptionalFeaturePanels(eff);
+        loadCustomerConsentCounts(eff.customers_share_enabled === true);
         document.getElementById('scale-controls-summary').textContent =
           'wave ' + eff.upgrade_wave_size + ' · workers ' + eff.provision_workers +
           ' · per-cluster ' + eff.provision_per_cluster + ' · kubectl ' + eff.kubectl_per_cluster;
@@ -11619,6 +12351,7 @@
       }
       var body = {
         upgrade_wave_size: intOrZero('scale-upgrade_wave_size'),
+        upgrade_spread_minutes: intOrZero('scale-upgrade_spread_minutes'),
         provision_workers: intOrZero('scale-provision_workers'),
         provision_per_cluster: intOrZero('scale-provision_per_cluster'),
         kubectl_per_cluster: intOrZero('scale-kubectl_per_cluster'),
@@ -11753,7 +12486,7 @@
     }
 
     async function loadClusterHealth() {
-      if (!_isAdmin) return;
+      if (!_isAdmin || _hubSelfHosted) return;
       try {
         var resp = await fetch('/api/saas/cluster-health');
         if (resp.status === 403) {
@@ -12016,10 +12749,15 @@
           document.getElementById('reach-section').style.display = 'none';
           return;
         }
-        /* 503 = hub running without GitHub credentials: no PR facts exist, so
-           the section stays hidden rather than rendering an empty shell. */
         if (!resp.ok) return;
         var data = await resp.json();
+        /* enabled === false = hub running without GitHub credentials (#20462):
+           no PR facts exist, so the section stays hidden rather than rendering
+           an empty shell. */
+        if (data && data.enabled === false) {
+          document.getElementById('reach-section').style.display = 'none';
+          return;
+        }
         document.getElementById('reach-section').style.display = '';
 
         var reports = data.reports || [];
@@ -12278,6 +13016,299 @@
       } catch (e) { /* non-fatal */ }
     }
 
+    /* ── Hub skin card (RFC #22969 S-45) ──
+       Shows the look this dashboard wears and swaps it in one click. The
+       pick lives in localStorage (the same key the head boot reads), so it
+       survives reloads without a hub account; ?skin= in the URL still wins
+       for the tab, and choosing from the card clears it so the click is not
+       silently overridden. */
+    var HUB_SKIN_STORAGE_KEY = 'hive.skin.selected.hub';
+
+    function hubSkinCurrentRef() {
+      try {
+        var q = new URLSearchParams(window.location.search).get('skin');
+        if (q) return q; /* try-on or safe mode for this tab */
+        return localStorage.getItem(HUB_SKIN_STORAGE_KEY) || '';
+      } catch (e) { return ''; }
+    }
+
+    /* Swatch dots are built through the DOM (dot.style.background), not a
+       style= string: the dashboard style ratchet counts style= attributes
+       even inside script strings, and this is the one place the skin card
+       needs a per-element colour. */
+    function hubSkinFillDots(container, swatches) {
+      if (!container) return;
+      container.innerHTML = '';
+      (swatches || []).slice(0, 4).forEach(function (c) {
+        var dot = document.createElement('span');
+        dot.className = 'hub-skin-dot';
+        dot.style.background = c;
+        container.appendChild(dot);
+      });
+    }
+
+    /* Apply a skin ref by swapping the head link. '' and 'off' both mean the
+       safe default. The fallback wired by the head boot still guards a ref
+       that no longer resolves. */
+    function hubSkinApply(ref) {
+      var link = document.getElementById('hive-skin-css');
+      if (!link) return;
+      hubSkinWireFallback(link);
+      var href = '/api/skin.css?surface=hub';
+      if (ref && ref !== 'off') href += '&skin=' + encodeURIComponent(ref);
+      link.setAttribute('href', href);
+    }
+
+    function hubSkinChoose(ref) {
+      try {
+        if (ref && ref !== 'off') localStorage.setItem(HUB_SKIN_STORAGE_KEY, ref);
+        else localStorage.removeItem(HUB_SKIN_STORAGE_KEY);
+      } catch (e) { /* private mode: the swap still applies for this tab */ }
+      /* A ?skin= try-on would override the stored pick on reload; the click
+         is the newer intent, so drop the parameter. */
+      if (new URLSearchParams(window.location.search).get('skin')) {
+        var u = new URL(window.location.href);
+        u.searchParams.delete('skin');
+        history.replaceState(null, '', u);
+      }
+      hubSkinApply(ref);
+      hubSkinRenderCard();
+      hubSkinTogglePicker(false);
+    }
+
+    function hubSkinRenderCard() {
+      var ref = hubSkinCurrentRef();
+      var effective = (ref && ref !== 'off') ? ref : '';
+      var skins = window._hubSkins || [];
+      var cur = null;
+      for (var i = 0; i < skins.length; i++) {
+        if (skins[i].id === effective) { cur = skins[i]; break; }
+      }
+      document.getElementById('hub-skin-name').textContent = cur ? cur.name : 'Default';
+      hubSkinFillDots(document.getElementById('hub-skin-dots'), cur ? cur.swatches : []);
+      var options = document.querySelectorAll('#hub-skin-picker .hub-skin-option');
+      for (var j = 0; j < options.length; j++) {
+        options[j].setAttribute('aria-pressed', (options[j].getAttribute('data-hub-skin') || '') === effective ? 'true' : 'false');
+      }
+    }
+
+    function hubSkinTogglePicker(open) {
+      var picker = document.getElementById('hub-skin-picker');
+      var btn = document.getElementById('hub-skin-change');
+      if (!picker || !btn) return;
+      var show = typeof open === 'boolean' ? open : picker.hidden;
+      picker.hidden = !show;
+      btn.setAttribute('aria-expanded', show ? 'true' : 'false');
+    }
+
+    async function loadHubSkinCard() {
+      var card = document.getElementById('hub-skin-card');
+      if (!card) return;
+      var skins;
+      try {
+        var resp = await fetch('/api/skins?surface=hub');
+        if (!resp.ok) return; /* hub build without the skin engine: keep the card hidden */
+        var data = await resp.json();
+        skins = data.skins || [];
+      } catch (e) { return; }
+      if (!skins.length) return;
+      window._hubSkins = skins;
+      /* Fill the picker: the safe default first (already in the markup),
+         then one button per built-in skin. */
+      var picker = document.getElementById('hub-skin-picker');
+      var more = picker.querySelector('.hub-skin-more');
+      skins.forEach(function (sk) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'hub-skin-option';
+        btn.setAttribute('data-hub-skin', sk.id);
+        btn.innerHTML = '<span class="hub-skin-dots" aria-hidden="true"></span><span>' + esc(sk.name) + '</span>';
+        hubSkinFillDots(btn.querySelector('.hub-skin-dots'), sk.swatches);
+        btn.addEventListener('click', function () { hubSkinChoose(sk.id); });
+        picker.insertBefore(btn, more);
+      });
+      document.getElementById('hub-skin-change').addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        hubSkinTogglePicker();
+      });
+      /* Clicking anywhere else closes the picker, like the other popovers. */
+      document.addEventListener('click', function (ev) {
+        var pickerEl = document.getElementById('hub-skin-picker');
+        if (pickerEl && !pickerEl.hidden && !pickerEl.contains(ev.target)) hubSkinTogglePicker(false);
+      });
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape') hubSkinTogglePicker(false);
+      });
+      picker.querySelector('.hub-skin-option[data-hub-skin=""]').addEventListener('click', function () { hubSkinChoose(''); });
+      hubSkinRenderCard();
+      card.hidden = false;
+    }
+
+    /* ── Skin Jam banner and Skin of the Week (RFC #22969 S-50) ──
+       Both are public spotlight surfaces over the marketplace catalogue:
+       /api/skins/jam answers the admin-set banner while its window is
+       open, /api/skins/week the catalogue's pick (admin-pinned or
+       top-rated) with a live preview link into /skins/preview. Each half
+       fails hidden on its own, so a hub build without the marketplace
+       keeps today's page exactly. Presentation only, needs no user, and
+       is not awaited so it never delays the fleet loading. */
+    async function loadHubSkinSpotlight() {
+      try {
+        var resp = await fetch('/api/skins/jam');
+        if (resp.ok) {
+          var jam = await resp.json();
+          if (jam && jam.active) {
+            document.getElementById('hub-skin-jam-title').textContent = jam.title || 'Skin Jam';
+            document.getElementById('hub-skin-jam-text').textContent = jam.tagline ||
+              (jam.categories || []).join(' · ');
+            var jamLink = document.getElementById('hub-skin-jam-link');
+            if (jam.url) jamLink.setAttribute('href', jam.url);
+            document.getElementById('hub-skin-jam').hidden = false;
+          }
+        }
+      } catch (e) { /* hub build without the spotlight routes: stay hidden */ }
+      try {
+        var resp2 = await fetch('/api/skins/week');
+        if (!resp2.ok) return;
+        var data = await resp2.json();
+        var week = data && data.skin;
+        if (!week || !week.id) return;
+        document.getElementById('hub-skin-week-name').textContent = week.name || week.id;
+        var meta = [];
+        if (typeof week.rating === 'number' && week.rating > 0) meta.push('★ ' + week.rating.toFixed(1));
+        if (typeof week.installs === 'number' && week.installs > 0) meta.push(week.installs + (week.installs === 1 ? ' install' : ' installs'));
+        document.getElementById('hub-skin-week-meta').textContent = meta.join(' · ');
+        var preview = document.getElementById('hub-skin-week-preview');
+        if (week.preview) preview.setAttribute('href', week.preview);
+        var detail = document.getElementById('hub-skin-week-detail');
+        if (week.detail) detail.setAttribute('href', week.detail);
+        var dots = document.getElementById('hub-skin-week-dots');
+        if (dots) hubSkinFillDots(dots, week.swatches);
+        document.getElementById('hub-skin-week').hidden = false;
+      } catch (e) { /* hub build without the spotlight routes: stay hidden */ }
+    }
+
+    /* ── Hub getting-started gate (RFC #22969; hub half of the spoke gate
+       #23061 landed) ──
+       While the viewer's ONLY hive is still being set up (forge app not
+       configured, no model provider signed in), My Hives shows the setup
+       path instead of the fleet table. The state is the spoke's onboarding
+       status contract ({done, steps:[{id, done, reason}]}), proxied by
+       GET /api/saas/hives/{id}/onboarding; the actions live in the hive's
+       own dashboard, so the gate links there. Mirrors the spoke gate's
+       state machine: unknown (spoke unreachable, older spoke, fetch failed)
+       never gates the page — it fails open, exactly like the spoke's gate
+       never flashes the dashboard open mid-setup. Presentation only. */
+    var _hubGateState = 'unknown';
+    var _hubGateStatus = null;
+    var _hubGateHive = null;
+    var _hubGateCelebrated = false;
+
+    function hubGateStepTitle(id) {
+      if (id === 'github-app') return 'Install the Forge App (GitHub App)';
+      if (id === 'logins') return 'Sign in to a model provider';
+      return String(id || 'Setup step').replace(/[-_]/g, ' ');
+    }
+    function hubGateStepIcon(id) {
+      if (id === 'github-app') return '🔧';
+      if (id === 'logins') return '🔑';
+      return '•';
+    }
+    function hubGateStateOf(status) {
+      if (!status || typeof status.done !== 'boolean') return 'unknown';
+      return status.done ? 'open' : 'gated';
+    }
+    function hubGateHiveLabel(h) {
+      return h.projectName || ((h.org || h.id) + (h.primaryRepo ? '/' + h.primaryRepo : '')) || h.id;
+    }
+    function hubGateRender(status) {
+      var gate = document.getElementById('hub-onboarding-gate');
+      if (!gate || !status || !_hubGateHive) return;
+      document.getElementById('hub-gate-hive-name').textContent = hubGateHiveLabel(_hubGateHive);
+      var steps = Array.isArray(status.steps) ? status.steps : [];
+      var done = steps.filter(function (step) { return step && step.done === true; }).length;
+      var total = steps.length || 2;
+      document.getElementById('hub-gate-progress-text').textContent = done + ' of ' + total + ' setup steps done';
+      var bar = document.getElementById('hub-gate-progress-bar');
+      bar.max = total;
+      bar.value = done;
+      bar.setAttribute('aria-valuetext', done + ' of ' + total + ' setup steps done');
+      var open = document.getElementById('hub-gate-open');
+      open.setAttribute('href', _hubGateHive.dashboardUrl || '#');
+      document.getElementById('hub-gate-steps').innerHTML = steps.map(function (step) {
+        if (!step || !step.id) return '';
+        var isDone = step.done === true;
+        return '<div class="hub-gate-step' + (isDone ? ' done' : '') + '" data-step="' + esc(step.id) + '">' +
+          '<div class="hub-gate-step-head">' +
+            '<span aria-hidden="true">' + (isDone ? '✓' : hubGateStepIcon(step.id)) + '</span>' +
+            '<h3>' + esc(hubGateStepTitle(step.id)) + '</h3>' +
+            '<span class="hub-gate-step-state">' + (isDone ? 'Done' : 'Waiting') + '</span>' +
+          '</div>' +
+          '<p>' + esc(step.reason || '') + '</p>' +
+        '</div>';
+      }).join('');
+    }
+    function hubGateOpen() {
+      var gate = document.getElementById('hub-onboarding-gate');
+      if (gate) gate.hidden = false;
+      document.body.classList.add('hub-gate-open');
+    }
+    function hubGateClose(wasGated) {
+      var gate = document.getElementById('hub-onboarding-gate');
+      if (gate) gate.hidden = true;
+      document.body.classList.remove('hub-gate-open');
+      if (wasGated && !_hubGateCelebrated) {
+        _hubGateCelebrated = true;
+        hiveToast('Setup complete - your hive dashboard is ready.', 'success');
+      }
+    }
+    function hubGateApply(status) {
+      _hubGateStatus = status || _hubGateStatus;
+      var state = hubGateStateOf(_hubGateStatus);
+      if (state === 'unknown') return;
+      var previous = _hubGateState;
+      _hubGateState = state;
+      if (state === 'gated') {
+        hubGateRender(_hubGateStatus);
+        hubGateOpen();
+      } else {
+        hubGateClose(previous === 'gated');
+      }
+    }
+    async function hubGateLoad() {
+      if (!_hubGateHive || !_hubGateHive.id) return;
+      try {
+        var resp = await fetch('/api/saas/hives/' + encodeURIComponent(_hubGateHive.id) + '/onboarding');
+        /* Unknown (unreachable spoke, older spoke, proxy error) fails open:
+           the gate never hides the page on a missing answer. */
+        if (!resp.ok) return;
+        hubGateApply(await resp.json());
+      } catch (e) { /* fail open */ }
+    }
+    /* Called after every my-hives render: gate only when the viewer has
+       exactly one REAL hive (the new-owner case the gate is for). More
+       hives, none, or only placeholders → the page is the story, not the
+       setup path. */
+    function hubGateEvaluate() {
+      var hives = (_allDashHives || []).filter(function (h) {
+        return h && !isPlaceholderHive(h) && h.dashboardUrl;
+      });
+      if (hives.length !== 1) {
+        _hubGateHive = null;
+        hubGateClose(_hubGateState === 'gated');
+        return;
+      }
+      var hive = hives[0];
+      if (!_hubGateHive || _hubGateHive.id !== hive.id) {
+        _hubGateHive = { id: hive.id, dashboardUrl: hive.dashboardUrl, projectName: hive.projectName, org: hive.org, primaryRepo: hive.primaryRepo };
+        _hubGateState = 'unknown';
+        _hubGateStatus = null;
+      } else {
+        _hubGateHive.dashboardUrl = hive.dashboardUrl;
+      }
+      hubGateLoad();
+    }
+
     /* ---- Self-service (byo-) hive registration (#18060, #18145) ----
        Everything here is gated by GET /api/hub/selfservice/status. When the
        hub runs without HIVE_HUB_SELFSERVICE_REGISTRATION the two "Register
@@ -12368,10 +13399,27 @@
       selfServiceShow(document.getElementById('ss-submit'), true);
       selfServiceSetBusy(false);
     }
-    function selfServiceSetError(msg) {
+    var SELFSERVICE_INSTALL_URL_RE = /^https:\/\/github\.com\/apps\/[A-Za-z0-9-]+\/installations\/new$/;
+    /* installUrl is server-provided; it is linked only when it is the exact
+       github.com App install page, and only through DOM nodes (no innerHTML). */
+    function selfServiceSetError(msg, installUrl) {
       var el = document.getElementById('ss-error');
       if (!el) return;
-      el.textContent = msg || '';
+      el.textContent = '';
+      msg = msg || '';
+      var at = installUrl && SELFSERVICE_INSTALL_URL_RE.test(installUrl) ? msg.indexOf(installUrl) : -1;
+      if (at >= 0) {
+        var a = document.createElement('a');
+        a.href = installUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = installUrl;
+        el.appendChild(document.createTextNode(msg.slice(0, at)));
+        el.appendChild(a);
+        el.appendChild(document.createTextNode(msg.slice(at + installUrl.length)));
+      } else {
+        el.textContent = msg;
+      }
       selfServiceShow(el, !!msg);
     }
     function selfServiceSetBusy(busy) {
@@ -12415,7 +13463,7 @@
         loadSelfServiceHives();
         return;
       }
-      selfServiceSetError(selfServiceErrorMessage(resp.status, data));
+      selfServiceSetError(selfServiceErrorMessage(resp.status, data), data && data.install_url ? String(data.install_url) : '');
     }
     /* Maps the API's status codes to one inline sentence. The server's own
        error text is preferred when present (the 403 names the refused repo);
@@ -12425,6 +13473,7 @@
       switch (status) {
         case 400: return server || 'The hub rejected the form; check the fields and try again.';
         case 403:
+          if (data && data.repo && data.reason === 'admin_unverifiable') return 'Not registered: ' + server;
           if (data && data.repo) return 'Not registered: ' + (server || ('your GitHub account is not an admin of ' + data.repo)) + '. Only a repository admin can register a hive for it.';
           return server || 'Not allowed: sign out and back in with GitHub, then retry.';
         case 404: return server || 'Self-service registration is turned off on this hub.';
@@ -12617,6 +13666,11 @@
          only changes what fills the gap while it is in flight. Must come after
          loadDashViewPrefs() so the cached rows honour the active view. */
       paintCachedHives();
+      /* Skin card is presentation-only and needs no user; not awaited so it
+         never delays the fleet loading. Neither is the S-50 spotlight
+         (Skin Jam banner + Skin of the Week). */
+      loadHubSkinCard();
+      loadHubSkinSpotlight();
       /* Record the offset from here on. Attached before the awaits below so a
          scroll during a slow load is still captured. */
       window.addEventListener('scroll', persistHiveScroll, {passive: true});
@@ -12694,6 +13748,32 @@
       }).join('');
     }
 
+    /* hubAdminIdentityField (#20198): the "Add admin" field asks for the
+       identity form the hub's sign-in provider stores. A GitHub hub stores a
+       GitHub login; any other provider stores provider:subject, for example
+       custom:<subject> on a custom-OIDC hub. An unknown provider list (older
+       hub) keeps the GitHub wording. */
+    function hubAdminIdentityField(providers) {
+      providers = Array.isArray(providers) ? providers.map(function(p) { return String(p || '').toLowerCase(); }).filter(Boolean) : [];
+      var others = providers.filter(function(p) { return p !== 'github'; });
+      if (!others.length) {
+        return {label: 'GitHub login', placeholder: 'GitHub login', hint: "Enter the admin's GitHub login."};
+      }
+      var example = others[0] + ':<subject>';
+      if (providers.indexOf('github') !== -1) {
+        return {label: 'Admin identity', placeholder: 'GitHub login or ' + example,
+          hint: 'Enter a GitHub login, or provider:subject for other sign-in providers (e.g. ' + example + ').'};
+      }
+      return {label: 'Admin identity', placeholder: 'Admin identity (e.g. ' + example + ')',
+        hint: 'Enter the admin identity as provider:subject (e.g. ' + example + ').'};
+    }
+    function applyHubAdminIdentityField(field) {
+      var input = document.getElementById('hub-admins-login');
+      if (input) { input.placeholder = field.placeholder; input.setAttribute('aria-label', field.label); }
+      var hint = document.getElementById('hub-admins-id-hint');
+      if (hint) hint.textContent = field.hint;
+    }
+
     async function loadHubAdmins() {
       if (!_isAdmin) return;
       try {
@@ -12701,6 +13781,7 @@
         if (!resp.ok) return;
         var data = await resp.json();
         if (typeof data.root_admin === 'boolean') _isRootAdmin = data.root_admin;
+        applyHubAdminIdentityField(hubAdminIdentityField(data.login_providers));
         renderHubAdmins(data.admins || []);
       } catch(e) {}
     }
@@ -12829,10 +13910,13 @@
       if (!ts) return '';
       var d = new Date(ts);
       if (isNaN(d.getTime())) return ts.substring(0, 10);
-      // 12-hour clock with a compact single-letter meridiem (e.g. "9:21p").
-      var parts = d.toLocaleString('en-US', {year:'numeric',month:'2-digit',day:'2-digit',hour:'numeric',minute:'2-digit',hour12:true,timeZone:'America/New_York'}).replace(',','').split(' ');
+      // 12-hour clock with a compact single-letter meridiem (e.g. "9:21p"),
+      // in the viewer's own time zone, with the zone name taken from the
+      // formatter so it follows daylight saving time (#20190).
+      var parts = d.toLocaleString('en-US', {year:'numeric',month:'2-digit',day:'2-digit',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'}).replace(',','').split(' ');
+      var zone = parts.pop() || ''; // e.g. "PST", "EDT", "GMT+1"
       var meridiem = (parts.pop() || '').toLowerCase().charAt(0); // "AM"->"a", "PM"->"p"
-      return parts.join(' ') + meridiem + ' EDT';
+      return parts.join(' ') + meridiem + (zone ? ' ' + zone : '');
     }
 
     function sortUsers(key) {
@@ -12888,7 +13972,8 @@
           return;
         }
         _adminLoaded = true;
-        document.getElementById('nps-section').hidden = false;
+        /* nps-section is unhidden by loadAdminNPS, and only when NPS is on
+           for this hub or has responses (#20197). */
         document.getElementById('admin-section').style.display = '';
         var navFleet = document.getElementById('nav-fleet');
         if (navFleet) navFleet.style.display = '';
@@ -12919,15 +14004,22 @@
       }
     }
 
+    /* #22976: no GitHub credential → stop polling for this page load; a failed
+       call → wait before asking again instead of retrying on every admin poll. */
+    var _hubGHRateLimitsUnavailable = false;
+    var _hubGHRateLimitsRetryAt = 0;
+    var HUB_GH_RATE_LIMITS_FAILURE_BACKOFF_MS = 10 * 60 * 1000;
     async function loadHubGHRateLimits() {
       if (!_isAdmin) return;
+      if (_hubGHRateLimitsUnavailable || Date.now() < _hubGHRateLimitsRetryAt) return;
       var panel = document.getElementById('hub-gh-rate-limits-panel');
       var summary = document.getElementById('hub-gh-rate-limits-summary');
       if (!panel || !summary) return;
       try {
         var resp = await fetch('/api/gh-rate-limits');
-        if (!resp.ok) return;
+        if (!resp.ok) { _hubGHRateLimitsRetryAt = Date.now() + HUB_GH_RATE_LIMITS_FAILURE_BACKOFF_MS; return; }
         var data = await resp.json();
+        if (data && data.available === false) { _hubGHRateLimitsUnavailable = true; panel.hidden = true; return; }
         var core = data.core || {};
         var search = data.search || {};
         var gql = data.graphql || {};
@@ -12937,7 +14029,7 @@
           ' · search ' + esc(String(search.remaining ?? '?')) + '/' + esc(String(search.limit ?? '?')) +
           ' · graphql ' + esc(String(gql.remaining ?? '?')) + '/' + esc(String(gql.limit ?? '?')) + top;
         panel.hidden = false;
-      } catch(e) {}
+      } catch(e) { _hubGHRateLimitsRetryAt = Date.now() + HUB_GH_RATE_LIMITS_FAILURE_BACKOFF_MS; }
     }
 
 
@@ -13197,13 +14289,27 @@
       }
     }
 
+    /* npsCardVisible (#20197): the NPS card is shown only when NPS is on for
+       this hub (enabled) or responses are already stored. A hub that never
+       opted in gets no empty "NPS 0 · 0 responses" card. A payload without
+       the enabled flag (older hub) keeps the card. */
+    function npsCardVisible(data) {
+      if (!data) return false;
+      if (data.enabled === false && !((Number(data.total) || 0) > 0)) return false;
+      return true;
+    }
+
     async function loadAdminNPS() {
       try {
         var resp = await fetch('/api/admin/nps');
         /* 403 means not admin: leave the container empty, so a non-admin
            learns nothing about this surface, not even that it exists. */
         if (!resp.ok) return;
-        renderAdminNPS(await resp.json());
+        var data = await resp.json();
+        var section = document.getElementById('nps-section');
+        if (!npsCardVisible(data)) { if (section) section.hidden = true; return; }
+        if (section) section.hidden = false;
+        renderAdminNPS(data);
       } catch(e) {}
     }
 
@@ -13551,18 +14657,37 @@
        for the visible text because the render path must not depend on the
        validator upstream of it staying correct. Color is the --muted theme
        token so the code recedes next to the name in both light and dark. */
+    // contactProvenanceTitle says who put a contact value on the record, the
+    // same provenance the colony customer store keeps as a fact rank
+    // (#19856): set by the person, set by an admin, guessed from the
+    // browser language, or recorded before the hub tracked it.
+    function contactProvenanceTitle(source) {
+      switch (String(source || '')) {
+        case 'user': return 'Set by the user';
+        case 'admin': return 'Set by an admin';
+        case 'inferred': return 'Guessed from the browser language';
+        default: return 'Source not recorded';
+      }
+    }
+
+    function countryProvenance(u) {
+      if (u && u.country_source) return u.country_source;
+      if (u && u.country_set_by_user) return 'user';
+      return (u && u.country) ? 'inferred' : '';
+    }
+
     function countryCell(u) {
       var code = normalizeCountryCode(u && u.country);
       if (!code) return '';
-      return '<span style="display:inline-flex;align-items:center;gap:var(--sp-2);font-size:0.7rem;color:var(--muted)">' +
+      return '<span title="' + escAttr('Country: ' + contactProvenanceTitle(countryProvenance(u))) + '" style="display:inline-flex;align-items:center;gap:var(--sp-2);font-size:0.7rem;color:var(--muted)">' +
         countryFlagHTML(code) + esc(code) + '</span>';
     }
 
     // renderContactCell is the collapsed summary shown in the main user row.
     function renderContactCell(u) {
       var bits = [];
-      if (u.full_name) bits.push('<span style="font-size:0.78rem">' + esc(u.full_name) + '</span>');
-      if (u.company) bits.push('<span style="font-size:0.7rem;color:var(--muted)">' + esc(u.company) + '</span>');
+      if (u.full_name) bits.push('<span title="' + escAttr('Name: ' + contactProvenanceTitle(u.full_name_source)) + '" style="font-size:0.78rem">' + esc(u.full_name) + '</span>');
+      if (u.company) bits.push('<span title="' + escAttr('Company: ' + contactProvenanceTitle(u.company_source)) + '" style="font-size:0.7rem;color:var(--muted)">' + esc(u.company) + '</span>');
       if (u.slack_id) bits.push('<span style="font-size:0.7rem;color:var(--muted)">slack: ' + esc(u.slack_id) + '</span>');
       if (u.notes) {
         var preview = u.notes.length > CONTACT_NOTES_PREVIEW_CHARS
@@ -14068,14 +15193,22 @@
       var activity = String((u && u.public_activity) || '').trim();
       var bio = String((u && u.profile_bio) || '').trim();
       var location = String((u && u.profile_location) || '').trim();
-      if (!affiliation && !repo && !activity && !bio && !location) return '<span class="text-muted">—</span>';
+      var cncf = Number((u && u.cncf_contributions) || 0);
+      var lfx = Number((u && u.lfx_contributions) || 0);
+      var lfxRole = String((u && u.lfx_role) || '').trim();
+      var lfxMembership = String((u && u.lfx_org_membership) || '').trim();
+      if (!affiliation && !repo && !activity && !bio && !location && !(cncf > 0) && !(lfx > 0) && !lfxRole && !lfxMembership) return '<span class="text-muted">—</span>';
       var source = String((u && u.affiliation_source) || '').trim();
-      var tips = [source ? 'Affiliation source: ' + source : 'Likely affiliation from GitHub/GHE profile'];
+      var confidence = String((u && u.affiliation_confidence) || '').trim();
+      var tips = [source ? 'Affiliation source: ' + source + (confidence ? ' (' + confidence + ' confidence)' : '') : 'Likely affiliation from GitHub/GHE profile'];
+      if (cncf > 0) tips.push('CNCF contributions (devstats): ' + cncf);
+      if (lfx > 0 || lfxRole) tips.push('LFX Insights: ' + (lfxRole || 'contributor') + (lfx > 0 ? ', ' + lfx + ' contributions' : ''));
+      if (lfxMembership) tips.push('LF membership (LFX Insights): ' + lfxMembership);
       if (activity) tips.push('Public GitHub activity: ' + activity);
       if (bio) tips.push('Bio: ' + bio);
       if (location) tips.push('Location: ' + location);
       var title = tips.join('\n');
-      var primary = affiliation ? '<strong title="' + escAttr(title) + '">' + esc(affiliation) + '</strong>' : '<span class="text-muted">independent</span>';
+      var primary = affiliation ? '<strong title="' + escAttr(title) + '">' + esc(affiliation) + '</strong>' : '<span class="text-muted" title="' + escAttr(title) + '">independent</span>';
       if (!repo && !activity) return primary;
       var href = String((u && u.top_repo_url) || '').trim();
       var repoHTML = href ? '<a href="' + escAttr(href) + '" target="_blank" class="dash-link" title="Top contributing repo">' + esc(repo) + '</a>' : esc(repo);
@@ -14317,7 +15450,8 @@
           '<td style="text-align:left">' + renderContactCell(u) + '</td>' +
           '<td>' + countryCell(u) + '</td>' +
           '<td>' + statusCell + '</td>' +
-          '<td><input type="number" min="0" max="10" value="' + (u.saas_quota || 0) + '" style="width:50px;padding:var(--sp-2);background:var(--bg);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--text);text-align:center" onchange="updateUser(\'' + esc(u.github_username) + '\',{saas_quota:parseInt(this.value)||0})"></td>' +
+          /* Hosted-hive quota: no such thing on a self-hosted hub (#20199). */
+          (_hubSelfHosted ? '' : '<td><input type="number" min="0" max="10" value="' + (u.saas_quota || 0) + '" style="width:50px;padding:var(--sp-2);background:var(--bg);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--text);text-align:center" onchange="updateUser(\'' + esc(u.github_username) + '\',{saas_quota:parseInt(this.value)||0})"></td>') +
           '<td>' + affiliationCell(u) + '</td>' +
           '<td>' + (hiveCount > 0 ? '<a href="#" onclick="toggleAdminExpand(\'' + esc(u.github_username) + '\');return false" style="color:var(--blue);font-size:0.8rem">' + hiveCount + ' hive' + (hiveCount > 1 ? 's' : '') + '</a>' : '<span class="text-muted">0</span>') + '</td>' +
           '<td class="users-actions-cell">' + userActions + '</td>' +
@@ -14329,7 +15463,7 @@
         // as new companies are entered.
         '<datalist id="contact-company-suggestions">' + companyDatalistOptionsHTML() + '</datalist>' +
         '<table class="hive-table"><thead><tr>' +
-        '<th onclick="sortUsers(\'github_username\')" style="cursor:pointer">User ⇅</th><th onclick="sortUsers(\'created_at\')" style="cursor:pointer">Joined ⇅</th><th onclick="sortUsers(\'last_login\')" style="cursor:pointer">Last Login ⇅</th><th onclick="sortUsers(\'full_name\')" style="cursor:pointer">Contact ⇅</th><th onclick="sortUsers(\'country\')" style="cursor:pointer">Country ⇅</th><th onclick="sortUsers(\'status\')" style="cursor:pointer">Status ⇅</th><th onclick="sortUsers(\'saas_quota\')" style="cursor:pointer">Quota ⇅</th><th onclick="sortUsers(\'affiliation\')">AFFILIATION ⇅</th><th onclick="sortUsers(\'hiveCount\')" style="cursor:pointer">Hives ⇅</th><th>Actions</th>' +
+        '<th onclick="sortUsers(\'github_username\')" style="cursor:pointer">User ⇅</th><th onclick="sortUsers(\'created_at\')" style="cursor:pointer">Joined ⇅</th><th onclick="sortUsers(\'last_login\')" style="cursor:pointer">Last Login ⇅</th><th onclick="sortUsers(\'full_name\')" style="cursor:pointer">Contact ⇅</th><th onclick="sortUsers(\'country\')" style="cursor:pointer">Country ⇅</th><th onclick="sortUsers(\'status\')" style="cursor:pointer">Status ⇅</th>' + (_hubSelfHosted ? '' : '<th onclick="sortUsers(\'saas_quota\')" style="cursor:pointer">Quota ⇅</th>') + '<th onclick="sortUsers(\'affiliation\')">AFFILIATION ⇅</th><th onclick="sortUsers(\'hiveCount\')" style="cursor:pointer">Hives ⇅</th><th>Actions</th>' +
         '</tr></thead><tbody>' + rows + '</tbody></table>';
       // The contact panels are built as raw HTML above; wire their listeners
       // once the rows are actually in the DOM. Inline on* handlers are avoided
@@ -15255,27 +16389,9 @@
     var _accessUsers = [];
     var _timelineHiveId = '';
 
-    /* Per-event presentation: a colour and a short label per event kind, so the
-       timeline is scannable rather than a wall of text. Kinds come from the
-       Timeline* constants in timeline.go; unknown kinds fall through to a
-       neutral default so an older dashboard never renders a blank row. */
-    var TIMELINE_KINDS = {
-      version_changed:   { label: 'Version',    color: '#3fb950' },
-      branch_changed:    { label: 'Branch',     color: '#60a5fa' },
-      went_offline:      { label: 'Offline',    color: '#f85149' },
-      came_online:       { label: 'Online',     color: '#3fb950' },
-      health_changed:    { label: 'Health',     color: '#f59e0b' },
-      upgrade_started:   { label: 'Upgrade',    color: '#60a5fa' },
-      upgrade_completed: { label: 'Upgraded',   color: '#3fb950' },
-      upgrade_stale:     { label: 'Stuck',      color: '#f85149' },
-      restarted:         { label: 'Restart',    color: '#f59e0b' },
-      acmm_changed:      { label: 'ACMM',       color: '#a371f7' },
-      agents_changed:    { label: 'Agents',     color: '#a371f7' },
-      github_app_changed:{ label: 'GitHub App', color: '#f59e0b' },
-      access:            { label: 'Access',     color: '#60a5fa' },
-      ownership:         { label: 'Ownership',  color: '#60a5fa' },
-      admin:             { label: 'Admin',      color: '#8b949e' }
-    };
+    /* TIMELINE_KINDS now lives in the first script block, beside
+       hoverEventRows: init() -> paintCachedHives renders hover rows before
+       this block runs (#20460). */
 
     /* Relative time, coarse on purpose: "what happened to this hive" is
        answered by ordering and rough age, not by seconds. */
@@ -16463,5 +17579,6 @@
       } catch(e) { hiveToast('Error: ' + e.message, 'error'); }
     }
   </script>
+<!-- hive-ask-panel -->
 </body>
 </html>

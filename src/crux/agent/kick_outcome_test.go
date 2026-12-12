@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hivecommons/hive/crux/config"
 )
 
 // These tests pin #7421 on the manager side: how a kicked turn ENDED is
@@ -115,6 +117,9 @@ func TestPaneShowsTurnEnded(t *testing.T) {
 	if paneShowsTurnEnded("❯\n────────\n ● Waiting for background agents · 500 B esc stop agents") {
 		t.Error("a pane waiting for background agents must not read as turn ended")
 	}
+	if paneShowsTurnEnded(" Ran 5 commands, read 1 file\n❯\n────────\n ◎ Working · 1.8 KiB ctrl+c interrupt") {
+		t.Error("a Copilot 1.0.118 mid-turn footer must not read as turn ended (#23126)")
+	}
 	if paneShowsTurnEnded("") {
 		t.Error("an empty capture is not a finished turn")
 	}
@@ -162,6 +167,29 @@ func TestKickOutcomeDueGates(t *testing.T) {
 	later := kickAt.Add(time.Hour)
 	if a.KickOutcome.Settled(&later) {
 		t.Error("an outcome for an older kick must not read as settled for a newer one")
+	}
+}
+
+func TestKickOutcomePollingEnabled(t *testing.T) {
+	interactive := &AgentProcess{Config: config.AgentConfig{Backend: "litellm"}}
+	if kickOutcomePollingEnabled(interactive) {
+		t.Fatal("interactive inference agent should use the stall watchdog")
+	}
+
+	headless := &AgentProcess{
+		Config:                config.AgentConfig{Backend: "litellm"},
+		claudeHeadlessTurnCmd: "'claude' '--model' 'qwen'",
+	}
+	if !kickOutcomePollingEnabled(headless) {
+		t.Fatal("headless Claude agent should use pane outcome polling")
+	}
+
+	cli := &AgentProcess{Config: config.AgentConfig{Backend: "copilot"}}
+	if !kickOutcomePollingEnabled(cli) {
+		t.Fatal("CLI agent should use pane outcome polling")
+	}
+	if kickOutcomePollingEnabled(nil) {
+		t.Fatal("nil agent should not enable outcome polling")
 	}
 }
 

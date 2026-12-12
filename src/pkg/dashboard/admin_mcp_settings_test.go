@@ -12,6 +12,7 @@ import (
 
 	"github.com/hivecommons/hive/pkg/adminmcp"
 	"github.com/hivecommons/hive/pkg/config"
+	"gopkg.in/yaml.v3"
 )
 
 // settingsReadExcludedRoutes are the GET /api/config routes settings_read does
@@ -19,20 +20,25 @@ import (
 // settings_read section, so whatever the Settings page can show, the admin MCP
 // can read (TestSettingsReadCoversEveryConfigRoute).
 var settingsReadExcludedRoutes = map[string]string{
-	"/api/config/download":            "the raw hive.yaml, credentials included: the exclusion of anything that reads back a credential",
-	"/api/config/export":              "the whole configuration export with its layers and side files; config_effective_read is the admin MCP's vetted view of the effective configuration",
-	"/api/config/export.json":         "the same export as /api/config/export",
-	"/api/config/provenance":          "config_effective_read returns the provenance (layers, overlay, last-good, ratchet)",
-	"/api/config/agent/{name}/export": "a download bundle of the agent and agent_prompt sections",
-	"/api/config/dashboard/theme":     "purely presentational (the exclusion of presentational endpoints)",
-	"/api/config/sidebar":             "purely presentational (the exclusion of presentational endpoints)",
-	"/api/config/github/webhooks":     "an owner setup card that probes the GitHub App's hook permissions live on every read; webhook verification and health are in /api/status.webhooks",
+	"/api/config/download":                "the raw hive.yaml, credentials included: the exclusion of anything that reads back a credential",
+	"/api/config/export":                  "the whole configuration export with its layers and side files; config_effective_read is the admin MCP's vetted view of the effective configuration",
+	"/api/config/export.json":             "the same export as /api/config/export",
+	"/api/config/provenance":              "config_effective_read returns the provenance (layers, overlay, last-good, ratchet)",
+	"/api/config/agent/{name}/export":     "a download bundle of the agent and agent_prompt sections",
+	"/api/config/agents/bulk-models/last": "the undo availability of the Governor bulk switch, a Settings-dialog helper rather than a configuration section",
+	"/api/config/dashboard/theme":         "purely presentational (the exclusion of presentational endpoints)",
+	"/api/config/dashboard/skin":          "purely presentational (the skin selection and policy; the exclusion of presentational endpoints)",
+	"/api/config/sidebar":                 "purely presentational (the exclusion of presentational endpoints)",
+	"/api/config/chat/config-assist":      "the owner-only chat config assist toggle and its model (v5 #20049), set from Settings, not an agent-readable section",
+	"/api/config/github/webhooks":         "an owner setup card that probes the GitHub App's hook permissions live on every read; webhook verification and health are in /api/status.webhooks",
+	"/api/config/skills/{name}":           "one skill file addressed by name; settings_read takes a section name, not a path argument (the skills section lists the whole registry)",
 }
 
 // settingsPageOtherRoutes are the GET routes outside /api/config that Settings
 // tabs load when opened (renderConfigTab in static/index.html). Each must be a
 // settings_read section too.
 var settingsPageOtherRoutes = []string{
+	"/api/producers/hold",
 	"/api/upstream-watch",
 	"/api/knowledge/public",
 	"/api/linear/agent/status",
@@ -254,6 +260,27 @@ func TestSettingsReadSectionsAnswerWithoutSecrets(t *testing.T) {
 	}
 	if secretFields < 10 {
 		t.Fatalf("only %d secret fields filled; the config fill is broken", secretFields)
+	}
+}
+
+func TestSettingsReadDependencyBaseWorkflows(t *testing.T) {
+	deps := testDeps(t)
+	deps.Config.Project.Org = "acme"
+	deps.Config.Project.Repos = []string{"widget", "tools"}
+	if err := yaml.Unmarshal([]byte("widget:\n  dependencies:\n    wait_for_base_checks: [build, publish]\n"), &deps.Config.Repos); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(0, deps.Logger)
+	s.RegisterAPI(deps)
+	owner := dashboardAdminMCPProvider{server: s, role: config.RoleOwner, ownerVerified: true}
+	data, err := owner.Read(context.Background(), adminmcp.ToolSettingsRead, map[string]any{"section": "governor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gov := data.(map[string]any)
+	want := map[string]any{"acme/widget": []any{"build", "publish"}, "acme/tools": []any{}}
+	if got := gov["repoWaitForBaseChecks"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("dependency workflows in settings_read = %#v, want %#v", got, want)
 	}
 }
 

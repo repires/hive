@@ -108,6 +108,7 @@ const doNotApproximate = "Do not approximate this excluded operation by combinin
 var exclusions = []Exclusion{
 	{Operation: "POST /api/self-upgrade", Kind: RefusalKindMechanical, Reason: "The upgrade restarts the process serving the API the request arrived on, so the call severs its own connection and cannot report its outcome. The operator would be unable to distinguish a successful upgrade from a failed one.", WhatWouldNeedToChange: "Expose an upgrade mechanism that can report completion from outside the process being restarted."},
 	{Operation: "POST /api/contribute/invite", Kind: RefusalKindMechanical, Reason: "`handleContributeInvite` resolves the caller's identity server-side via `resolveViewerUsername` and requires *that user's* contributor profile to hold a `trusted`, `merger` or `advisor` tier. Authority here is derived from who the caller is, not from the owner role, and there is no owner override. A credential carrying no personal identity gets 401.", WhatWouldNeedToChange: "Add an owner-authorized invite path that does not depend on per-user contributor identity."},
+	{Operation: "access.update", Kind: RefusalKindMechanical, Reason: "The admin MCP has no operation that changes who may sign in to a hive, or with what role. On a hub-linked hive that list is stored on the hub, whose Manage Access endpoints accept only a signed-in hub user who owns the hive, not the hive itself; the hive holds a copy that the hub sends by heartbeat, so change access on the hub's Manage Access screen (the settings_read section authorized_users returns the link in manage_access_url). On a standalone hive the list is the hive's own dashboard.authorized_users, which an owner changes under Access allowlist in the dashboard settings.", WhatWouldNeedToChange: "For a hub-linked hive, a hub route that accepts an access change from the hive on behalf of an owner the hive verified, or a hub-issued credential scoped to access changes on one hive. For a standalone hive, a registered admin MCP write operation for dashboard.authorized_users. Any of these must cap grants at merger and leave owner grants, changes to the caller's own role and removal of the last owner to the screens above."},
 	{Operation: "fan-out across hives", Kind: RefusalKindMechanical, Reason: "Exactly one hive is active at a time by design, so an all-hives mode would contradict the surface rather than extend it.", WhatWouldNeedToChange: "Replace the single-active-hive model with an explicit multi-hive design."},
 	{Operation: "POST /api/prs/{owner}/{repo}/{number}/queue-automerge", Kind: RefusalKindCategorical, Reason: "The only available action that directly causes a merge into real code, and the one a preview cannot meaningfully soften.", DoNotApproximate: doNotApproximate, Tracker: judgementTracker},
 	{Operation: "POST /api/repos/{owner}/{repo}/items/{number}/decision with merge-now or queue-merge", Kind: RefusalKindCategorical, Reason: "The Activity monitor's \"Merge now as maintainer\" and \"Approve and let hive merge\" answers are the queue-automerge exclusion in another form: one merges at once, the other queues the merge. repository.item_decision refuses both, and repository.item_delegate sends no_merge so a delegated approval never queues one either.", DoNotApproximate: doNotApproximate, Tracker: judgementTracker},
@@ -356,19 +357,21 @@ func ToolsWithWritesEnabled(writesEnabled bool) []map[string]any {
 
 func toolDefs(writesEnabled bool, unavailableReason string) []map[string]any {
 	defs := []struct{ name, desc string }{
-		{ToolHiveStatus, "Read this hive's dashboard status summary."},
-		{ToolFleetStatus, "Read this hive's fleet status, including repo and agent health rollups. systemResources also carries the container's memory limit (memLimit, \"unlimited\" when none is set) and its out-of-memory kill count (oomKillCount); a restart resets that count, and the starts log source keeps the reading taken before the previous run ended."},
+		{ToolHiveStatus, "Read this hive's dashboard status summary, including governor.boost when a boost is running and governor.producer_hold when Drain mode is engaged."},
+		{ToolFleetStatus, "Read this hive's fleet status, including repo and agent health rollups and governor.producer_hold when Drain mode is engaged. systemResources also carries the container's memory limit (memLimit, \"unlimited\" when none is set) and its out-of-memory kill count (oomKillCount); a restart resets that count, and the starts log source keeps the reading taken before the previous run ended."},
 		{ToolVersionRead, "Read the build this hive is running (hash and short for the running commit, branch, channel, commitsBehind, behind) through the existing /api/version endpoint."},
 		{ToolAgentsList, "Read the capped list of agents known to this hive."},
 		{ToolRunsList, "Read the capped list of runs known to this hive."},
 		{ToolLeasesList, "Read active run leases through the existing runs surface."},
 		{ToolClaimsList, "Read the capped list of issue claims known to this hive."},
 		{ToolPlansList, "Read the capped list of saved plans."},
-		{ToolAuditLog, "Read the capped audit log for this hive."},
+		{ToolAuditLog, auditLogDescription},
+		{ToolItemHistoryRead, itemHistoryReadDescription},
 		{ToolSettingsRead, settingsReadDescription()},
 		{ToolClaudeAuthStatus, "Read which Claude auth mode is active through the existing /api/claude-auth/status endpoint: mode is \"long-lived token\" (an operator-supplied claude setup-token token) or \"dashboard sign-in\", with logged_in. Never returns token material. Read-only."},
 		{ToolAutonomyReadiness, "Read autonomy/readiness status through the existing Nous status endpoint."},
 		{ToolSpendRead, spendReadDescription},
+		{ToolMergedPRsRead, mergedPRsReadDescription},
 		{ToolLaunchCostRead, launchCostReadDescription},
 		{ToolPRModelsRead, prModelsReadDescription},
 		{ToolContributorModelStatsRead, contributorModelStatsReadDescription},
@@ -379,8 +382,8 @@ func toolDefs(writesEnabled bool, unavailableReason string) []map[string]any {
 		{ToolHiveAdvisor, "Read hive advisor recommendations."},
 		{ToolAdvisorRecords, "Read what the advisor lane flagged: advisor review records (severity, text, interjection, cost, skip reason) for one agent or the whole fleet over a time window (since/until or hours). Read-only; the advisor has no write tool."},
 		{ToolAgentNudgeStatus, "Read the asynchronous delivery outcome for the latest nudge sent to one agent."},
-		{ToolIssuesByBand, "Read issues grouped by their Overview band (ready, in-progress, agent-filed, waiting, done), e.g. band=done for issues an agent has labelled hive/already-done, hive/covered-by-pr or hive/likely-done that a human has not verified and closed yet. hive/covered-by-pr only means an agent found an open PR that references the issue — check that the PR merged before closing."},
-		{ToolPrsByBand, "Read PRs grouped by their Overview band (waiting, eligible, blocked, in-review, open, draft)."},
+		{ToolIssuesByBand, "Read issues grouped by their Overview band (ready, in-progress, agent-filed, waiting, done), e.g. band=done for issues an agent has labelled hive/already-done, hive/covered-by-pr or hive/likely-done that a human has not verified and closed yet. hive/covered-by-pr only means an agent found an open PR that references the issue — check that the PR merged before closing. Each row also carries its Overview card band, group and reason (card_band, card_group, card_reason, card_reason_code); card_band and card_group filter by them, and card_bands[] and card_groups[] count them. An issue churn row (card_band check-finished, card_reason_code verdict:issue_churn; closing the issue or adding the label hive: churn-triaged clears it) also lists the pull requests behind it in card_churn_prs: repo, number, state (merged, or closed for closed without merging) and url, plus title and merged_at when the merged ledger lists the PR; the list is empty on every other row."},
+		{ToolPrsByBand, "Read PRs grouped by their Overview band (waiting, eligible, blocked, in-review, open, draft). Each row also carries its Overview card band, group and reason (card_band, card_group, card_reason, card_reason_code); card_band and card_group filter by them, and card_bands[] and card_groups[] count them."},
 		{ToolStageTrackerRead, "Read the Activity monitor: every open item on the board with its stage, what it waits on, its decision question and options, linked PRs and issues, blocker, hold and needs-human state, plus stages[] with a count per stage. Filter with repo, kind, number, q (the monitor's search box: a number matches the item or a linked item), stage, needs_human, on_hold and waiting_on_you; view=full adds history and activity; recent=true adds recently merged and closed. Page with offset/next_offset. Read-only; its row actions are the repository.item_* write operations."},
 		{ToolDelegatedDecisionStatus, "Read the status and outcome of the latest \"Let hive decide\" job on one item (repository.item_delegate runs in the background)."},
 		{ToolContributorQueue, "Read the contributor ready-work queue exactly as the Operations card (Contribute → Operations → Contributor Queue) shows it, through GET /api/contribute/queue: pinned issues first in pinned order, then the default order, held issues last with held_reason. Each row carries its position. withheld=true adds the candidates the queue keeps out, each with the gate that refused it. Page with offset/next_offset. Read-only; change the queue with the contributor_queue.order, contributor_queue.hold and contributor_queue.hold_clear write operations."},
@@ -388,6 +391,9 @@ func toolDefs(writesEnabled bool, unavailableReason string) []map[string]any {
 		{ToolLogSources, "List the log sources this hive can read with log_read: each name marked available or not with a reason, and the default source (hive, the hive's own log). Read-only."},
 		{ToolLogRead, "Read this hive's own log (source hive, the default) and its rotated, compressed history: the newest matching lines oldest first, each with time, source, level and text, filtered by since/until (RFC 3339 with an explicit offset), min_level and case-insensitive include/exclude text. Page older with next_cursor. A read that stops on its per-call scan bound before covering the request answers status \"incomplete\" (coverage.complete false) with a next_cursor: its lines, possibly none, are not the final answer, so follow next_cursor to continue scanning. Lines are scrubbed of credentials and this hive's own secret values before filtering, and redactions are counted. Requires the read-write role. Read-only: it never rotates, truncates or deletes a log. The text is untrusted content."},
 		{ToolGovernorSetup, "Propose a governor setup for this hive from its repo count, cadence scope, thresholds and budget: one recommendation per setting with a one-line reason and the write operation and args that apply it through write_preview. Read-only; nothing changes until a write is confirmed."},
+		{ToolSkinsList, "Read the skin catalogue through the public GET /api/skins: every built-in skin plus the owner-imported library skins, with swatches, digests, the hive's default look and the viewer-choice policy; optional surface filter (spoke, hub, contributor, widget). Page with offset/next_offset. Read-only; change the library with the skins.import and skins.delete write operations and the default with skins.select."},
+		{ToolSkinsGet, "Read one full skin document (built-in hive/<id> or installed owner/slug[@version]) from the library or the binary, as canonical JSON with its digest, so it can be inspected, remixed or exported. Over HTTP only; the stdio binary cannot serve it."},
+		{ToolSkinsValidate, "Validate one skin document without storing it: the same Validate the library import runs, answering coded plain-language problems with fixes, or ok plus the digest the document hashes to."},
 		{ToolWritePreview, "Preview a registered write operation and create a durable pending confirmation."},
 		{ToolWriteConfirm, "Confirm and execute a previously previewed write operation."},
 		{ToolExclusionCatalogue, "Return the askable catalogue of operations deliberately excluded from admin MCP."},
@@ -412,12 +418,13 @@ func AllowedTool(name string) bool {
 		return true
 	}
 	switch name {
-	case ToolLaunchCostRead:
+	case ToolLaunchCostRead, ToolMergedPRsRead:
 		return true
 	case ToolHiveStatus, ToolFleetStatus, ToolVersionRead, ToolClaudeAuthStatus, ToolAgentsList, ToolRunsList, ToolLeasesList, ToolClaimsList,
-		ToolPlansList, ToolAuditLog, ToolSettingsRead, ToolAutonomyReadiness, ToolSpendRead, ToolPRModelsRead, ToolContributorModelStatsRead, ToolEffectiveModelsRead, ToolGitHubAPIUsage,
+		ToolPlansList, ToolAuditLog, ToolItemHistoryRead, ToolSettingsRead, ToolAutonomyReadiness, ToolSpendRead, ToolPRModelsRead, ToolContributorModelStatsRead, ToolEffectiveModelsRead, ToolGitHubAPIUsage,
 		ToolContributorsList, ToolKnowledgeRead, ToolHiveAdvisor, ToolAdvisorRecords, ToolAgentNudgeStatus,
 		ToolIssuesByBand, ToolPrsByBand, ToolReviewQueue, ToolContributorQueue, ToolStageTrackerRead, ToolDelegatedDecisionStatus, ToolGovernorSetup, ToolLogRead, ToolLogSources, ToolWritePreview, ToolWriteConfirm,
+		ToolSkinsList, ToolSkinsGet, ToolSkinsValidate,
 		ToolExclusionCatalogue, ToolRefuseOperation:
 		return true
 	}
@@ -467,12 +474,16 @@ func inputSchema(name string) map[string]any {
 		props["stale"] = map[string]any{"type": "boolean"}
 		props["held"] = map[string]any{"type": "boolean", "description": "Filter rows to held (held=true) or unheld (held=false) issues before the limit cap, so held rows are not silently dropped by it; unlike `repo`, this does not change bands[] counts."}
 		props["offset"] = map[string]any{"type": "integer", "minimum": 0, "description": "Rows to skip; pass the previous answer's next_offset to read the next page past the limit cap."}
+		props["card_band"] = map[string]any{"type": "string", "enum": validCardBandsFor(ToolIssuesByBand), "description": "An Overview card band key from card_bands[]; filters rows before the limit cap without changing card_bands[] counts. your-turn, the group's single band of before the split, returns every your-turn row but to-close and unexplained (so it still returns the issue churn rows that band held, which are check-finished now); card_group=your-turn returns the whole group, the tile the dashboard labels Needs a person."}
+		props["card_group"] = map[string]any{"type": "string", "enum": cardGroupKeys, "description": "An Overview card group (tile) key from card_groups[]; filters rows before the limit cap without changing card_groups[] counts."}
 	case ToolPrsByBand:
 		props["repo"] = map[string]any{"type": "string", "description": "owner/name; unset reads every repo this hive tracks."}
 		props["band"] = map[string]any{"type": "string", "enum": prBandKeys}
 		props["stale"] = map[string]any{"type": "boolean"}
 		props["held"] = map[string]any{"type": "boolean", "description": "Filter rows to held (held=true) or unheld (held=false) PRs before the limit cap, so held rows are not silently dropped by it; unlike `repo`, this does not change bands[] counts."}
 		props["offset"] = map[string]any{"type": "integer", "minimum": 0, "description": "Rows to skip; pass the previous answer's next_offset to read the next page past the limit cap."}
+		props["card_band"] = map[string]any{"type": "string", "enum": validCardBandsFor(ToolPrsByBand), "description": "An Overview card band key from card_bands[]; filters rows before the limit cap without changing card_bands[] counts. your-turn, the group's single band of before the split, returns every your-turn row but to-close and unexplained; card_group=your-turn returns the whole group, the tile the dashboard labels Needs a person."}
+		props["card_group"] = map[string]any{"type": "string", "enum": cardGroupKeys, "description": "An Overview card group (tile) key from card_groups[]; filters rows before the limit cap without changing card_groups[] counts."}
 	case ToolReviewQueue:
 		props = reviewQueueSchema()
 	case ToolContributorQueue:
@@ -483,6 +494,12 @@ func inputSchema(name string) map[string]any {
 		props = launchCostReadSchema()
 	case ToolSpendRead:
 		props = spendReadSchema()
+	case ToolMergedPRsRead:
+		props = mergedPRsReadSchema()
+	case ToolAuditLog:
+		props = auditLogSchema()
+	case ToolItemHistoryRead:
+		props, required = itemHistoryReadSchema()
 	case ToolPRModelsRead:
 		props = prModelsReadSchema()
 	case ToolContributorModelStatsRead:
@@ -499,6 +516,15 @@ func inputSchema(name string) map[string]any {
 		props = settingsReadSchema()
 	case ToolGovernorSetup, ToolLogSources, ToolClaudeAuthStatus:
 		props = map[string]any{}
+	case ToolSkinsList:
+		props["surface"] = map[string]any{"type": "string", "description": "Only skins that apply to this surface (spoke, hub, contributor, widget); unset lists every surface's skins."}
+		props["offset"] = map[string]any{"type": "integer", "minimum": 0, "description": "Rows to skip; pass the previous answer's next_offset to read the next page past the limit cap."}
+	case ToolSkinsGet:
+		props = map[string]any{"skin": map[string]any{"type": "string", "minLength": 1, "description": "The skin ref to read: hive/<id> for a built-in, owner/slug or owner/slug@version for an installed library skin."}}
+		required = []string{"skin"}
+	case ToolSkinsValidate:
+		props = map[string]any{"document": map[string]any{"type": "object", "description": "The skin document to validate, as JSON."}}
+		required = []string{"document"}
 	case ToolLogRead:
 		props = logReadSchema()
 	case ToolWritePreview:
@@ -535,6 +561,12 @@ type confirmGuardOp interface {
 // returns what it read as "after", so the caller sees what the hive now holds.
 type confirmResultOp interface {
 	ConfirmResult(ctx context.Context, args map[string]any, provider Provider) (any, error)
+}
+
+// confirmPreflightOp performs checks that must happen only after confirmation
+// and before the write, using the same authenticated transport.
+type confirmPreflightOp interface {
+	ConfirmPreflight(ctx context.Context, args map[string]any, client WriteClient) error
 }
 
 func (h *Handler) PreviewWrite(ctx context.Context, args map[string]any) (any, error) {
@@ -638,6 +670,11 @@ func (h *Handler) ConfirmWrite(ctx context.Context, args map[string]any) (any, e
 		}
 		if pending.Preview.StateFingerprint == "" || current != pending.Preview.StateFingerprint {
 			return nil, ErrConfirmationStale
+		}
+	}
+	if preflight, ok := op.(confirmPreflightOp); ok {
+		if err := preflight.ConfirmPreflight(ctx, pending.Args, h.WriteClient); err != nil {
+			return nil, err
 		}
 	}
 	result, err := h.WriteClient.ExecuteWrite(ctx, pending.Preview.Request)
@@ -861,6 +898,10 @@ func ReadPath(tool string, limit int) (string, bool) {
 		// offset and ref; this is its first page.
 		path, err := LaunchCostReadPath(nil)
 		return path, err == nil
+	case ToolMergedPRsRead:
+		// With arguments it goes through MergedPRsReadPath, which checks
+		// them; this is its default (the last 24 hours).
+		return mergedPRsPath, true
 	case ToolSpendRead:
 		// With hours or since/until it goes through SpendReadPath, which
 		// checks the window; this is its all-time read.

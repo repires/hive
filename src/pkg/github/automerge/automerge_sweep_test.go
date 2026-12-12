@@ -135,6 +135,65 @@ func TestSweepQueuedAutoMergesMergesLabelledGreenPRAudits(t *testing.T) {
 	}
 }
 
+func TestSweepQueuedAutoMergesInaccessibleRepo(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantErr    bool
+		wantMerged bool
+	}{
+		{name: "not found", status: http.StatusNotFound, wantMerged: true},
+		{name: "server error", status: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var merged []int
+			var apiURL string
+			api := newAutoMergeSweepAPI(t, hgithub.AutoMergeQueuedLabel, []sweepPR{{
+				number: 7, author: "alice", queuedBy: "bob", label: true,
+				mergeableState: "clean", statusState: "success",
+				checkStatus: "completed", checkConclusion: "success",
+			}}, &merged, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/repos/acme/missing/issues" {
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+				}
+				if r.URL.Query().Get("page") == "" {
+					w.Header().Set("Link", `<`+apiURL+`/repos/acme/missing/issues?page=2>; rel="next"`)
+					_, _ = w.Write([]byte(`[{"number":42,"pull_request":{"url":"pr-url"}}]`))
+					return
+				}
+				http.Error(w, "repository unavailable", tc.status)
+			})
+			defer api.Close()
+			apiURL = api.URL
+			var logs bytes.Buffer
+			client := hgithub.NewClient("token", "acme", []string{"missing", "widget"}, nil, api.URL)
+			client.SetAppBotLogin(testHiveAppBotLogin)
+			c := New(client, Options{
+				Logger:          slog.New(slog.NewTextHandler(&logs, nil)),
+				BasePreparation: NewBasePreparationStore(""),
+				HeadFirstSeen:   NewHeadFirstSeenTracker(),
+				MergerAuthorizer: func(login string) bool {
+					return testTrustedMergers[strings.ToLower(strings.TrimSpace(login))]
+				},
+			})
+			result, err := c.SweepQueuedAutoMerges(context.Background(), AutoMergeSweepOptions{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("sweep error = %v, want error %v", err, tc.wantErr)
+			}
+			if tc.wantMerged {
+				if len(result.Merged) != 1 || len(merged) != 1 || merged[0] != 7 {
+					t.Fatalf("merged result=%v calls=%v, want PR 7", result.Merged, merged)
+				}
+				if !strings.Contains(logs.String(), "missing") || !strings.Contains(logs.String(), "404") {
+					t.Fatalf("missing repository and 404 must be logged: %s", logs.String())
+				}
+			} else if len(merged) != 0 {
+				t.Fatalf("merged %v after server error", merged)
+			}
+		})
+	}
+}
+
 func TestSweepTrustedAuthorAutoMergesEligibility(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
@@ -1034,6 +1093,8 @@ func TestTrySweepQueuedPRMissingHeadAndMergeNotApplied(t *testing.T) {
 					})
 				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/reviews":
 					json.NewEncoder(w).Encode([]map[string]any{{"state": "COMMENTED", "body": "noise"}, {"state": "APPROVED", "body": "Approved by @bob for Hive auto-merge on green CI.", "commit_id": "sha7", "user": map[string]string{"login": testHiveAppBotLogin}}})
+				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/files":
+					json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/a.go"}})
 				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/status":
 					json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1, "statuses": []map[string]string{{"context": "ci/build", "state": "success"}}})
 				case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/check-runs":
@@ -1076,6 +1137,8 @@ func TestTrySweepQueuedPRMergeError(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/reviews":
 			json.NewEncoder(w).Encode([]map[string]any{{"state": "APPROVED", "body": "Approved by @bob for Hive auto-merge on green CI.", "commit_id": "sha7", "user": map[string]string{"login": testHiveAppBotLogin}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/files":
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/a.go"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/status":
 			json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1, "statuses": []map[string]string{{"context": "ci/build", "state": "success"}}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/check-runs":
@@ -1114,6 +1177,8 @@ func TestTrySweepQueuedPRRequiredChecksExpectedIsRemembered(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/reviews":
 			json.NewEncoder(w).Encode([]map[string]any{{"state": "APPROVED", "body": "Approved by @bob for Hive auto-merge on green CI.", "commit_id": "sha7", "user": map[string]string{"login": testHiveAppBotLogin}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/files":
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/a.go"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/status":
 			json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1, "statuses": []map[string]string{{"context": "ci/build", "state": "success"}}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/commits/sha7/check-runs":
@@ -1996,9 +2061,9 @@ func newSelfAuthoredAutoMergeAPI(t *testing.T, prs []selfAuthoredPR, merged *[]i
 			}
 			json.NewEncoder(w).Encode(reviews)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/") && strings.HasSuffix(r.URL.Path, "/files"):
-			// The merge train lists changed files to group overlapping PRs
-			// (hivecommons/hive#15117); disjoint here, so no train forms.
-			json.NewEncoder(w).Encode([]map[string]any{})
+			// Distinct files keep the PRs out of the same merge train.
+			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "/files")
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/" + strconv.Itoa(number) + ".go"}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/"):
 			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "")
 			pr := byNumber[number]
@@ -2175,6 +2240,59 @@ func TestSweepSelfAuthoredAutoMergesMergesGreenAppPRWithoutHumanReview(t *testin
 	}
 	if len(audits) != 1 || audits[0].Number != 11 || audits[0].Author != testHiveAppBotLogin || audits[0].QueuedBy != "" {
 		t.Fatalf("audit events = %#v, want App-authored PR 11 with no queuer", audits)
+	}
+}
+
+func TestSweepSelfAuthoredAutoMergesInaccessibleRepo(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "not found", status: http.StatusNotFound},
+		{name: "server error", status: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var apiURL string
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/acme/missing/pulls":
+					if r.URL.Query().Get("page") == "" {
+						w.Header().Set("Link", `<`+apiURL+`/repos/acme/missing/pulls?page=2>; rel="next"`)
+						_, _ = w.Write([]byte(`[{"number":42,"state":"open","user":{"login":"kubestellar-hive[bot]"}}]`))
+						return
+					}
+					http.Error(w, "repository unavailable", tc.status)
+				case "/repos/acme/widget/pulls":
+					_, _ = w.Write([]byte(`[{"number":7,"state":"open","user":{"login":"kubestellar-hive[bot]"},"labels":[{"name":"hold"}]}]`))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+					http.Error(w, "unexpected request", http.StatusInternalServerError)
+				}
+			}))
+			defer api.Close()
+			apiURL = api.URL
+			var logs bytes.Buffer
+			client := hgithub.NewClient("token", "acme", []string{"missing", "widget"}, nil, api.URL)
+			client.SetAppBotLogin(testHiveAppBotLogin)
+			c := New(client, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			result, err := c.SweepSelfAuthoredAutoMerges(context.Background(), AutoMergeSweepOptions{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("sweep error = %v, want error %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				if result.Seen != 0 {
+					t.Fatalf("seen = %d, want no PRs processed after server error", result.Seen)
+				}
+				return
+			}
+			if result.Seen != 1 || result.Skipped != 1 || len(result.Merged) != 0 {
+				t.Fatalf("result = %+v, want only the held PR in the accessible repo processed", result)
+			}
+			if !strings.Contains(logs.String(), "missing") || !strings.Contains(logs.String(), "repo-not-found") {
+				t.Fatalf("skipped missing repository must be logged: %s", logs.String())
+			}
+		})
 	}
 }
 
@@ -3077,6 +3195,12 @@ func serveUnprotectedSweepBase(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func newAutoMergeSweepClient(apiURL string) *Engine {
+	// #21152: the REST 404 negative cache is process-wide and keyed by
+	// host:port. httptest hands out ephemeral ports that the kernel reuses for
+	// a later test, so a 404 cached against a previous test's server would be
+	// replayed against this one and fail a request the mock answers 200 to.
+	// Clear it as this test's server starts.
+	hgithub.ResetREST404NegativeCacheForTest()
 	client := hgithub.NewClient("token", "acme", []string{"widget"}, nil, apiURL)
 	client.SetAppBotLogin(testHiveAppBotLogin)
 	// Audit F3: the sweep fails CLOSED without an authorizer, so every test
@@ -3180,6 +3304,9 @@ func newAutoMergeSweepAPI(t *testing.T, expectedLabel string, prs []sweepPR, mer
 				"commit_id": reviewCommitID,
 				"user":      map[string]string{"login": reviewAuthor},
 			}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/") && strings.HasSuffix(r.URL.Path, "/files"):
+			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "/files")
+			json.NewEncoder(w).Encode([]map[string]string{{"filename": "pkg/" + strconv.Itoa(number) + ".go"}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls/"):
 			number := pathNumber(t, r.URL.Path, "/repos/acme/widget/pulls/", "")
 			pr := byNumber[number]

@@ -77,7 +77,7 @@
         "monitor"
       ],
       "kick_template": "Supervise {{.Repo}}",
-      "include_repos": true,
+      "include_repos": false,
       "bead_role": "supervisor",
       "mode": "autonomous",
       "explain_mode": "brief",
@@ -149,6 +149,11 @@
     },
     "pr_follow_up": {}
   },
+  "skills": {
+    "default": [
+      "company-context"
+    ]
+  },
   "Governor": {
     "ci": {},
     "Modes": {
@@ -198,8 +203,12 @@
           "CIFailureCooldown": ""
         },
         "PresenceWindow": "",
+        "Debounce": "",
         "ContributorGraceOnline": "",
         "ContributorGraceOffline": "",
+        "AbandonAfter": "",
+        "AbandonAfterTrusted": "",
+        "AbandonCloseRepos": null,
         "Adoption": {
           "Enabled": null,
           "AfterOffline": "",
@@ -211,6 +220,10 @@
           "AutoMerge": null,
           "MaintainerPolicy": "",
           "CloseSuperseded": "",
+          "PersonAfter": "",
+          "PersonGrace": "",
+          "PersonRepos": null,
+          "PersonHumanRepos": null,
           "Supersede": {
             "CloseFirst": null
           }
@@ -231,7 +244,9 @@
         "Hive": ""
       },
       "ReadyForReview": "",
-      "DecisionNeeded": ""
+      "DecisionNeeded": "",
+      "PriorityOrder": null,
+      "Priority": null
     },
     "Sensing": {
       "GHRatePatterns": [
@@ -358,6 +373,9 @@
       "headroom_source": "provider",
       "agents": {
         "supervisor": "premium"
+      },
+      "auth_failover": {
+        "enabled": false
       }
     },
     "provider_budget": {
@@ -425,6 +443,7 @@
     "acmm": {},
     "fleet_report": {},
     "claims": {},
+    "kick_no_progress": {},
     "question_autoclose": {},
     "review_gate": {}
   },
@@ -451,16 +470,30 @@
     "AppSignedCommits": null,
     "notifications": {},
     "attention": {},
+    "webhooks": {},
     "OAuthBaseURLOverride": "",
     "OAuthAPIURLOverride": ""
   },
   "GitLab": {
     "URL": "",
-    "TokenEnv": ""
+    "TokenEnv": "",
+    "TokenFile": "",
+    "OAuthClientID": "",
+    "OAuthClientSecretEnv": "",
+    "WebhookSecretEnv": ""
   },
   "Gitea": {
     "URL": "",
-    "TokenEnv": ""
+    "TokenEnv": "",
+    "TokenFile": "",
+    "OAuthClientID": "",
+    "OAuthClientSecretEnv": "",
+    "WebhookSecretEnv": ""
+  },
+  "Forgejo": {
+    "URL": "",
+    "TokenEnv": "",
+    "TokenFile": ""
   },
   "Notifications": {
     "Ntfy": null,
@@ -485,9 +518,12 @@
         "mono": ""
       }
     },
+    "skins": {},
+    "onboarding": {},
     "issue_bands": {},
     "stage_tracker": {},
-    "sessions": {}
+    "sessions": {},
+    "effective_models": {}
   },
   "Data": {
     "MetricsDir": "/data/metrics",
@@ -498,7 +534,11 @@
     "AgentsDir": "/data/agent-configs",
     "NousDir": "/data/nous",
     "WorkflowsDir": "",
+    "SkinsDir": "",
     "SessionRetentionDays": null
+  },
+  "tokens": {
+    "wire_ledger": {}
   },
   "deployment": {},
   "Knowledge": {
@@ -536,7 +576,8 @@
       "MaxFacts": 0,
       "Priority": null,
       "MergeStrategy": "",
-      "MaxBytes": 0
+      "MaxBytes": 0,
+      "MMRLambda": 0
     },
     "BeadSynthesizer": {
       "Enabled": null,
@@ -582,7 +623,9 @@
       "BudgetOverride": false,
       "HoldoutPercent": 0,
       "OnError": ""
-    }
+    },
+    "SidecarAdvise": false,
+    "GitSourcesDisconnected": false
   },
   "inbox": {
     "spek": {},
@@ -602,6 +645,9 @@
     "ContributeSuspended": false,
     "activity": {},
     "ContributeWallEnabled": false,
+    "ContributeEvalEnabled": false,
+    "EvalJudgeModel": "",
+    "EvalJudgeMaxPerDay": 0,
     "ContributeWallRetentionDays": 0,
     "NPSEnabled": null,
     "NPSRelayURL": "",
@@ -638,6 +684,7 @@
     "ContributeRejectUnknownModels": false,
     "ContributeMinReasoningEffort": "",
     "ContributeRejectUnknownEffort": false,
+    "contribute_umbrella": {},
     "ContributeSkipAssignedToOthers": false,
     "ContributeCooldownEnabled": null,
     "ContributeCooldownHours": 0,
@@ -718,7 +765,8 @@
   "Tracing": {},
   "debug": {},
   "network": {
-    "upstream_proxy": {}
+    "upstream_proxy": {},
+    "tunnel_egress": {}
   },
   "Mint": {
     "Enabled": false,
@@ -738,7 +786,10 @@
     "learning": {}
   },
   "intent": {},
-  "sentinel": {},
+  "sentinel": {
+    "auto_refine": {}
+  },
+  "session_taint": {},
   "security": {},
   "evidence": {
     "complexity": {}
@@ -768,6 +819,8 @@
     "spektacular": {
       "hub_executor": {}
     },
+    "openspec": {},
+    "speckit": {},
     "external": {
       "flue": {
         "enabled": false
@@ -794,21 +847,31 @@
   "swarm": {},
   "autonomy": {},
   "review": {
+    "analysis_factcheck": {},
     "severity": {},
     "backlog": {},
     "contributor_prs": {},
+    "own_threads": {},
+    "preflight": {},
     "recommendations": {},
     "plan_match": {}
   },
   "auto_merge": {
     "bot_takeover": {},
     "dependency_bot_adopt": {},
+    "dependency_bot_red_issue": {},
     "trusted_authors": {},
     "contributor_lane": {},
     "contributor_tier": {},
+    "fork_prs": {
+      "ok_to_test": {},
+      "rehome": {}
+    },
+    "decision_gate": {},
     "merge_train": {},
     "native_merge_queue": {},
-    "hive_superseding": {}
+    "hive_superseding": {},
+    "pr_gate": {}
   },
   "decisions": {
     "delegate": {}
@@ -817,17 +880,33 @@
     "unsolicited": {}
   },
   "chat": {
-    "grounded_answers": {}
+    "grounded_answers": {},
+    "config_assist": {}
   },
   "customers": {
     "inference": {},
+    "mention_search": {},
     "avatars": {},
-    "mention_search": {}
+    "hub_import": {},
+    "enrichment": {
+      "gitdm": {},
+      "devstats": {},
+      "crowddev": {}
+    },
+    "profile_fill": {}
+  },
+  "ask": {
+    "kapa": {},
+    "limits": {},
+    "discord": {}
   },
   "duplicate_sweep": {},
   "good_first_issue": {},
   "supersession_sweep": {},
   "shared_ci_rerun": {},
+  "consolidator": {
+    "stack_prs": {}
+  },
   "search": {},
   "scanner": {},
   "upstream_watch": {},

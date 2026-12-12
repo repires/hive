@@ -35,14 +35,15 @@ type HostSetter struct {
 const (
 	hostViaPolicy          = "GET /v1/policy"
 	hostViaRepoAutoMerge   = "POST /v1/policy/repo-auto-merge"
-	hostViaTokens          = "POST /v1/tokens"
+	hostViaTokens          = "POST /v1/tokens" // #nosec G101 -- route name of the host API, not a credential
 	hostViaMint            = "POST /v1/tokens/mint"
-	hostViaBobCredential   = "GET /v1/bob/credential"
+	hostViaBobCredential   = "GET /v1/bob/credential" // #nosec G101 -- route name of the host API, not a credential
 	hostViaLinear          = "GET /v1/linear/credential"
 	hostViaPulls           = "POST /v1/pulls"
 	hostViaInferenceRoutes = "PUT|DELETE /v1/inference/routes/{agent}"
 	hostViaEffects         = "POST /v1/effects, POST /v1/effects/{id}/end"
 	hostViaConditions      = "POST /v1/conditions"
+	hostViaKnowledgeAdvise = "POST /v1/knowledge/advise"
 )
 
 // HostSetters maps every crux.Host setter to how a sidecar runtime gets
@@ -87,7 +88,8 @@ var HostSetters = map[string]HostSetter{
 	// In-process only.
 	"SetSpanStarter":            {HostSetterInProcessOnly, "OpenTelemetry global tracer in the runtime process; trajectory events are independent of spans"},
 	"SetSandboxGitHubReadRelay": {HostSetterInProcessOnly, "the relay holds the read-only GitHub credential and Enroll is a Go call into hive's proxy; neither crosses into a runtime process, so a sidecar runtime's Job kicks read GitHub without the relay (hivecommons/hive#18865)"},
-	"SetKnowledgeAdviser":       {HostSetterInProcessOnly, "the knowledge store lives in the hive process; a sidecar runtime runs without the mid-task knowledge advisor (hivecommons/hive#17052 phase 1)"},
+	"SetSandboxInferenceRelay":  {HostSetterInProcessOnly, "Enroll is a Go call into hive's proxy and the translator holds the gateway key; a sidecar runtime's Job kicks reach inference as they did before the listener (hivecommons/hive#19619)"},
+	"SetKnowledgeAdviser":       {HostSetterCallback, hostViaPolicy + ", " + hostViaKnowledgeAdvise},
 	// Advisor lane (v6, #9722): the sidecar runtime does not run the advisor
 	// lane yet; resolvers are installed only in-process until the lane's
 	// policy rides the hive callback.

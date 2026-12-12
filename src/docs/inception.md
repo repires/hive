@@ -23,6 +23,33 @@ stops at any other screen the header names it and the terminal is yours. See
 `dashboard.sessions.autostart: false` or `HIVE_SESSIONS_AUTOSTART=false` turns
 it off.
 
+Sessions hold no hive credential, so filing a session's RFC on GitHub
+normally needs the person's own `gh auth login` inside the session. A hive
+can opt in to a hive-side publish action instead
+(`dashboard.sessions.publish: true`, off by default): the session's creator
+asks the hive, which files the RFC issue and its child issues in the
+session's own repository with the hive's credential and names the person who
+asked on each issue. With `"push": true` the hive also pushes the session's
+own `hive-session/<id>` branch there, never forced, with a token the session
+never sees. With the setting on, the session menu (**⋯**) in the dashboard
+offers **Publish spec…** to the session's creator: it files the request the
+session handed over as `.hive/outbound/publish-<name>.json` and shows the RFC
+it filed or the error. With it off the action is absent. See
+[Publishing from a session](api-reference/sessions.md#publishing-from-a-session).
+
+A session started from Inbox items (**🔗 Share ▾ → Hive → spek…**, new
+session) gets the guidance and the request to spec those items in one Send,
+so the agent starts the spec from the item instead of asking what to spec
+before the item arrives (#21996).
+
+The guidance the hive sends a new session follows that setting. With
+`dashboard.sessions.publish` on, it points the person at the hive's publish
+action instead of `gh auth login`; with it off (the default) it keeps the manual
+path: `spektacular publish <name>` with the person's own `gh auth login`, or
+copying the spec out and filing it by hand. The session's credential-free
+request helper and the hive-side pickup of its handed-over request are still
+being built (#21733), so the guidance does not describe them yet.
+
 ## Retired: the inception API, watcher and brainstorm inception mode
 
 The old ACMM L1 inception workflow (a fixed `capture → clarify → structure →

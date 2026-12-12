@@ -92,6 +92,8 @@ Hive reads `/etc/hive/hive.yaml` by default, or `HIVE_CONFIG`/`--config` when se
 
 In Kubernetes, edit the ConfigMap/Secret source and restart the pod; dashboard edits are stored in the `/data` PVC overlay. In Docker Compose, edit the bind-mounted `src/hive.yaml` or the dashboard overlay and restart `hive`.
 
+**`at least one agent must be configured` after you fixed the seed.** The seed (the ConfigMap or the mounted `hive.yaml`) is only read on the first boot. After that, `/data/hive.yaml.runtime` wins, and a stale `/data/hive.yaml.bak` is the fallback when the runtime file is missing. A seed with no `agents` block can leave a runtime file with no agents too, so adding agents to the seed alone does not fix the next boot. After you add an `agents` block to the seed, delete both `/data/hive.yaml.runtime` and `/data/hive.yaml.bak` from the `/data` volume and restart, so the next boot reads the fixed seed again. Deleting them drops any settings saved from the dashboard, which a hive that never started has none of. See [Agent configuration](agent-configuration.md) for which file wins at each boot.
+
 ### Validate without booting: `hive validate`
 
 **Access: deployment/container shell.** Validate before applying a config,
@@ -202,6 +204,72 @@ Hosted hives that never complete setup or go inactive are **reaped on a timer**:
 3. An installed Forge App plus regular heartbeats keeps the new hive from being reaped again.
 
 On GitHub Enterprise, a 404 from the install link usually means the hive is pointed at github.com instead of your GHE host (or vice versa) — check which source control host is configured under Governor Config → Forge App.
+
+### A new hive is stuck in `provisioning` after a hub restart
+
+The hub's provisioning queue is in memory, so a hub restart can drop a job that
+was queued but had not started yet. The hive record under
+`/data/saas/hives/<id>/meta.json` is the source of truth for recovery, and the
+hub recovers automatically:
+
+- On startup, before the provision watcher starts timing anything out, the hub
+  scans records that are still `status: "provisioning"` with no
+  `dashboard_token_hash`. A record whose deployment is already serving one
+  replica is marked `running` and is **not** re-applied. Any other such record
+  is requeued once, using the same idempotent manifests.
+- A job records `provision_attempt_at` when it actually starts. The five-minute
+  timeout applies only to a record with an attempt marker; a record with no
+  attempt is requeued instead of being failed.
+- Recovery is bounded by `provision_requeues`. After three requeues a record is
+  marked `error` instead of being retried forever.
+
+The record's `error` text tells you which path ran:
+
+| `error` | Meaning |
+|---|---|
+| `provisioning queue lost; requeued` | The job never started (typically a hub restart) and is back on the queue. Transient. |
+| `requeue failed: provisioning retries exhausted` | The record was requeued the maximum number of times without ever starting. Escalate: inspect hub logs for repeated restarts or an unreachable cluster. |
+| `requeue failed: no cluster config for <id>` | The record names a cluster that is not in `/data/saas/clusters.json`. Fix the cluster registry, then delete and recreate the hive. |
+| `provisioning timed out` | A provision attempt actually ran and did not converge within five minutes. This is a real apply failure, not a lost queue entry. |
+
+Diagnose with:
+
+```bash
+kubectl -n <hub-namespace> exec <hub-pod> -- cat /data/saas/hives/<id>/meta.json
+```
+
+Look at `status`, `error`, `provision_attempt_at`, `provision_requeues`, and
+`dashboard_token_hash`. A queued-but-never-started record has an empty
+`provision_attempt_at` and no `dashboard_token_hash`.
+
+## A hive Deployment is stuck at 0 replicas after config surgery
+
+A break-glass config edit drained the Deployment and the restore did not fire
+([#21167](https://github.com/hivecommons/hive/issues/21167)). The surgery flow
+records its restore target on the data volume at
+`/data/.config-surgery.json` and on the Deployment annotations
+(`hive.io/config-surgery-prior-replicas` and friends), so recovery is
+deterministic. First check whether the independent watchdog already handled it:
+`kubectl -n <namespace> get cronjob hive-surgery-watchdog` and its recent Jobs.
+It restores the Deployment once the recorded window passes. If it is absent or
+has not run, continue:
+
+1. Read the marker: `kubectl -n <namespace> exec <pod> -- cat /data/.config-surgery.json`
+   (or run `hive config-surgery status` in a pod that mounts the volume). It
+   names the Deployment and the `prior_replicas` to restore.
+2. Let the tool restore: `hive config-surgery restore` from a pod with the
+   hive image, `hive-sa`, and the `hive-data` volume. It is idempotent and
+   clears the marker after the scale succeeds.
+3. If the API is unreachable, scale manually:
+   `kubectl -n <namespace> scale deployment/hive --replicas=<prior_replicas>`.
+   The next hive start consumes the marker and clears it without touching the
+   running replica count.
+
+A hive that starts while a marker is pending will also consume it. If the
+marker is unreadable or from a newer schema, Hive logs
+`config surgery marker unreadable` and leaves it in place rather than guessing.
+The surgery itself is documented in
+[Editing `hive.yaml`](editing-hive-yaml.md#break-glass-surgery-draining-a-hive-with-a-guaranteed-restore).
 
 ## Agents are stuck, paused, or need CLI login
 
@@ -490,11 +558,30 @@ Common causes:
   field says why: `shared_uid_mode` (a UID map with no per-agent UIDs and no
   forced egress, the OpenShift `restricted-v2` shape; fix by granting the
   NET_ADMIN SCC per [net-admin-requirement.md](net-admin-requirement.md)),
-  `no_uid_map` (no `uid-map.json` loaded), `port_not_in_socket_table` (the peer
+  `no_uid_map` (no `uid-map.json` was loaded when the proxy started; see
+  below), `port_not_in_socket_table` (the peer
   port is not visible in `/proc/net/tcp{,6}`), `uid_not_in_map` (the socket
   owner's UID, logged as `peer_uid`, belongs to no agent) or `no_peer_port`.
   The fleet reporter files this as the operator-action class
-  `proxy_writer_unidentified`, not as a fleet bug.
+  `proxy_writer_unidentified`, not as a fleet bug, except for `no_uid_map` and
+  `shared_uid_mode`: those are the deployment shape, not a defect, and stay in
+  local logs only (#20496).
+
+  For `no_uid_map`, look for `no UID map found, agents will share dev UID` and
+  `proxy: no UID map` in the startup log. The proxy and the agent manager read
+  `/var/run/hive/uid-map.json` once, at startup. A map that is missing then
+  stays missing until the next restart, so the proxy cannot later switch to
+  trusting a self-asserted identity (#18184). The two usual causes:
+  - **The container booted with no agents in `hive.yaml`.** The entrypoint's
+    root phase creates the per-agent users, writes `uid-map.json` and sets up
+    forced egress only for the agent names it finds in `hive.yaml` at boot.
+    Agents added after that run under the shared `dev` UID and cannot be
+    attributed. Restart the hive once its agents are configured. The startup
+    log should then show `UID map written to …`.
+  - **No entrypoint root phase ran at all** (local dev, a native or systemd
+    install). No map can exist, so blocking writes is the correct result.
+    Run the container image, or set `HIVE_PROXY_ADVISORY_OK=true` to
+    deliberately accept the self-asserted `Proxy-Authorization` identity.
 
 - **`proxy upstream dial failed` for `api.github.com:443`.** The proxy could
   not open its TLS connection to GitHub. The log's `error_class` field says
@@ -504,7 +591,13 @@ Common causes:
   reporter raises the operator-action class `proxy_upstream_degraded`; check
   cluster egress, DNS and any outbound proxy toward GitHub.
 - The cache file exists but is empty, unreadable, or was not pre-created by the
-  entrypoint as `dev:hive-<agent> 0640`.
+  entrypoint as `dev:hive-<agent> 0640`. When the hive had to create the file
+  itself (owner-only `0600`, which the agent cannot read), every token write
+  for that agent logs the `not pre-created` warning (with `existing=true` on
+  the writes after the first) and `per-agent token cached ...
+  pre_created=false`. The next restart creates the file for the agent's
+  private group, as long as the entrypoint lists the name: a configured agent,
+  its declared replicas, or an autoscale lane's replicas up to the cap.
 - The GitHub App is not installed on the repo, or token minting failed for the
   installation/repository. A hosted hive whose `project.org` is still the slot
   placeholder (`available-…`) logs `app <id> has no installation for
@@ -1036,6 +1129,12 @@ when self-reporting is enabled, as a `[selfreport]` issue.
   Read the sibling `.result.json` for the last error. A placeholder or
   malformed request (`repo: "owner/repo"`, title `t`) will never succeed: move
   it aside (`mv x.json x.failed`) and the condition clears on the next scan.
+  A request refused by the write-back gate (`writeback: unsolicited write
+  suppressed: ...` in its `.result.json`) is quarantined as `.failed` on the
+  first attempt and never raises this report: change the gate policy (for
+  example `writeback.unsolicited.backfill`) and re-submit instead of waiting
+  for a retry. A request for an operator-paused repo stays queued on backoff
+  until the pause lifts, without raising this report (#19400).
 - **`effect_ledger_op_stuck`** — the key is the op's logical ID in the
   mutation journal (`/data/convergence/mutation/journal.json` in the pod). Check whether the effect
   exists on GitHub; the owning call site reconciles it on its next pass, or

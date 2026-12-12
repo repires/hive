@@ -84,9 +84,11 @@ var stageTrackerReturnedStages = []int{stagelabels.NeedsAuthor.Number(), stagela
 // row is the hive's to act on next. A decision whose effect timed out is
 // no longer the hive's: nothing re-runs it, so the row waits on a person
 // again by its real stage (projectbluefin/bluefin-bling#128 sat five days
-// as "no effect after 30m" and never reached Waiting on you).
+// as "no effect after 30m" and never reached Waiting on you). Nor is an
+// approval on a repo whose auto-merge is off (decided.human_merges): its
+// projected 090 row waits on a person's merge.
 func stageTrackerWaitKind(it StageTrackerItem) (kind, who string) {
-	decided := it.Decided != nil && it.Decided.Effect != decidedEffectTimedOut
+	decided := it.Decided != nil && it.Decided.Effect != decidedEffectTimedOut && !it.Decided.HumanMerges
 	if stageTrackerOnHold(it) || it.Advisory != nil || decided || stageTrackerWaitStandingMeta(it) {
 		return "", ""
 	}
@@ -145,13 +147,37 @@ func stageTrackerWaitStandingMeta(it StageTrackerItem) bool {
 // its contributor has outlived their grace, so the operator is now the
 // one the hive waits on (adopt / reroute / nudge by hand).
 func stageTrackerContributorGraceElapsed(it StageTrackerItem) bool {
-	if it.Takeover != nil && (it.Takeover.GraceElapsed || it.Takeover.AdoptNow) {
+	// A person's PR offering Adopt now still waits on its author: the
+	// operator's takeover is optional there (hivecommons/hive#19645).
+	if it.Takeover != nil && (it.Takeover.GraceElapsed || (it.Takeover.AdoptNow && !it.Takeover.Person)) {
 		return true
 	}
 	if it.Adoption != nil && it.Adoption.Due {
 		return true
 	}
 	return it.Presence != nil && it.Presence.Next == presenceNextAdopt
+}
+
+// stageTrackerWaitsOnAuthorOnly reports a row whose Needs human state is
+// its author's (a 071 / 072 PR inside the author's grace, which
+// stageTrackerWaitKind leaves off the operator) and that the your-turn
+// decision does not put on the operator either (Finisher, from ownership:
+// a sentinel flag or a stale close-or-take-over still is). Before this,
+// projectbluefin/server#594 and #701 were listed as the operator's while
+// ownership said not your turn.
+func stageTrackerWaitsOnAuthorOnly(it StageTrackerItem) bool {
+	return it.NeedsHumanWhy != nil && it.NeedsHumanWhy.Source == needsHumanSourceAuthor && it.Finisher != finisherPerson
+}
+
+// stageTrackerFallbackWait reports a row stageTrackerWaitKind did not
+// classify that still waits on the operator: filed-for-help, level-gate and
+// hive-hold waits, where a person owes the next move though no stage names
+// it. A standing meta issue never waits on anyone
+// (stageTrackerWaitStandingMeta), nor does a wait that is only the
+// author's (stageTrackerWaitsOnAuthorOnly).
+func stageTrackerFallbackWait(it StageTrackerItem) bool {
+	return it.NeedsHumanWhy != nil && !stageTrackerWaitsOnAuthorOnly(it) &&
+		it.Advisory == nil && it.Decided == nil && !stageTrackerWaitStandingMeta(it)
 }
 
 // stageTrackerWaitSince is when the wait on it began.
@@ -178,6 +204,9 @@ func stageTrackerWaitingOnHuman(items []StageTrackerItem) StageTrackerWaitingOnH
 			continue
 		}
 		kind, who := stageTrackerWaitKind(*it)
+		if kind == "" && stageTrackerFallbackWait(*it) {
+			kind, who = waitKindOther, waitWhoOperator
+		}
 		if kind == "" {
 			continue
 		}

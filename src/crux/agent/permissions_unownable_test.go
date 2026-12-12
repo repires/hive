@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -15,7 +16,7 @@ import (
 // kicks minted ~4096 such paths and the per-path deduper warned once for each
 // of them before saturating.
 
-const unownableSummaryMsg = "permissions watcher: entries owned by another uid need a chown this process cannot perform; skipped without retrying"
+const unownableSummaryMsg = "permissions watcher: entries need a chown this process cannot perform (owned by another uid, or regroup not permitted); skipped without retrying"
 
 // foreignOwnedEntry creates a regular file and returns a FileInfo that reports
 // it as owned by a uid this process is not, with a gid that is not NodeGID, so
@@ -106,9 +107,10 @@ func TestFixEntryForeignOwnerSkippedWithoutPerPathWarn(t *testing.T) {
 }
 
 // TestUnownableTallyOneSummaryPerTickAtMost pins the summary cadence: WARN
-// when the condition appears, DEBUG while it holds unchanged, WARN again only
-// when it grows, nothing when the tick saw none, and WARN once more when the
-// condition clears and then reappears.
+// when the condition appears, DEBUG while it holds or grows short of double,
+// WARN again only when it doubles, nothing when the tick saw none, and WARN
+// once more only when the condition stays clear for unownableClearTicks ticks
+// and then reappears.
 func TestUnownableTallyOneSummaryPerTickAtMost(t *testing.T) {
 	u := &unownableTally{}
 	h := &recordingHandler{}
@@ -133,21 +135,32 @@ func TestUnownableTallyOneSummaryPerTickAtMost(t *testing.T) {
 	if tick(10) {
 		t.Error("a smaller count must not warn")
 	}
-	if !tick(5000) {
-		t.Error("a count above the high-water mark is new information and must warn")
+	if tick(5000) {
+		t.Error("growth short of doubling the high-water mark must stay at debug")
+	}
+	if !tick(8174) {
+		t.Error("a count that doubles the high-water mark is new information and must warn")
 	}
 	if tick(0) {
 		t.Error("a clear tick must not warn")
 	}
+	if tick(9000) {
+		t.Error("one clear tick between waves is flicker, not recovery: must not re-arm the WARN")
+	}
+	for range unownableClearTicks {
+		if tick(0) {
+			t.Error("a clear tick must not warn")
+		}
+	}
 	if !tick(1) {
-		t.Error("reappearance after the condition cleared must warn again")
+		t.Error("reappearance after the condition stayed clear must warn again")
 	}
 
 	if got := h.count(slog.LevelWarn, unownableSummaryMsg, ""); got != 3 {
-		t.Errorf("summary WARN logged %d times across 7 ticks, want 3", got)
+		t.Errorf("summary WARN logged %d times, want 3", got)
 	}
-	if got := h.count(slog.LevelDebug, "permissions watcher: entries owned by another uid skipped (unchanged)", ""); got != 2 {
-		t.Errorf("summary DEBUG logged %d times, want 2", got)
+	if got := h.count(slog.LevelDebug, "permissions watcher: entries needing an unperformable chown skipped (unchanged)", ""); got != 4 {
+		t.Errorf("summary DEBUG logged %d times, want 4", got)
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -156,6 +169,25 @@ func TestUnownableTallyOneSummaryPerTickAtMost(t *testing.T) {
 	}
 	if u.highWater != 1 {
 		t.Errorf("highWater = %d after the final tick of 1, want 1", u.highWater)
+	}
+}
+
+// TestUnownableTallySurgeGrowthWarnsLogarithmically is the #19791 regression:
+// a surge that grows the unfixable tree by a few hundred entries every tick
+// warned on every tick (10 in ten minutes). Doubling bounds it to log2.
+func TestUnownableTallySurgeGrowthWarnsLogarithmically(t *testing.T) {
+	u := &unownableTally{}
+	h := &recordingHandler{}
+	logger := slog.New(h)
+	for n := 1000; n <= 9447; n += 300 {
+		for i := range n {
+			u.skipped("/data/agents/adjudicator/" + strconv.Itoa(i))
+		}
+		u.flush(logger)
+	}
+	// 1000 → WARN, 2200 (≥2000) → WARN, 4600 (≥4400) → WARN, 9400 (≥9200) → WARN.
+	if got := h.count(slog.LevelWarn, unownableSummaryMsg, ""); got != 4 {
+		t.Errorf("summary WARN logged %d times across a 29-tick surge, want 4", got)
 	}
 }
 
@@ -186,6 +218,12 @@ func TestUnownableTallySummaryCarriesCountAndSample(t *testing.T) {
 	}
 	if attrs["hint"] != unownableHint {
 		t.Errorf("hint attr = %q, want unownableHint", attrs["hint"])
+	}
+	// #20162: the hint must name a repair that actually runs.
+	for _, want := range []string{"the entrypoint regroups agent trees at the next start", "chgrp -hR node <path>", "chown -hR <agent-uid>:node <path>"} {
+		if !strings.Contains(attrs["hint"], want) {
+			t.Errorf("hint attr = %q, want it to contain %q", attrs["hint"], want)
+		}
 	}
 }
 
@@ -223,5 +261,53 @@ func TestFixPermissionsFlushesUnownableSummary(t *testing.T) {
 	permUnownable.mu.Unlock()
 	if count != 0 {
 		t.Errorf("tally count = %d after the tick flushed, want 0", count)
+	}
+}
+
+// TestFixEntryChownEPERMBeyondBudgetFoldsIntoSummary pins #21429: owned-by-us
+// entries whose regroup fails with EPERM warn per path only up to
+// maxPerPathChownEPERM, then fold into the summary and are not retried.
+func TestFixEntryChownEPERMBeyondBudgetFoldsIntoSummary(t *testing.T) {
+	resetPermWarnDedupe()
+	resetPermUnownable()
+	resetPermChownGaveUp()
+	t.Cleanup(resetPermWarnDedupe)
+	t.Cleanup(resetPermUnownable)
+	t.Cleanup(resetPermChownGaveUp)
+
+	dir := t.TempDir()
+	const paths = maxPerPathChownEPERM + 20
+	h := &recordingHandler{}
+	logger := slog.New(h)
+	type entry struct {
+		path string
+		fi   os.FileInfo
+	}
+	var entries []entry
+	for i := range paths {
+		sub := filepath.Join(dir, strconv.Itoa(i))
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p, fi := unfixableEntry(t, sub)
+		entries = append(entries, entry{p, fi})
+	}
+	for range 3 {
+		for _, e := range entries {
+			fixEntry(e.path, e.fi, logger)
+		}
+	}
+	if got := h.count(slog.LevelWarn, "permissions watcher: chown failed", ""); got != maxPerPathChownEPERM {
+		t.Errorf("per-path chown WARN count %d, want %d", got, maxPerPathChownEPERM)
+	}
+	over := entries[paths-1].path
+	if got := h.count(slog.LevelDebug, "permissions watcher: chown failed", over); got != 0 {
+		t.Errorf("path past the budget was retried %d times after giving up, want 0", got)
+	}
+	permUnownable.mu.Lock()
+	count := permUnownable.count
+	permUnownable.mu.Unlock()
+	if count == 0 {
+		t.Error("entries past the budget were not tallied for the summary")
 	}
 }

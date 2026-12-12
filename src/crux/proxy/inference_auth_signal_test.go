@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +164,85 @@ func TestRecordInferenceError_403IsNotAuthFailure(t *testing.T) {
 	}
 	if errMsg, _ := p.InferenceAuthError(); errMsg != "" {
 		t.Fatalf("repeated 403s must NOT latch the inference-auth signal, got %q", errMsg)
+	}
+}
+
+func TestInferenceProxyReportsUpstream401OnlyAsAuthFailure(t *testing.T) {
+	for _, path := range []struct {
+		name  string
+		serve func(*testing.T, *GitHubProxy, *InferenceRoute) int
+	}{
+		{"translator", serveTranslator},
+		{"mitm", serveMITM},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+				t.Run(http.StatusText(status), func(t *testing.T) {
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(status)
+						if status == http.StatusUnauthorized {
+							_, _ = io.WriteString(w, `{"error":{"message":"Authentication Error, Invalid API key provided.","type":"token_not_found_in_db","code":"401"}}`)
+						}
+					}))
+					defer upstream.Close()
+					var logs bytes.Buffer
+					p := newKeyResolverTestProxy(&logs)
+					route := &InferenceRoute{Backend: "litellm", Endpoint: upstream.URL, Model: "m"}
+					if got := path.serve(t, p, route); got != status {
+						t.Fatalf("client status = %d, want %d", got, status)
+					}
+					want, unwanted := "inference backend auth failure", "inference upstream error"
+					if status != http.StatusUnauthorized {
+						want, unwanted = unwanted, want
+					}
+					out := logs.String()
+					if strings.Count(out, want) != 1 || strings.Contains(out, unwanted) {
+						t.Fatalf("want one %q and no %q, got:\n%s", want, unwanted, out)
+					}
+				})
+			}
+		})
+	}
+}
+
+// hivecommons/hive#21139: an AWS ELB answered 403 with its own HTML page, so
+// the request never reached the gateway. That is the operator's access policy,
+// not an inference defect, and must not log the fleet-reported ERROR; the
+// agent still gets the 403. A JSON 403 from the gateway itself stays reported.
+func TestInferenceProxyEdge403IsNotUpstreamError(t *testing.T) {
+	const elbPage = "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n</body>\r\n</html>\r\n"
+	const gatewayJSON = `{"error":{"message":"key not allowed to access model","type":"auth_error","code":"403"}}`
+	for _, path := range []struct {
+		name  string
+		serve func(*testing.T, *GitHubProxy, *InferenceRoute) int
+	}{
+		{"translator", serveTranslator},
+		{"mitm", serveMITM},
+	} {
+		for _, tc := range []struct {
+			name, body, want, unwanted string
+		}{
+			{"edge-html", elbPage, "inference request refused in front of the gateway", "inference upstream error"},
+			{"gateway-json", gatewayJSON, "inference upstream error", "inference request refused in front of the gateway"},
+		} {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Server", "awselb/2.0")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer upstream.Close()
+				var logs bytes.Buffer
+				p := newKeyResolverTestProxy(&logs)
+				route := &InferenceRoute{Backend: "litellm", Endpoint: upstream.URL, Model: "m"}
+				if got := path.serve(t, p, route); got != http.StatusForbidden {
+					t.Fatalf("client status = %d, want 403", got)
+				}
+				out := logs.String()
+				if strings.Count(out, tc.want) != 1 || strings.Contains(out, tc.unwanted) {
+					t.Fatalf("want one %q and no %q, got:\n%s", tc.want, tc.unwanted, out)
+				}
+			})
+		}
 	}
 }

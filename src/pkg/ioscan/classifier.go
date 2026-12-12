@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hivecommons/hive/crux/config"
 	"github.com/hivecommons/hive/pkg/jsonextract"
 	"github.com/hivecommons/hive/pkg/outputschema"
 )
@@ -36,6 +37,14 @@ const (
 	classifierCategoryRoleManipulation = "role_manipulation"
 	classifierCategoryExfiltration     = "exfiltration_attempt"
 	classifierCategoryBenign           = "benign"
+)
+
+// DefaultClassifierTimeoutSeconds is the endpoint request timeout used when
+// ioscan.classifier.timeout_s is unset; MaxClassifierTimeoutSeconds bounds
+// that key (hivecommons/hive#20784).
+const (
+	DefaultClassifierTimeoutSeconds = int(classifierTimeout / time.Second)
+	MaxClassifierTimeoutSeconds     = 300
 )
 
 // InjectionScore is a semantic prompt-injection classifier verdict.
@@ -164,10 +173,11 @@ type chatMessage struct {
 }
 
 type chatRequest struct {
-	Model       string        `json:"model"`
-	Messages    []chatMessage `json:"messages"`
-	Temperature float64       `json:"temperature"`
-	MaxTokens   int           `json:"max_tokens"`
+	Model           string        `json:"model"`
+	Messages        []chatMessage `json:"messages"`
+	Temperature     float64       `json:"temperature"`
+	MaxTokens       int           `json:"max_tokens"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
 }
 
 type chatResponse struct {
@@ -181,8 +191,20 @@ type chatResponse struct {
 type LLMClassifierConfig struct {
 	Endpoint string
 	APIKey   string
-	Model    string
-	Client   ChatClient
+	// APIKeyFunc, when set, resolves the key for each request instead of
+	// APIKey, so a key rotated after the classifier was built is sent on the
+	// next call rather than a stale one the endpoint refuses with 401
+	// (hivecommons/hive#21057).
+	APIKeyFunc func() string
+	Model      string
+	Client     ChatClient
+	// Timeout bounds each endpoint request; zero uses the 20s default.
+	Timeout time.Duration
+	// ReasoningEffort is sent as `reasoning_effort` on each endpoint request
+	// when non-empty (e.g. "none" to disable thinking within the 180-token
+	// verdict cap); empty omits the field so the endpoint's default applies
+	// (hivecommons/hive#23258).
+	ReasoningEffort string
 }
 
 type LLMClassifier struct {
@@ -203,12 +225,19 @@ func NewLLMClassifier(c LLMClassifierConfig) (*LLMClassifier, error) {
 		if endpoint == "" {
 			return nil, fmt.Errorf("ioscan classifier: no model endpoint resolved")
 		}
+		timeout := c.Timeout
+		if timeout <= 0 {
+			timeout = classifierTimeout
+		}
 		client = &openAIChatClient{
-			endpoint:   endpoint,
-			apiKey:     c.APIKey,
-			model:      model,
-			http:       &http.Client{Timeout: classifierTimeout},
-			retryDelay: classifierRetryDelay,
+			endpoint:        endpoint,
+			apiKey:          c.APIKey,
+			apiKeyFunc:      c.APIKeyFunc,
+			model:           model,
+			http:            &http.Client{Timeout: timeout},
+			timeout:         timeout,
+			reasoningEffort: strings.TrimSpace(c.ReasoningEffort),
+			retryDelay:      classifierRetryDelay,
 		}
 	}
 	return &LLMClassifier{client: client}, nil
@@ -288,8 +317,13 @@ func validClassifierCategory(category string) bool {
 type openAIChatClient struct {
 	endpoint string
 	apiKey   string
-	model    string
-	http     *http.Client
+	// apiKeyFunc, when set, replaces apiKey and is called for each request.
+	apiKeyFunc func() string
+	model      string
+	http       *http.Client
+	// timeout bounds each request; zero uses classifierTimeout.
+	timeout         time.Duration
+	reasoningEffort string
 	// retryDelay is the pause before the single retry of a transient
 	// failure (see transientClassifierErr).
 	retryDelay time.Duration
@@ -298,7 +332,7 @@ type openAIChatClient struct {
 // transientClassifierErr marks a failure the endpoint is likely to recover
 // from on the next request: a rate limit, a gateway/upstream 5xx, or a
 // connection dropped before a reply. Timeouts are deliberately not transient
-// so a hung backend costs one classifierTimeout per string, not two.
+// so a hung backend costs one request timeout per string, not two.
 type transientClassifierErr struct{ err error }
 
 func (e *transientClassifierErr) Error() string { return e.err.Error() }
@@ -310,10 +344,11 @@ func (e *transientClassifierErr) Unwrap() error { return e.err }
 // (hivecommons/hive#18105).
 func (c *openAIChatClient) Complete(ctx context.Context, messages []chatMessage, maxTokens int) (string, error) {
 	body, err := json.Marshal(chatRequest{
-		Model:       c.model,
-		Messages:    messages,
-		Temperature: 0,
-		MaxTokens:   maxTokens,
+		Model:           c.model,
+		Messages:        messages,
+		Temperature:     0,
+		MaxTokens:       maxTokens,
+		ReasoningEffort: c.reasoningEffort,
 	})
 	if err != nil {
 		return "", err
@@ -350,6 +385,39 @@ func retryableStatus(code int) bool {
 	return false
 }
 
+// classifierStatusErr is a non-200 reply from the classifier model endpoint.
+type classifierStatusErr struct{ code int }
+
+func (e *classifierStatusErr) Error() string {
+	return fmt.Sprintf("classifier model returned %d", e.code)
+}
+
+// ClassifierErrorReason names why a classifier call failed, as a short
+// token for logs and the audit trail: "timeout", "http_<status>",
+// "invalid_reply" (no usable verdict), "no_endpoint", or "error" for
+// anything else (connection refused, CLI failure). Empty for nil
+// (hivecommons/hive#20763).
+func ClassifierErrorReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	var status *classifierStatusErr
+	var syntax *json.SyntaxError
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "no model endpoint resolved"):
+		return "no_endpoint"
+	case isTimeoutErr(err):
+		return "timeout"
+	case errors.As(err, &status):
+		return fmt.Sprintf("http_%d", status.code)
+	case errors.As(err, &syntax), strings.Contains(msg, "classifier verdict invalid"),
+		strings.Contains(msg, "returned no choices"):
+		return "invalid_reply"
+	}
+	return "error"
+}
+
 // isTimeoutErr reports whether err is a request or dial timeout.
 func isTimeoutErr(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -360,15 +428,19 @@ func isTimeoutErr(err error) bool {
 }
 
 func (c *openAIChatClient) completeOnce(ctx context.Context, body []byte) (string, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, classifierTimeout)
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = classifierTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint+"/v1/chat/completions", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, config.LiteLLMChatCompletionsURL(c.endpoint), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if key := c.requestAPIKey(); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -379,7 +451,7 @@ func (c *openAIChatClient) completeOnce(ctx context.Context, body []byte) (strin
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		statusErr := fmt.Errorf("classifier model returned %d", resp.StatusCode)
+		statusErr := error(&classifierStatusErr{code: resp.StatusCode})
 		if retryableStatus(resp.StatusCode) {
 			return "", &transientClassifierErr{err: statusErr}
 		}
@@ -397,6 +469,15 @@ func (c *openAIChatClient) completeOnce(ctx context.Context, body []byte) (strin
 		return "", fmt.Errorf("classifier model returned no choices")
 	}
 	return cr.Choices[0].Message.Content, nil
+}
+
+// requestAPIKey is the key one request sends: apiKeyFunc's answer when set,
+// else the key fixed at construction.
+func (c *openAIChatClient) requestAPIKey() string {
+	if c.apiKeyFunc != nil {
+		return c.apiKeyFunc()
+	}
+	return c.apiKey
 }
 
 type cachedEntry struct {

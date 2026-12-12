@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/hivecommons/hive/crux/config"
 )
 
 type fakeMinter struct{ token string }
@@ -560,6 +562,51 @@ func TestRejectForgedLaneSignoffsUsesAgentIdentityInsteadOfGitConfig(t *testing.
 	}
 }
 
+func TestRejectForgedLaneSignoffsRejectsGitHubCommitterWithLaneSignoff(t *testing.T) {
+	t.Setenv("HIVE_GIT_BOT_EMAIL_DOMAIN", "bots.example.org")
+	git := &scriptedGit{replies: map[string]string{
+		"log -1 --no-merges --format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e HEAD": "abc123\x00Human Author\x00human@example.com\x00GitHub\x00noreply@github.com\x00fix\n\nSigned-off-by: scanner <scanner@bots.example.org>\x1e",
+	}}
+	err := (&Broker{Workspace: fakeGitWorkspace(t), AgentName: "scanner", Runner: git}).rejectForgedLaneSignoffs(context.Background(), "", false)
+	if err == nil || !strings.Contains(err.Error(), "Signed-off-by") {
+		t.Fatalf("rejectForgedLaneSignoffs = %v, want forged lane sign-off rejection", err)
+	}
+}
+
+func TestRejectForgedLaneSignoffsAppLinkedIdentity(t *testing.T) {
+	t.Setenv("HIVE_GIT_BOT_EMAIL_DOMAIN", "bots.example.org")
+	const appEmail = "280983584+hivecommons-hive[bot]@users.noreply.github.com"
+	const logCommand = "log -1 --no-merges --format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e HEAD"
+	tests := []struct {
+		name, authorName, authorEmail, committerName, committerEmail, message string
+		wantErr                                                               string
+	}{
+		{"unsigned app commit", "scanner", appEmail, "scanner", appEmail, "fix", "without scanner's Signed-off-by"},
+		{"signed app commit", "scanner", appEmail, "scanner", appEmail, "fix\n\nSigned-off-by: scanner <" + appEmail + ">", ""},
+		{"forged app signoff", "Human", "human@example.com", "Human", "human@example.com", "fix\n\nSigned-off-by: scanner <" + appEmail + ">", "with scanner's Signed-off-by"},
+		{"unsigned domain commit", "scanner", "scanner@bots.example.org", "scanner", "scanner@bots.example.org", "fix", "without scanner's Signed-off-by"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			git := &scriptedGit{replies: map[string]string{
+				logCommand: strings.Join([]string{"abc123", tt.authorName, tt.authorEmail, tt.committerName, tt.committerEmail, tt.message}, "\x00") + "\x1e",
+			}}
+			b := &Broker{Workspace: fakeGitWorkspace(t), AgentName: "scanner", AppBotUserID: 280983584, AppBotLogin: "hivecommons-hive[bot]", Runner: git}
+			err := b.rejectForgedLaneSignoffs(context.Background(), "", false)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("rejectForgedLaneSignoffs = %v, want nil", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("rejectForgedLaneSignoffs = %v, want %q", err, tt.wantErr)
+			}
+			if slices.Contains(git.calls, "var GIT_AUTHOR_IDENT") {
+				t.Fatal("guard used workspace identity instead of trusted host identity")
+			}
+		})
+	}
+}
+
 func TestRejectForgedLaneSignoffsAllowsAgentAuthoredCommit(t *testing.T) {
 	t.Setenv("HIVE_GIT_BOT_EMAIL_DOMAIN", "bots.example.org")
 	git := &scriptedGit{replies: map[string]string{
@@ -708,6 +755,14 @@ func TestParseGitIdent(t *testing.T) {
 	}
 }
 
+func TestPushEnvDropsForgeTokens(t *testing.T) {
+	config.AddExtraCredentialEnvVars("CUSTOM_FORGE_PAT")
+	got := PushEnv([]string{"GITLAB_TOKEN=x", "GITEA_TOKEN=x", "FORGEJO_TOKEN=x", "CUSTOM_FORGE_PAT=y", "CUSTOM_FORGE_PAT_OTHER=keep", "PATH=/bin"})
+	if want := []string{"CUSTOM_FORGE_PAT_OTHER=keep", "PATH=/bin"}; !slices.Equal(got, want) {
+		t.Fatalf("PushEnv = %v, want %v", got, want)
+	}
+}
+
 func TestBrokerPushSanitizesCredentialEnvironmentAndWorkspace(t *testing.T) {
 	dir := initRepo(t)
 	writeCommit(t, dir, "safe.txt", "hello\n")
@@ -784,7 +839,7 @@ func TestF5_PushTokenNeverAppearsInGitArgv(t *testing.T) {
 	}
 	var helper bool
 	for _, arg := range r.argsOnPush {
-		if strings.HasPrefix(arg, "credential.helper=") {
+		if strings.HasPrefix(arg, "credential.https://github.com.helper=") {
 			helper = true
 			if !strings.Contains(arg, pushTokenEnvVar) {
 				t.Fatalf("F5: credential helper does not read %s: %q", pushTokenEnvVar, arg)
@@ -1832,7 +1887,7 @@ func TestExpectedRemoteURL(t *testing.T) {
 		"/hive":              "",
 		"hivecommons/":       "",
 	} {
-		if got := expectedRemoteURL(in); got != want {
+		if got := (&Broker{Repo: in}).expectedRemoteURL(); got != want {
 			t.Fatalf("expectedRemoteURL(%q) = %q, want %q", in, got, want)
 		}
 	}

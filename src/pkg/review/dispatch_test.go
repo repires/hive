@@ -9,6 +9,7 @@ import (
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/escalation"
 	"github.com/hivecommons/hive/pkg/outputschema"
+	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
 func reviewer(name string) AgentCapability {
@@ -170,7 +171,7 @@ func TestBuildFixPromptAndCapExhaustion(t *testing.T) {
 	if !strings.Contains(prompt, "nil panic") || !strings.Contains(prompt, "attempt 1") || !strings.Contains(prompt, "Hive-Fix-Attempt: 1/") || !strings.Contains(prompt, "acme/hive#7") {
 		t.Fatalf("fix prompt missing expected context:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, "git commit -s") || !strings.Contains(prompt, "git rebase --signoff") || !strings.Contains(prompt, "Signed-off-by") {
+	if !strings.Contains(prompt, "git commit -s") || !strings.Contains(prompt, stagelabels.OwnSignoffRebaseExec) || strings.Contains(prompt, "git rebase --signoff") || !strings.Contains(prompt, "Signed-off-by") {
 		t.Fatalf("fix prompt must require sign-off on follow-up commits:\n%s", prompt)
 	}
 	state := DispatchState{}
@@ -616,5 +617,31 @@ func TestPRAuthorBasePrefersCallerResolvedBase(t *testing.T) {
 	}
 	if strings.Join(got, ",") != "beta" {
 		t.Errorf("reviewersForPR() = %v, want [beta]", got)
+	}
+}
+
+// TestPlanDispatchReReviewsAfterApprovedHeadPush pins hivecommons/hive#22933's
+// head-churn rule: the verdict artifact is keyed by head SHA, so a push after
+// an approval leaves the new head with no bundle. The planner must ask for a
+// review of the new head rather than dead-ending the PR.
+func TestPlanDispatchReReviewsAfterApprovedHeadPush(t *testing.T) {
+	approvedAtOldHead := Artifact{Items: []Aggregate{{
+		Repo: "acme/hive", Number: 7, HeadSHA: "old", Verdict: VerdictApprove,
+	}}}
+	// The PR's head moved to "new" while an unrelated reviewer is free.
+	plan := PlanDispatch([]PullRequest{dispatchPR("new")}, approvedAtOldHead, DispatchState{}, DispatchOptions{
+		RequireApproval: true,
+		FanOut:          true,
+		ProjectOrg:      "acme",
+		Agents:          []AgentCapability{reviewer("r1")},
+	})
+	if len(plan.ReviewKicks) != 1 {
+		t.Fatalf("review kicks = %+v, want one for the new head", plan.ReviewKicks)
+	}
+	if plan.ReviewKicks[0].HeadSHA != "new" {
+		t.Fatalf("kick head = %q, want the pushed head", plan.ReviewKicks[0].HeadSHA)
+	}
+	if len(plan.State.Pending) != 1 || plan.State.Pending[0].HeadSHA != "new" {
+		t.Fatalf("pending = %+v, want the new head", plan.State.Pending)
 	}
 }

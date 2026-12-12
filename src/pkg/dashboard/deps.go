@@ -2,7 +2,6 @@ package dashboard
 
 import (
 	"context"
-	wfstore "github.com/hivecommons/hive/pkg/workflowmodel/store"
 	"log/slog"
 	"net/http"
 	"os"
@@ -37,11 +36,13 @@ import (
 	"github.com/hivecommons/hive/pkg/review/eventdispatch"
 	"github.com/hivecommons/hive/pkg/rotation"
 	"github.com/hivecommons/hive/pkg/scheduler"
+	"github.com/hivecommons/hive/pkg/skinlib"
 	"github.com/hivecommons/hive/pkg/stageengine"
 	"github.com/hivecommons/hive/pkg/tokens"
 	"github.com/hivecommons/hive/pkg/workflowmodel"
 	"github.com/hivecommons/hive/pkg/workflowmodel/checksfile"
 	"github.com/hivecommons/hive/pkg/workflowmodel/ingest/cluster"
+	wfstore "github.com/hivecommons/hive/pkg/workflowmodel/store"
 )
 
 type ChatOutbound struct {
@@ -66,6 +67,9 @@ type Dependencies struct {
 	// WorkflowStore serves the workflow-model library (hivecommons/hive#17620).
 	// Nil disables the /api/workflows endpoints.
 	WorkflowStore *wfstore.Store
+	// SkinLibrary is the installed-skin store behind the marketplace install,
+	// rollback and auto-update routes (RFC #22969 S-38). Nil disables them.
+	SkinLibrary *skinlib.Store
 	// WorkflowRepoFiles fetches a repository's default-branch CI definition
 	// files (repo-relative slash path -> contents) and the ref read, for
 	// POST /api/workflows/ingest. Nil disables ingest from a repository.
@@ -130,6 +134,22 @@ type Dependencies struct {
 	// /api/health (hivecommons/hive#14138 stage 4). nil (in-process, or a
 	// test without a runtime) leaves the field out of the body.
 	CruxRuntimeHealth func() CruxRuntimeHealth
+	// KickOutcomes is the durable per-kick outcome record behind
+	// GET /api/kick-outcomes (hivecommons/hive#18916). Nil answers 503.
+	KickOutcomes KickOutcomeSource
+	// ContributeIssueGate reads and classifies a live issue on its own forge.
+	ContributeIssueGate func(ctx context.Context, repo string, number int) (ghpkg.IssueAssignGate, error)
+	// ForgejoHiveLogin resolves the hive's own Forgejo login for repo through
+	// the forgejo login binding (GET /user with the hive's token, #20059). A
+	// Forgejo contributor credential acting as that login is refused. Nil
+	// falls back to the forgejo login setting; with neither, no credential is handed out.
+	ForgejoHiveLogin func(ctx context.Context, repo string) (string, error)
+	// ForgejoContributorCheck verifies a Forgejo contributor credential's
+	// identity and scope before it is handed out (the composition root wires
+	// forge.VerifyForgejoContributorCredential). Nil refuses every Forgejo
+	// contributor credential.
+	ForgejoContributorCheck func(context.Context, ForgejoContributorCredentialCheck) error
+	RepoHoldForge           func(repo string) RepoHoldForge
 	// GHTokenScopes is the boot-time PAT scope probe result (see
 	// ghpkg.CheckTokenScopes). It is set only on the token-auth path; the App
 	// path leaves it at ScopeStatusSkipped because Apps carry permissions, not
@@ -145,11 +165,15 @@ type Dependencies struct {
 	// (hivecommons/hive#14685) for /api/status.reviewerAutoscale. nil, or a
 	// Status with Enabled=false, leaves the block out.
 	ReviewerAutoscaleStatus func() autoscale.Status
-	Tokens                  *tokens.Collector
-	Knowledge               *knowledge.KnowledgeAPI
-	Nous                    *NousState
-	Scheduler               SchedulerControl
-	MetricsCollector        *MetricsCollector
+	// ScannerAutoscaleStatus reports the scanner-lane autoscaler
+	// (hivecommons/hive#21236) for /api/status.scannerAutoscale. nil, or a
+	// Status with Enabled=false, leaves the block out.
+	ScannerAutoscaleStatus func() autoscale.Status
+	Tokens                 *tokens.Collector
+	Knowledge              *knowledge.KnowledgeAPI
+	Nous                   *NousState
+	Scheduler              SchedulerControl
+	MetricsCollector       *MetricsCollector
 	// KnowledgePrimer builds, publishes and reports the scheduler's kick
 	// primer — the one thing knowledge.enabled actually gates (#9231). Nil
 	// (bare test deps) means the toggle can only persist the flag, so it
@@ -280,6 +304,18 @@ type Dependencies struct {
 	// disconnects their account, so the reference-repo policies re-resolve
 	// without a restart. Nil skips.
 	OwnerIdentityChanged func()
+	// VerifyGitHubToken checks a candidate PAT for PUT /api/github-token
+	// (hivecommons/hive#19633) against the configured api_url before anything
+	// changes: GET /user, read access to every project repo, and the boot
+	// scope check for the current ACMM level. It returns the token's login,
+	// or an error that names the failed step (never token material). Nil
+	// answers 503 on that route.
+	VerifyGitHubToken func(ctx context.Context, token string) (login string, err error)
+	// ApplyGitHubToken is called after a verified PAT has been persisted: it
+	// builds a PAT client for it and adopts it the way a config reload does
+	// (adoptGitHubClient, then the agent token refresh), so agents and relays
+	// use the new token without a restart. Nil answers 503 on that route.
+	ApplyGitHubToken func(token string)
 	// RepoAgents holds the agent definitions discovered under managed repos'
 	// .hive/agents/ that wait for an owner's approval (hivecommons/hive#18491).
 	// Nil (most tests, a hive without a GitHub client) reports the feature
@@ -340,6 +376,15 @@ type Dependencies struct {
 	// link.RateLimitedUntil. Nil disables the live check; the
 	// client honours the scanner open-PR switch itself.
 	OpenPRLinkingIssue func(repo string, number int, labels []string) (ghpkg.OpenPRLink, bool)
+	// ContributorHold asks the forge whether the contributor lane must hold
+	// off an issue for a reason that lives on GitHub rather than in the
+	// enumerated envelope: today the owner grace window
+	// (governor.claims.contributor_grace_s, hivecommons/hive#18898), an issue
+	// an owner, maintainer or this hive filed moments ago. createdAt is the
+	// enumerated issue's creation time so the hook can answer "" for an old
+	// issue without a forge read. A non-empty return is the refusal reason.
+	// Nil disables the check.
+	ContributorHold func(repo string, number int, createdAt time.Time) string
 
 	// Watsonx / OpenRouter are the LLM-provider gateway views (#5565 slice 3):
 	// narrow consumer-defined interfaces over pkg/watsonx and pkg/openrouter,
@@ -355,6 +400,12 @@ type Dependencies struct {
 	// MentionWebhook is the public GitHub mention webhook accelerator. It is
 	// HMAC-verified by pkg/mention and only triggers a poll cycle.
 	MentionWebhook http.Handler
+	// MentionEvent receives every delivery to the main GitHub App webhook
+	// that passed signature verification and names a managed repo, so one
+	// App webhook also drives the mention pipeline (hivecommons/hive#21459).
+	// It reports whether a mention poll was scheduled. Never called with an
+	// unverified payload. Nil installs no receiver.
+	MentionEvent func(event string, body []byte) bool
 	// MentionStore is shared by GitHub mention polling and Actions dispatch so
 	// run_id/run_attempt dedupe is transport-independent.
 	MentionStore *mention.Store
@@ -793,6 +844,11 @@ type SchedulerControl interface {
 	// the prompt editor and the general-settings guard (#7390).
 	ResolveTemplate(agentName string) scheduler.TemplateResolution
 	TemplateExists(templateName string) (source string, ok bool)
+	// ForContributor drops in-pod-only PR commands from a rendered kick
+	// (#21713).
+	ForContributor(kick string) string
+	// ForContributorGuidance is ForContributor for a role-guidance prompt.
+	ForContributorGuidance(kick string) string
 }
 
 // KnowledgePrimerStatus reports whether kicks are primed with knowledge
@@ -822,4 +878,21 @@ type KnowledgePrimerControl interface {
 	SetKnowledgePrimer(enabled bool) KnowledgePrimerStatus
 	// KnowledgePrimerStatus reports the current primer registration.
 	KnowledgePrimerStatus() KnowledgePrimerStatus
+}
+
+// ForgejoContributorCredentialCheck is what the hub asks the Forgejo
+// contributor credential check about one freshly minted credential.
+type ForgejoContributorCredentialCheck struct {
+	// BaseURL is the Forgejo instance root the credential is for.
+	BaseURL string
+	// Token is the minted credential.
+	Token string
+	// Repo is the owner/repo it was minted for.
+	Repo string
+	// HiveLogin is the hive's own Forgejo login.
+	HiveLogin string
+	// ContributorLogin is the integration contributor_login.
+	ContributorLogin string
+	// ProbeRepos are repositories the credential must not be able to write.
+	ProbeRepos []string
 }

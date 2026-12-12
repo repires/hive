@@ -217,7 +217,12 @@ func (m *Manager) AuthorizePushBranch(agentName string, fileUID int) error {
 // paths: "issue" requests need CanCreateIssues() (mode >= ISSUES_ONLY);
 // "comment", "claim", "close", "label" and "request_review" requests need the
 // same (commenting on, claiming, closing, labeling and requesting review on an
-// issue or PR are all issue-writes under the same tier). The same UID
+// issue or PR are all issue-writes under the same tier); "edit_pr" (a PR
+// title/body edit) needs CanCreatePRs(), the tier of the direct PATCH. A
+// "comment" is also admitted for an agent with the `converse` capability at
+// any mode, as the proxy admits a direct comment POST and
+// AuthorizeReviewRequest admits a review (#4492); converse only ever widens
+// comments, so every other kind stays on the mode tier. The same UID
 // forge-resistance applies: the request file's owner must BE the claimed
 // agent. A nil manager or unknown agent is denied.
 func (m *Manager) AuthorizeIssueOpen(agentName string, fileUID int, kind string) error {
@@ -239,8 +244,18 @@ func (m *Manager) AuthorizeIssueOpen(agentName string, fileUID int, kind string)
 	if agent == nil {
 		return fmt.Errorf("unknown agent %q", agentName)
 	}
+	if kind == "comment" && m.agentCapabilities(agent).CanConverse() {
+		return nil
+	}
 	if !m.agentMode(agent).CanCreateIssues() {
 		return fmt.Errorf("agent %q may not create issues or comments at this ACMM level (mode %s)",
+			agentName, m.agentMode(agent).String())
+	}
+	// Editing a PR's title or body is a PR write: the direct PATCH
+	// /pulls/{n} needs ISSUES_AND_PRS at the proxy, and the relay never
+	// widens the mode ladder (hivecommons/hive#19399).
+	if kind == "edit_pr" && !m.agentMode(agent).CanCreatePRs() {
+		return fmt.Errorf("agent %q may not edit pull requests at this ACMM level (mode %s)",
 			agentName, m.agentMode(agent).String())
 	}
 	return nil
@@ -359,7 +374,21 @@ func (m *Manager) InvocationMetadata(agentName string) (backend, model, effort s
 	if agent.ModelOverride != "" {
 		model = agent.ModelOverride
 	}
-	return backend, model, ResolveReasoningEffort(backend, model, agent.Config.ReasoningEffort), true
+	return backend, model, ResolveReasoningEffort(backend, model, configuredLaunchEffort(agent, backend)), true
+}
+
+// configuredLaunchEffort is the configured reasoning effort the launch path
+// hands backend, the agent's effective backend. A Copilot effort is per-model
+// and validated at set time only against a copilot agent's own model, so when
+// a BackendOverride moves an agent configured for another backend onto
+// copilot, that backend's effort (claude's xhigh, say) is dropped rather than
+// passed as --reasoning-effort to a model that may not offer it
+// (hivecommons/hive#23087).
+func configuredLaunchEffort(agent *AgentProcess, backend string) string {
+	if backend == config.CopilotBackend && agent.Config.Backend != config.CopilotBackend {
+		return ""
+	}
+	return agent.Config.ReasoningEffort
 }
 
 // ResolveReasoningEffort is config.ResolveReasoningEffort: the effort the

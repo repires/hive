@@ -93,6 +93,7 @@ func loadWithOverrides(path, envPath string, validateOpts ValidateOptions) (*Con
 	}
 
 	cfg.SourcePath = path
+	cfg.recordLayerSum(path, sumBytes(data))
 	cfg.applyBootstrapEnv()
 	cfg.applyDefaults()
 
@@ -105,8 +106,11 @@ func loadWithOverrides(path, envPath string, validateOpts ValidateOptions) (*Con
 		overlays = cfg.RejectInvalidAgentOverlays(overlays)
 		cfg.MergeAgentOverrides(overlays)
 		// Re-apply defaults for overlay agents.
-		for name := range overlays {
+		for name, o := range overlays {
 			cfg.ApplyAgentDefaults(name)
+			if o.Paused {
+				cfg.recordAgentFilePause(name)
+			}
 		}
 	}
 
@@ -114,6 +118,10 @@ func loadWithOverrides(path, envPath string, validateOpts ValidateOptions) (*Con
 	// when the base entry carries the same stale launch_cmd. Drop it here
 	// rather than let validation exit the process.
 	cfg.DegradeContradictingLaunchCmds()
+	cfg.dropReservedAgents()
+	// A claude or copilot agent carrying the other CLI's spelling of its
+	// Claude model id is rejected by its CLI; rewrite it.
+	cfg.NormalizeModelIDConventions()
 
 	if err := cfg.ApplyAgentSpecRepoScopes(); err != nil {
 		return nil, fmt.Errorf("applying agent spec repo scopes: %w", err)
@@ -122,6 +130,7 @@ func loadWithOverrides(path, envPath string, validateOpts ValidateOptions) (*Con
 	if err := cfg.ExpandAgentReplicas(); err != nil {
 		return nil, fmt.Errorf("expanding agent replicas: %w", err)
 	}
+	cfg.CompileModePolicies()
 
 	if err := cfg.validateWithOptions(validateOpts); err != nil {
 		return nil, fmt.Errorf("validating config: %w", err)
@@ -164,10 +173,31 @@ func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Confi
 		// No overlay (or unreadable) — the seed is authoritative, as at boot.
 		return cfg, nil
 	}
-	var overlay Config
-	if err := yaml.Unmarshal([]byte(expandEnvVars(string(data))), &overlay); err != nil {
+	// The overlay's agents and blocks win over the config file below, so a
+	// hand edit to it must be protected from the next save the same way as
+	// an edit to the config file (hivecommons/hive#19561).
+	overlayFileSum := sumBytes(data)
+	cfg.recordLayerSum(DashboardOverlayFile, overlayFileSum)
+	// Decoded key by key (#19740): a block that is unknown or does not parse
+	// is logged and kept for the next save instead of costing the whole
+	// overlay. A file that is not YAML at all falls back to the seed, as
+	// before, but is no longer overwritten by the next save.
+	// The config file as loadWithOverrides read it: the overlay is expanded
+	// with its resolver policy and compared against it. A read failure here
+	// (the file vanished since) leaves nothing to compare, so nothing is
+	// carried generically on this load.
+	primaryData, perr := os.ReadFile(path)
+	if perr != nil {
+		primaryData = nil
+	}
+	decoded, derr := decodeDashboardOverlay(data, primaryData)
+	if derr != nil {
+		logOverlayOnce("file", data, "[config] WARNING: dashboard overlay %s is not valid YAML (%v); none of it is loaded, and saves leave the file as it is until it is fixed", DashboardOverlayFile, derr)
+		cfg.overlayCarry = &overlayCarryState{keepWhole: &overlayFileSum}
 		return cfg, nil // malformed overlay: fall back to seed, don't fail the reload
 	}
+	cfg.overlayCarry = decoded.carry
+	overlay := decoded.cfg
 	// Tombstones live in the dashboard overlay because that is the only agent
 	// source the dashboard can write. Adopt them BEFORE the fullness guard below
 	// so a short/empty overlay (one that has no agents yet, or only carries the
@@ -216,9 +246,37 @@ func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Confi
 	// block. Variables stays seed-only (see the invariant below).
 	if !reflect.DeepEqual(overlay.Review, ReviewConfig{}) {
 		cfg.Review = overlay.Review
+		// The overlay carries the operator's saved review block, so re-apply
+		// the implications the seed got in applyDefaults; otherwise an overlay
+		// that keeps require_approval true with fan_out false (or an enforcing
+		// gate with review off) would skip them for the whole process
+		// (hivecommons/hive#22933, #23201).
+		cfg.ImplyReviewFanOut()
+		cfg.ImplyReviewDispatchForEnforcingGate()
 	}
 	if !reflect.DeepEqual(overlay.AgentSandbox, cruxconfig.AgentSandboxConfig{}) {
 		cfg.AgentSandbox = overlay.AgentSandbox
+	}
+	// Per-repo open-PRs modes: Settings → Repos saves them into the
+	// overlay, so a reload from the seed must carry them (same shape as
+	// #18804 and #19740). Only the open_prs field of each repo policy is
+	// adopted; BEFORE the fullness guard so a short overlay still wins.
+	adoptOverlayRepoOpenPRs(cfg, &overlay)
+	// Every other block (ask, chat, customers, …): carried generically so a
+	// hand edit or a dashboard save to any block survives the reload and the
+	// next persist (#19740). BEFORE the fullness guard, like the blocks
+	// above. Env and config.env overrides are re-applied afterwards so they
+	// still win over an adopted block, as they win over the config file.
+	if primaryData != nil && adoptOverlayBlocksGeneric(cfg, path, primaryData, decoded, validateOpts) {
+		// Adopted blocks replace the loaded ones whole; fill their defaults
+		// the way the load filled the config file's.
+		cfg.applyDefaults()
+		if envPath := findConfigEnv(path); envPath != "" {
+			if err := cfg.applyConfigEnv(envPath); err != nil {
+				return nil, fmt.Errorf("applying config.env %s: %w", envPath, err)
+			}
+		}
+		cfg.applyBootstrapEnv()
 	}
 	if len(overlay.RemovedAgents) > 0 {
 		cfg.RemovedAgents = overlay.RemovedAgents
@@ -251,12 +309,42 @@ func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Confi
 	// one that outranks this overlay) was dropped on every boot and reload.
 	// Carry the lower layer's value forward when, and only when, the overlay
 	// says nothing; an explicit false still wins.
+	//
+	// headless_turns (#19902) has the same shape: no pack seeds it, and the
+	// dashboard's General section writes it to this overlay, the config file
+	// and the per-agent file together. A hand edit to the config file's
+	// agents.<name> block was dropped on every boot because the overlay's
+	// older entry for the agent, silent on the key, replaced it whole. It is a
+	// pointer for the same reason as converse: an overlay `false` (the
+	// dashboard's off) must beat a seed `true` the dashboard cannot rewrite,
+	// so only a nil overlay value takes the lower layer's.
+	//
+	// max_context_tokens and auto_compact_window_tokens (#19913) are ints, so
+	// "unset" is 0: a non-zero lower-layer value is carried only when the
+	// overlay entry is silent (0). An overlay value always wins.
 	for name, oa := range overlay.Agents {
-		if oa.Converse != nil {
+		base, ok := cfg.Agents[name]
+		if !ok {
 			continue
 		}
-		if base, ok := cfg.Agents[name]; ok && base.Converse != nil {
+		changed := false
+		if oa.Converse == nil && base.Converse != nil {
 			oa.Converse = base.Converse
+			changed = true
+		}
+		if oa.HeadlessTurns == nil && base.HeadlessTurns != nil {
+			oa.HeadlessTurns = base.HeadlessTurns
+			changed = true
+		}
+		if oa.MaxContextTokens == 0 && base.MaxContextTokens > 0 {
+			oa.MaxContextTokens = base.MaxContextTokens
+			changed = true
+		}
+		if oa.AutoCompactWindowTokens == 0 && base.AutoCompactWindowTokens > 0 {
+			oa.AutoCompactWindowTokens = base.AutoCompactWindowTokens
+			changed = true
+		}
+		if changed {
 			overlay.Agents[name] = oa
 		}
 	}
@@ -270,11 +358,21 @@ func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Confi
 	// under the overlay's older copy of the same agent, so an operator's
 	// `paused: true` or `sandbox:` block in the agent file never took effect
 	// while the overlay and runtime config still said otherwise (#18804). Carry
-	// those two operator-owned fields forward from the file. Not the whole
-	// entry: an explicit overlay `converse: false` deliberately beats the file
-	// (#7503), and pack-reconciled fields live in the overlay. `paused: false`
-	// in a file is indistinguishable from unset, so only a pause is carried;
-	// unpause through the dashboard, which writes both layers.
+	// those operator-owned fields forward from the file, and `headless_turns`
+	// with them (#19902), which was missing from this list so the documented
+	// per-agent file never switched an agent on a Kubernetes spoke. Not the
+	// whole entry: an explicit overlay `converse: false` deliberately beats
+	// the file (#7503), and pack-reconciled fields live in the overlay.
+	// `paused: false` in a file is indistinguishable from unset, so only a
+	// pause is carried; a resume clears the file's pause through
+	// SetAgentPausedAndSave (#20628: before that, a dashboard resume wrote
+	// only hive.yaml and the overlay, so the file re-paused the agent on
+	// every restart and the owner saw it "pause itself"). `headless_turns` is a pointer, so the file's explicit value,
+	// true or false, is carried and an absent key leaves the overlay's.
+	// `max_context_tokens` and `auto_compact_window_tokens` (#19913) are
+	// carried the same way when the file sets them (non-zero), so a gateway
+	// that reports no window can be given one in the documented agent file;
+	// a compaction window the validator would reject is not carried.
 	if cfg.Data.AgentsDir != "" {
 		if files, ferr := LoadAgentOverrides(cfg.Data.AgentsDir); ferr == nil {
 			for name, fa := range files {
@@ -285,9 +383,19 @@ func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Confi
 				if fa.Paused {
 					a.Paused = true
 					a.PauseOwner = fa.PauseOwner
+					cfg.recordAgentFilePause(name)
 				}
 				if fa.Sandbox != nil {
 					a.Sandbox = fa.Sandbox
+				}
+				if fa.HeadlessTurns != nil {
+					a.HeadlessTurns = fa.HeadlessTurns
+				}
+				if fa.MaxContextTokens > 0 {
+					a.MaxContextTokens = fa.MaxContextTokens
+				}
+				if fa.AutoCompactWindowTokens > 0 && ValidateAutoCompactWindowTokens(fa.AutoCompactWindowTokens) == nil {
+					a.AutoCompactWindowTokens = fa.AutoCompactWindowTokens
 				}
 				cfg.Agents[name] = a
 			}
@@ -299,6 +407,7 @@ func loadWithDashboardOverlay(path string, validateOpts ValidateOptions) (*Confi
 	if err := cfg.ExpandAgentReplicas(); err != nil {
 		return cfg, err
 	}
+	cfg.CompileModePolicies()
 	// Security invariant: cfg.Variables (resolver defs + the exec/http trust
 	// policy) comes ONLY from the seed loaded above — the overlay's Variables
 	// block is intentionally NOT merged. The dashboard overlay is user-writable,
@@ -336,6 +445,11 @@ func adoptOperatorCadenceOverrides(cfg *Config, overlay *Config) {
 				mode.Cadences = make(map[string]Cadence)
 			}
 			mode.Cadences[agentName] = cadence
+			// The seed's compile pass may already have expanded the policies
+			// shorthand over this agent. Forget that, or the recompile below
+			// would see an operator value equal to the compiled one and put
+			// the replaced pack value back.
+			mode.ReleaseCompiledCadence(agentName)
 			cfg.Governor.Modes[modeName] = mode
 			cfg.Governor.ClaimCadenceOwnership(modeName, agentName)
 		}
@@ -393,6 +507,9 @@ func (c *Config) applyConfigEnv(path string) error {
 	if v, ok := env["PROJECT_ORG"]; ok {
 		c.Project.Org = v
 	}
+	if v, ok := env["PROJECT_NAME"]; ok {
+		c.Project.Name = v
+	}
 	if v, ok := env["PROJECT_REPOS"]; ok {
 		c.Project.Repos = strings.Fields(v)
 	}
@@ -420,12 +537,15 @@ func (c *Config) applyConfigEnv(path string) error {
 			c.Dashboard.Port = port
 		}
 	}
+	// Trim like readDashboardAuthTokenFile: a token with a trailing newline
+	// (a Secret built from `echo token | base64`, a heredoc) is an invalid
+	// HTTP header value, so every X-Hive-Internal request fails (#22450).
 	if v, ok := env["DASHBOARD_AUTH_TOKEN"]; ok {
-		c.Dashboard.AuthToken = v
+		c.Dashboard.AuthToken = strings.TrimSpace(v)
 	}
 	if c.Dashboard.AuthToken == "" {
 		if v, ok := env["HIVE_DASHBOARD_TOKEN"]; ok {
-			c.Dashboard.AuthToken = v
+			c.Dashboard.AuthToken = strings.TrimSpace(v)
 		}
 	}
 	if c.Dashboard.AuthToken == "" {
@@ -453,15 +573,16 @@ func (c *Config) applyBootstrapEnv() {
 	// K8s deployments pass the auth token as an OS env var from a Secret.
 	// applyConfigEnv only reads file-based config.env, so without this
 	// the token is silently ignored and the dashboard is unauthenticated.
+	// Every source is trimmed like the token file: a Secret value or a
+	// hive.yaml block scalar often ends in a newline, which net/http rejects
+	// as an X-Hive-Internal header value, so the chat service's dashboard
+	// SSE stream and commands failed on every attempt (#22450).
+	c.Dashboard.AuthToken = strings.TrimSpace(c.Dashboard.AuthToken)
 	if c.Dashboard.AuthToken == "" {
-		if v := os.Getenv("DASHBOARD_AUTH_TOKEN"); v != "" {
-			c.Dashboard.AuthToken = v
-		}
+		c.Dashboard.AuthToken = strings.TrimSpace(os.Getenv("DASHBOARD_AUTH_TOKEN"))
 	}
 	if c.Dashboard.AuthToken == "" {
-		if v := os.Getenv("HIVE_DASHBOARD_TOKEN"); v != "" {
-			c.Dashboard.AuthToken = v
-		}
+		c.Dashboard.AuthToken = strings.TrimSpace(os.Getenv("HIVE_DASHBOARD_TOKEN"))
 	}
 	if c.Dashboard.AuthToken == "" {
 		c.Dashboard.AuthToken = readDashboardAuthTokenFile()
@@ -515,7 +636,7 @@ func readDashboardAuthTokenFile() string {
 	if path == "" {
 		path = dashboardAuthTokenFile
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G703 -- DASHBOARD_AUTH_TOKEN_FILE is operator deployment config, read once at load
 	if err != nil {
 		return ""
 	}

@@ -111,12 +111,17 @@ type ContributorNudge struct {
 	// Attempt is, for a CI-failure nudge, how many red heads the same
 	// failing set has been seen on (1 for the first); 0 otherwise.
 	Attempt int
+	// NoAdoption is set for a head the hive will not adopt (the narrow
+	// agent fork-workflow-update case, authorUpdateOwedNow): the stalled
+	// reminder names the maintainer hand-off instead of an adoption.
+	NoAdoption bool
 }
 
 // ContributorNudgeOutcome is what the sink did with a nudge.
 type ContributorNudgeOutcome struct {
 	// Mode is how the contributor was reached: "spawn" (parallel fix
-	// sub-session), "preempt" (primary task parked), "queued" (relay
+	// sub-session), "preempt" (primary task parked), "boundary" (an idle
+	// relay took it as its next task), "queued" (relay
 	// contributor at capacity; waits in their fix queue), or "comment"
 	// (no relay session — external author or offline).
 	Mode string
@@ -143,6 +148,15 @@ type ContributorNudgeSink interface {
 	Resolve(ctx context.Context, owner, repo string, number int)
 }
 
+// humanChangesRequestedAsk and decisionAnsweredAsk tell a contributor what
+// to do after a maintainer's Request changes review or decision answer. The
+// hive does not push to a PR it did not open, so neither may promise a hive
+// push (hivecommons/hive#23069).
+const (
+	humanChangesRequestedAsk = "a maintainer requested changes: read the latest Request changes review on this PR and push a new head that addresses each point"
+	decisionAnsweredAsk      = "a maintainer answered the decision question with an instruction: read the latest maintainer comment on this PR and push a new head that follows it"
+)
+
 // nudgeDiagnosis splits a lane reason into failing checks and review asks.
 func nudgeDiagnosis(reason string, d stageDetail) (checks, asks []string, human bool) {
 	r := strings.TrimSpace(reason)
@@ -165,17 +179,16 @@ func nudgeDiagnosis(reason string, d stageDetail) (checks, asks []string, human 
 		asks = append(asks, "a reviewer requested changes")
 		human = true
 	case r == autoMergeReasonHumanChangesRequested:
-		asks = append(asks, "a maintainer requested changes; the hive is pushing the fix")
+		// The contributor nudge only runs for contributor PRs, which the
+		// hive never pushes to: the author must push the fix
+		// (hivecommons/hive#23069).
+		asks = append(asks, humanChangesRequestedAsk)
 		human = true
 	case r == stageReasonDecisionAnswered:
-		asks = append(asks, "a maintainer answered the decision question with an instruction; the hive is pushing the fix")
+		asks = append(asks, decisionAnsweredAsk)
 		human = true
 	case r == contributorLaneReasonChangesRequested, r == stagelabels.LaneReasonChangesRequested:
 		asks = append(asks, swarmChangesAsks(d)...)
-	case r == stagelabels.LaneReasonReviewerQuestion:
-		// A person's PR routed to them on requires_human
-		// (hivecommons/hive#15202); the route carries the question itself.
-		asks = append(asks, "the review swarm returned `requires_human`: it has a question for you, not a fix for the hive")
 	case r == "conflicting" || r == "not-mergeable" || r == "label:needs-rebase":
 		asks = append(asks, "the branch conflicts with the base and needs a rebase")
 	case r == autoMergeReasonForkNotEditable:
@@ -196,6 +209,57 @@ func nudgeDiagnosis(reason string, d stageDetail) (checks, asks []string, human 
 		asks = append(asks, dcoAsk(d))
 	}
 	return checks, asks, human
+}
+
+// forkWorkflowUpdateAsk is the review ask for an agent author's approved,
+// green fork-workflow-update head the stage pass sent back for the branch
+// update (authorUpdateOwedNow). GitHub refused the App's update-branch
+// because the base changed workflow files and the App is not installed on
+// the fork; the author's own push is not refused. A merge keeps the
+// commits (and any per-commit approvals a repository relies on), so it
+// never says rebase, and "allow edits by maintainers" does not help here,
+// so it never says that either. Any other head keeps nudgeDiagnosis's
+// output unchanged.
+const forkWorkflowUpdateAsk = "the base branch changed `.github/workflows/` files, which GitHub does not let the Hive App push to a fork, so the hive cannot bring this branch up to date; merge the base branch into your branch and push (or run `gh pr update-branch` on this PR)"
+
+// authorUpdateOwedNow reports whether obs is the narrow agent case: the
+// stage pass sent this head back at 072 for the fork-workflow-update branch
+// update and the owed clock is set for it (stageengine.AuthorUpdateOwed).
+// The hive never adopts such a head: the base sync carries a workflow file
+// it cannot push to the fork, and fork code is never moved into the base
+// repository.
+func authorUpdateOwedNow(rec stagelabels.Record, obs stageObservation) bool {
+	return obs.Reason == autoMergeReasonForkWorkflowUpdate && !rec.AuthorUpdateOwedSince(obs.HeadSHA).IsZero()
+}
+
+// withForkWorkflowUpdateAsk replaces the bare lane reason nudgeDiagnosis
+// lists for a fork-workflow-update head with forkWorkflowUpdateAsk.
+func withForkWorkflowUpdateAsk(asks []string) []string {
+	out := make([]string, 0, len(asks))
+	for _, a := range asks {
+		if a == autoMergeReasonForkWorkflowUpdate {
+			a = forkWorkflowUpdateAsk
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// ReasonDiagnosis renders a stored stage-072 lane reason
+// (stagelabels.Record.Reason) as the failing checks and review asks a nudge
+// for it lists, for a caller that holds only the reason: the hub's requeue
+// of rework that lost its delivery, whose fix-pr prompt otherwise showed the
+// bare reason code (hivecommons/hive#22742). A fork-workflow-update reason
+// reads as forkWorkflowUpdateAsk: stage 072 holds it only for the
+// author-update-owed head.
+func ReasonDiagnosis(reason string) (checks, asks []string) {
+	checks, asks, _ = nudgeDiagnosis(reason, stageDetail{})
+	if len(asks) == 0 {
+		// withForkWorkflowUpdateAsk returns an empty, non-nil slice; keep
+		// "no asks" nil so callers can tell it from a rendered list.
+		return checks, nil
+	}
+	return checks, withForkWorkflowUpdateAsk(asks)
 }
 
 // swarmChangesAskLead is the review ask for a review-swarm changes_requested.
@@ -300,13 +364,6 @@ func nudgeDiagnosisRouted(reason string, d stageDetail, route *stagelabels.Route
 				seenAsk[a] = true
 				asks = append(asks, a)
 			}
-		case strings.HasPrefix(r, "reviewer question: "), strings.HasPrefix(r, "reviewer summary: "):
-			// A person's PR at 071 on a requires_human verdict: the
-			// reviewer's question is theirs to answer (hivecommons/hive#15202).
-			if a := "the reviewer asked you: " + strings.TrimSpace(r[strings.Index(r, ": ")+2:]); !seenAsk[a] {
-				seenAsk[a] = true
-				asks = append(asks, a)
-			}
 		}
 	}
 	return checks, asks, human
@@ -348,6 +405,8 @@ func ContributorNudgeComment(n ContributorNudge, out ContributorNudgeOutcome) st
 		b.WriteString("\n_Your relay session received this as a `fix-pr` task and launched a parallel fix session; your current work continues._\n")
 	case "preempt":
 		b.WriteString("\n_Your relay session received this as a `fix-pr` task; your current task is parked (claim kept alive) until this PR is green._\n")
+	case "boundary":
+		b.WriteString("\n_Your relay session was idle and received this as a `fix-pr` task; it is working on it now._\n")
 	case "queued":
 		if out.RelayFailed {
 			b.WriteString("\n_Your relay could not take this as a `fix-pr` task")
@@ -359,7 +418,9 @@ func ContributorNudgeComment(n ContributorNudge, out ContributorNudgeOutcome) st
 		}
 		fmt.Fprintf(&b, "\n_Queued in your relay fix queue (%d waiting): fixes are handed out before new work as soon as you have capacity._\n", out.QueueDepth)
 	}
-	if n.Stalled {
+	if n.Stalled && n.NoAdoption {
+		b.WriteString("\n_This is the last automatic reminder for this head. The hive cannot update a fork's branch for this change, so if the head does not change a maintainer is asked to bring it up to date._\n")
+	} else if n.Stalled {
 		b.WriteString("\n_This is the last automatic reminder for this head. If you are unavailable the hive may adopt the PR to finish it (your commits are preserved)._\n")
 	}
 	return b.String()
@@ -486,6 +547,12 @@ func adoptionBound(rec stagelabels.Record, obs stageObservation, policy StageLab
 	if policy.maintainerPolicy() != config.AdoptionMaintainerPolicyAdopt || personAuthored(obs, policy) {
 		return false
 	}
+	if authorUpdateOwedNow(rec, obs) {
+		// The narrow agent case: the branch update is the author's to
+		// push and the hive never adopts the head, so no adoption note
+		// would ever speak for it and the nudge comment posts.
+		return false
+	}
 	return !strings.Contains(nonEmpty(obs.Reason, obs.LaneReason), contributorLaneReasonWorkflowPath)
 }
 
@@ -499,7 +566,17 @@ func (c *Engine) nudgeContributor(ctx context.Context, store *stagelabels.Store,
 	if !ok || obs.Author == "" {
 		return 0, nil
 	}
+	// An archived repository is read-only: the nudge comment can never be
+	// posted or rewritten, nor the PR fixed, so it is not attempted
+	// (hivecommons/hive#21203).
+	if c.archivedWrite(obs.Display, nil) {
+		return 0, nil
+	}
 	checks, asks, human := nudgeDiagnosisRouted(obs.Reason, obs.Detail, obs.Route)
+	noAdoption := authorUpdateOwedNow(rec, obs)
+	if noAdoption {
+		asks = withForkWorkflowUpdateAsk(asks)
+	}
 	// Name the checks first, so a fork guard among them is dropped below.
 	checks = c.nameBareCIChecks(ctx, obs, checks)
 	// A fork guard is a maintainer's to clear (hivecommons/hive#14273): the
@@ -536,6 +613,18 @@ func (c *Engine) nudgeContributor(ctx context.Context, store *stagelabels.Store,
 		}
 		ordinal = 0
 	}
+	// A runner-shutdown CI failure is answered with a failed-jobs re-run
+	// through the Actions API, not a fix task (#22622): the contributor
+	// cannot re-run anything (the relay's task token has no Actions write)
+	// and the empty "retrigger CI" commit the task used to invite discards
+	// the run's cache and starts every workflow from scratch. So is a head
+	// the hive's own scanner triaged as transient (#22886): a step timeout
+	// concludes `failure`, and every fix task on it ended with nothing to
+	// change.
+	transient := ciFailure && policy.TransientCITriaged != nil && policy.TransientCITriaged(obs.Owner+"/"+obs.Repo, obs.Number, obs.HeadSHA)
+	if ciFailure && c.suppressNudgeWithCIRerun(ctx, obs, transient) {
+		return 0, nil
+	}
 	// A head-only rewrite (ordinal 0) keeps the class's recorded count in
 	// the marker; the author pushed, so it is not the stall reminder.
 	shown := ordinal
@@ -550,7 +639,7 @@ func (c *Engine) nudgeContributor(ctx context.Context, store *stagelabels.Store,
 		Owner: obs.Owner, Repo: obs.Repo, Display: obs.Display, Number: obs.Number,
 		HeadSHA: obs.HeadSHA, Title: obs.Title, URL: obs.URL, Author: obs.Author, OpenedAt: obs.OpenedAt,
 		Reason: obs.Reason, FailingChecks: checks, ReviewAsks: asks, HumanChangesRequested: human,
-		Nudge: shown, Stalled: ordinal > 1, Attempt: attempt,
+		Nudge: shown, Stalled: ordinal > 1, Attempt: attempt, NoAdoption: noAdoption,
 	}
 	// Another check going red on the head the relay already has as a
 	// fix-pr task is folded into the comment, not dispatched again
@@ -573,6 +662,10 @@ func (c *Engine) nudgeContributor(ctx context.Context, store *stagelabels.Store,
 		store.NoteNudgeWithheld(key, "")
 		if existing.GetBody() != body {
 			if _, _, err := c.gh.Issues.EditComment(ctx, obs.Owner, obs.Repo, existing.GetID(), &gh.IssueComment{Body: gh.Ptr(body)}); err != nil { // writeback:gated
+				if c.archivedWrite(obs.Display, err) {
+					c.info("stage labels: repository is archived and read-only, skipping contributor nudges until restart; remove it from the configured repos", "repo", obs.Display, "pr", obs.Number)
+					return 0, nil
+				}
 				c.warn("stage labels: contributor nudge edit failed", "repo", obs.Display, "pr", obs.Number, "error", err)
 				return 0, err
 			}
@@ -583,6 +676,10 @@ func (c *Engine) nudgeContributor(ctx context.Context, store *stagelabels.Store,
 	} else {
 		store.NoteNudgeWithheld(key, "")
 		if _, _, err := c.gh.Issues.CreateComment(ctx, obs.Owner, obs.Repo, obs.Number, &gh.IssueComment{Body: gh.Ptr(body)}); err != nil {
+			if c.archivedWrite(obs.Display, err) {
+				c.info("stage labels: repository is archived and read-only, skipping contributor nudges until restart; remove it from the configured repos", "repo", obs.Display, "pr", obs.Number)
+				return 0, nil
+			}
 			c.warn("stage labels: contributor nudge failed", "repo", obs.Display, "pr", obs.Number, "error", err)
 			return 0, err
 		}
@@ -591,7 +688,7 @@ func (c *Engine) nudgeContributor(ctx context.Context, store *stagelabels.Store,
 	// "queued" only says the author has a relay registered here; the work
 	// sits in its queue whether or not that relay is connected. Counting it
 	// as online gave an offline clanker the 2h online grace (#15566).
-	store.MarkNudged(key, obs.HeadSHA, max(ordinal, 1), out.Online || out.Mode == "spawn" || out.Mode == "preempt", now)
+	store.MarkNudged(key, obs.HeadSHA, max(ordinal, 1), out.Online || out.Mode == "spawn" || out.Mode == "preempt" || out.Mode == "boundary", now)
 	store.MarkNudgedReason(key, obs.Reason, ordinal, now)
 	if ciFailure {
 		store.MarkNudgedCIFailure(key, checks, obs.HeadSHA, nonEmpty(out.Mode, "comment"), attempt, ordinal == 1, now)
@@ -652,18 +749,7 @@ func withoutForkGuard(checks, guard []string) []string {
 // a known-empty required set), so the nudge listed `check-failure` instead
 // of the check that failed.
 func bareCIToken(entry string) bool {
-	rest, ok := strings.CutPrefix(entry, "check-")
-	if !ok {
-		rest, ok = strings.CutPrefix(entry, "status-")
-	}
-	if !ok {
-		return false
-	}
-	switch rest {
-	case "failure", "error", "timed_out", "cancelled", "action_required", "startup_failure", "stale":
-		return true
-	}
-	return false
+	return stagelabels.BareCIToken(entry)
 }
 
 // nameBareCIChecks replaces the CI gate's bare tokens in checks with the
@@ -782,6 +868,26 @@ func (c *Engine) resolveNudge(ctx context.Context, rec stagelabels.Record, had b
 // it idempotent per push.
 const TrustedHuman071MarkerPrefix = "<!-- hive:human-071-note"
 
+// human071SupersededMarker follows the marker line of a trusted human's 071
+// comment rewritten by SupersededHuman071Comment, so it is edited once.
+const human071SupersededMarker = "<!-- hive:human-071-note-superseded -->"
+
+// SupersededHuman071Comment is what a normal-mode 071 note comment is
+// rewritten to once the PR has left 071 for next. It keeps the original
+// marker line and drops the @-mention and the "held at" text: an edit
+// notifies nobody, and the correction is for whoever reads the thread.
+func SupersededHuman071Comment(previous string, next stagelabels.Stage) string {
+	marker, _, _ := strings.Cut(previous, "\n")
+	var b strings.Builder
+	b.WriteString(marker + "\n" + human071SupersededMarker + "\n")
+	b.WriteString("**Superseded:** this PR is no longer at `" + stagelabels.NeedsAuthor.Label() + "`")
+	if label := next.Label(); label != "" {
+		b.WriteString("; it is now at `" + label + "`")
+	}
+	b.WriteString(". The hold this note described no longer applies.\n")
+	return b.String()
+}
+
 // TrustedHuman071Comment renders the entry note: why the PR is held at 071
 // (conflict / sign-off / failing checks / requested changes) and what the
 // hive does next.
@@ -824,10 +930,18 @@ func TrustedHuman071Note(n ContributorNudge, stage stagelabels.Stage, mention bo
 }
 
 // noteTrustedHuman071 posts TrustedHuman071Comment once per head for a
-// trusted human PR in 071. It returns the number of comments posted.
+// trusted human PR in 071, and once more when the PR comes back to 071
+// after leaving retired the note (hivecommons/hive#20866). A requires_human verdict no longer parks a
+// person's PR at 071 (it is the maintainer's decision at 085,
+// hivecommons/hive#20750), so the trusted-author lane's "will still merge"
+// note rides the 085 comment instead. It returns the number of comments
+// posted.
 func (c *Engine) noteTrustedHuman071(ctx context.Context, store *stagelabels.Store, key string, obs stageObservation, policy StageLabelPolicy, now time.Time) (int, error) {
 	rec, ok := store.Get(key)
-	if !ok || obs.Author == "" || obs.HeadSHA == "" || rec.NudgeHead == obs.HeadSHA {
+	if !ok || obs.Author == "" || obs.HeadSHA == "" {
+		return 0, nil
+	}
+	if rec.NudgeHead == obs.HeadSHA && !rec.Human071NoteRetired {
 		return 0, nil
 	}
 	checks, asks, human := nudgeDiagnosisRouted(obs.Reason, obs.Detail, obs.Route)
@@ -839,11 +953,13 @@ func (c *Engine) noteTrustedHuman071(ctx context.Context, store *stagelabels.Sto
 		HeadSHA: obs.HeadSHA, Title: obs.Title, URL: obs.URL, Author: obs.Author, OpenedAt: obs.OpenedAt,
 		Reason: obs.Reason, FailingChecks: checks, ReviewAsks: asks, HumanChangesRequested: human, Nudge: 1,
 	}
-	// Normal mode: every head is a fresh comment with a mention. Quiet
-	// mode: one section of the status comment, rewritten per head, and the
-	// author is @-mentioned only when the cause changed since the last
-	// mention — a new head failing the same way is the same ask.
-	mention := !policy.QuietNotifications || rec.MentionDue(obs.Reason)
+	// Normal mode: every head is a fresh comment with a mention; the note
+	// posted again on a return to 071 with the same head mentions only for
+	// a new cause, as the author was already asked. Quiet mode: one section
+	// of the status comment, rewritten per head, and the author is
+	// @-mentioned only when the cause changed since the last mention — a
+	// new head failing the same way is the same ask.
+	mention := (!policy.QuietNotifications && rec.NudgeHead != obs.HeadSHA) || rec.MentionDue(obs.Reason)
 	body := TrustedHuman071Note(n, stagelabels.NeedsAuthor, mention)
 	posted, err := c.postStageNoteMentioning(ctx, policy, obs, prstatus.KeyHuman071Note, body)
 	if err != nil {
@@ -851,6 +967,7 @@ func (c *Engine) noteTrustedHuman071(ctx context.Context, store *stagelabels.Sto
 		return 0, err
 	}
 	store.MarkNudged(key, obs.HeadSHA, 1, false, now)
+	store.MarkHuman071NoteRetired(key, false)
 	if mention {
 		store.MarkMentioned(key, obs.Reason)
 	}

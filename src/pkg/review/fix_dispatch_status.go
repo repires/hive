@@ -29,6 +29,13 @@ func (s FixDispatchStatus) Exhausted() bool {
 	return !s.Active && s.Reason == FixDispatchExcludedAttemptsExhausted
 }
 
+// DecisionNoChange reports whether the fix run for a person's decision on
+// the head ended with no new head, so the head waits on that person
+// (hivecommons/hive#23273).
+func (s FixDispatchStatus) DecisionNoChange() bool {
+	return !s.Active && s.Reason == FixDispatchExcludedDecisionNoChange
+}
+
 // Excluded reports whether no fix is active and a reason bars dispatch.
 func (s FixDispatchStatus) Excluded() bool {
 	return !s.Active && s.Reason != ""
@@ -65,6 +72,14 @@ func FixDispatchStatusFor(state DispatchState, repo string, number int, head str
 	if out.Active {
 		return out
 	}
+	// Ahead of the attempt cap: a decision that needed no change goes back
+	// to its person, never to the re-author a spent cap leads to.
+	for _, h := range state.Human {
+		if h.Number == number && sameRepoLoose(h.Repo, repo) && headMatches(h.HeadSHA) && strings.HasPrefix(h.Reason, DecisionNoChangeHumanDecisionReason+":") {
+			out.Reason = FixDispatchExcludedDecisionNoChange
+			return out
+		}
+	}
 	if out.Attempts >= escalation.MaxReEngagements {
 		out.Reason = FixDispatchExcludedAttemptsExhausted
 		return out
@@ -80,6 +95,9 @@ func FixDispatchStatusFor(state DispatchState, repo string, number int, head str
 				out.Attempts = escalation.MaxReEngagements
 			}
 			return out
+		case h.Reason == NoPushCapableFixerHumanDecisionReason:
+			out.Reason = FixDispatchExcludedNoPushCapableFixer
+			return out
 		case strings.Contains(h.Reason, "no enabled kick-capable fixer"):
 			out.Reason = FixDispatchExcludedNoEnabledFixer
 			return out
@@ -94,6 +112,29 @@ func FixDispatchStatusFor(state DispatchState, repo string, number int, head str
 	return out
 }
 
+// FixAttemptsFromState is AggregateOptions.FixAttemptsFor read from the
+// dispatch state: the attempts FixDispatchStatusFor counts for the PR (the
+// count dispatchFix refuses another fix at, escalation.MaxReEngagements,
+// which is also DefaultFixCycleCap) while no fix is pending on the head
+// being judged, and zero while one is, so a fix still running cannot hand
+// the head to a person before the head it pushes is reviewed. include names
+// the PRs it answers for; nil answers for none.
+func FixAttemptsFromState(state DispatchState, include func(repo string, number int) bool) func(repo string, number int, headSHA string) int {
+	if include == nil {
+		return nil
+	}
+	return func(repo string, number int, headSHA string) int {
+		if !include(repo, number) {
+			return 0
+		}
+		status := FixDispatchStatusFor(state, repo, number, headSHA)
+		if status.Active {
+			return 0
+		}
+		return status.Attempts
+	}
+}
+
 // FixDispatchExclusionText renders a dispatch exclusion reason as the short
 // phrase the tracker caption and the 085 decision comment use.
 func FixDispatchExclusionText(s FixDispatchStatus) string {
@@ -102,10 +143,14 @@ func FixDispatchExclusionText(s FixDispatchStatus) string {
 		return "fixer gave up after " + strconv.Itoa(s.Attempts) + " attempts"
 	case FixDispatchExcludedNoEnabledFixer:
 		return "no enabled fixer agent"
+	case FixDispatchExcludedNoPushCapableFixer:
+		return "no fixer agent can push to the PR branch"
 	case FixDispatchExcludedNotHiveAuthored, FixDispatchExcludedNotHiveAuthoredDCO:
 		return "not hive-authored — the hive does not push to it"
 	case FixDispatchExcludedPending:
 		return "fix already dispatched"
+	case FixDispatchExcludedDecisionNoChange:
+		return "the fix run for the decision pushed no new head"
 	case "":
 		return ""
 	}

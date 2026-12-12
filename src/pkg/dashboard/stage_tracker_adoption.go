@@ -129,9 +129,13 @@ func stageTrackerAdoption(it StageTrackerItem, rec stagelabels.Record, hasRec bo
 	if rec.AdoptedHead != "" && (it.Head == "" || rec.Adopted(it.Head) || rec.AdoptedInPlace()) {
 		return nil
 	}
-	if by, ok := rec.AdoptionForced(); ok && !slices.Contains(it.Modifiers, modHold) {
+	_, forced := rec.AdoptionForced()
+	forkRefused := stageTrackerForkRehomeRefused(it, rec)
+	if by, ok := rec.AdoptionForced(); ok && !forkRefused && !slices.Contains(it.Modifiers, modHold) {
 		// An operator pressed Adopt now and the sweep has not landed yet:
-		// the row reads as acted on, whatever held adoption before.
+		// the row reads as acted on, whatever held adoption before. Not on
+		// a fork head the engine declined: Adopt now cannot take that one
+		// over either, so the row keeps saying why instead of "Adopting…".
 		out := &StageTrackerAdoption{Author: it.Author, Policy: policy, Due: true, QueuedBy: by, Nudges: rec.NudgeCount}
 		if !rec.AdoptForcedAt.IsZero() {
 			since := rec.AdoptForcedAt
@@ -169,12 +173,34 @@ func stageTrackerAdoption(it StageTrackerItem, rec stagelabels.Record, hasRec bo
 		if by == stagelabels.AdoptBlockedAuthorMaintainer && policy == config.AdoptionMaintainerPolicyAsk {
 			out.Action = decisionActionAdopt
 		}
+	} else if forkRefused {
+		// The engine declined this fork head: it cannot push to the fork's
+		// branch and never copies fork code into the base repository, so
+		// neither the adoption clock nor Adopt now adopts it. It stays with
+		// its author (escalateUnadoptableFork may hand it to a person after
+		// the 072 dwell).
+		out.Due, out.BlockedBy = true, stagelabels.AdoptBlockedForkRehomeRefused
 	} else if v := stageTrackerAutoAdoption(it, rec, hasRec, presence, clock, now); v.Running {
 		at := v.At
 		out.AutoAdoptAt, out.AutoDue = &at, v.Due
 	}
 	out.Text = stageTrackerAdoptionText(it.Author, *out, now)
+	if forkRefused && forced {
+		out.Text += "; the queued Adopt now cannot take it over"
+	}
 	return out
+}
+
+// stageTrackerForkRehomeRefused reports whether the adoption engine declined
+// the row's current head as a fork PR it cannot push to
+// (stagelabels.Record.ForkRehomeRefused). The head is the row's, else the
+// nudged one, as stageTrackerAdoption reads it.
+func stageTrackerForkRehomeRefused(it StageTrackerItem, rec stagelabels.Record) bool {
+	head := it.Head
+	if head == "" {
+		head = rec.NudgeHead
+	}
+	return rec.ForkRehomeRefused(head)
 }
 
 // stageTrackerAdoptionText is the plain-words pill/tooltip for a 072 row:
@@ -189,6 +215,9 @@ func stageTrackerAdoptionText(author string, a StageTrackerAdoption, now time.Ti
 	}
 	if a.BlockedBy == stagelabels.AdoptBlockedAuthorPerson {
 		return "author-owned — " + who + " remains the owner; human availability is unknown"
+	}
+	if a.QueuedBy == stagelabels.AdoptForcedByPersonTimer {
+		return "Adopting… (queued by this repository's takeover timer; the hive opens its copy on the next stage pass)"
 	}
 	if a.QueuedBy != "" {
 		return "Adopting… (queued by @" + a.QueuedBy + "; the hive opens its copy on the next stage pass)"
@@ -213,6 +242,12 @@ func stageTrackerAdoptionText(author string, a StageTrackerAdoption, now time.Ti
 		text += " — maintainer-owned: automatic adoption is disabled by maintainer_policy=never"
 	case a.BlockedBy == stagelabels.AdoptBlockedOperatorAdmission:
 		text += " — contributor-managed: operator approval recorded for this head; existing review/CI requirements still apply"
+	case a.BlockedBy == stagelabels.AdoptBlockedCoveredByOpenPR:
+		text += " — another open PR (a person's or the hive's) already covers the issue: the hive will not adopt this one"
+	case a.BlockedBy == stagelabels.AdoptBlockedHumanClaim:
+		text += " — an owner or maintainer has claimed the issue: the hive will not adopt this PR unless they release the claim"
+	case a.BlockedBy == stagelabels.AdoptBlockedForkRehomeRefused:
+		text += ": the hive cannot push to this fork's branch, so it will not adopt it; it stays with its author"
 	case a.BlockedBy != "":
 		text += " — adoption blocked: " + a.BlockedBy
 	case a.AutoDue:

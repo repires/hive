@@ -3,11 +3,15 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -174,8 +178,15 @@ func ReferenceRepoDecision(pol ReferenceRepoPolicy, method, path, rawQuery strin
 		m := refItemCommentsPath.FindStringSubmatch(path)
 		n, _ := strconv.Atoi(m[1])
 		return referenceOwnItem, n, ""
+	case method == "POST" && reviewReplyPathRe.MatchString(path),
+		method == "DELETE" && ownCommentDeletePathRe.MatchString(path):
+		// A reply inside a review thread, or retracting the hive's own recent
+		// comment (#19096). The ownership checks (the hive's own PR and its
+		// opening agent, or the hive's own comment inside the retract window)
+		// are the review-thread gate's, which runs right after this one.
+		return referenceAllow, 0, ""
 	}
-	return referenceDeny, 0, referenceRepoRefusal(pol, "only opening an issue or PR, forking it, pushing to the owner's fork and commenting on the hive's own items are ever allowed there — never merge, push to the default branch, label, assign, close or review")
+	return referenceDeny, 0, referenceRepoRefusal(pol, "only opening an issue or PR, forking it, pushing to the owner's fork, commenting on the hive's own items, replying in review threads on the hive's own PRs and retracting the hive's own recent comment are ever allowed there — never merge, push to the default branch, label, assign, close or review")
 }
 
 func referenceRepoRefusal(pol ReferenceRepoPolicy, why string) string {
@@ -305,13 +316,22 @@ func referenceWriteCredential(pol ReferenceRepoPolicy, method, path, rawQuery st
 	return d != referenceNotReference && d != referenceDeny
 }
 
+// referenceRequestHost returns the hostname used to select the REST API.
+func referenceRequestHost(req *http.Request) string {
+	host := req.Host
+	if host == "" && req.URL != nil {
+		host = req.URL.Host
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return canonicalHost(host)
+}
+
 // referenceAPIBase derives the REST base for the forge host a request is bound
 // for: api.github.com for github.com, <host>/api/v3 for GHE.
 func referenceAPIBase(req *http.Request) string {
-	host := canonicalHost(req.Host)
-	if host == "" {
-		host = canonicalHost(req.URL.Host)
-	}
+	host := referenceRequestHost(req)
 	switch host {
 	case "", "github.com", "api.github.com":
 		return "https://api.github.com"
@@ -324,7 +344,11 @@ func referenceAPIBase(req *http.Request) string {
 type referenceLookupFunc func(url, token string) ([]byte, error)
 
 func defaultReferenceLookup(url, token string) ([]byte, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: egressCheckRedirect()}
+	return referenceLookupWithClient(client, url, token)
+}
+
+func referenceLookupWithClient(client *http.Client, url, token string) ([]byte, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -343,17 +367,80 @@ func defaultReferenceLookup(url, token string) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("GitHub answered %d", resp.StatusCode)
+		return nil, newGitHubLookupStatusError(resp, body)
 	}
 	return body, nil
 }
 
+// referenceLookupOrDefault returns the lookup wrapped in the policy-seam
+// guard (#19224): a lookup that panics or outlives referenceLookupTimeout
+// answers an error, which every caller already turns into a refusal. The two
+// errors differ (errReferenceLookupPanicked, errReferenceLookupTimedOut) so
+// the review-thread gate retries only the timeout.
 func (p *GitHubProxy) referenceLookupOrDefault() referenceLookupFunc {
-	if p.referenceLookup != nil {
-		return p.referenceLookup
+	lookup := p.referenceLookup
+	if lookup == nil {
+		lookup = p.defaultReferenceLookup
 	}
-	return defaultReferenceLookup
+	return func(url, token string) ([]byte, error) {
+		type answer struct {
+			body []byte
+			err  error
+		}
+		a, ok := callPolicySeam(p, "reference lookup", referenceLookupTimeout, func() (a answer) {
+			// Recovered here, not in callPolicySeam, so !ok below is only
+			// the deadline.
+			defer func() {
+				if r := recover(); r != nil {
+					p.logPolicyCallbackFailure("reference lookup", fmt.Sprintf("panic: %v", r))
+					a = answer{err: errReferenceLookupPanicked}
+				}
+			}()
+			body, err := lookup(url, token)
+			return answer{body, err}
+		})
+		if !ok {
+			return nil, errReferenceLookupTimedOut
+		}
+		return a.body, a.err
+	}
 }
+
+// defaultReferenceLookup uses the validated host's CA and the same upstream
+// selector as intercepted traffic, without changing trust for other hosts.
+func (p *GitHubProxy) defaultReferenceLookup(rawURL, token string) ([]byte, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || p.gheRootForHost(u.Hostname()) == nil {
+		return defaultReferenceLookup(rawURL, token)
+	}
+	transport := &http.Transport{
+		DialTLSContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			return p.dialUpstreamTLSContext(ctx, addr, host, upstreamDialTimeout, p.gheRootForHost(host))
+		},
+	}
+	defer transport.CloseIdleConnections()
+	redirect := egressCheckRedirect()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && (!strings.EqualFold(req.URL.Scheme, "https") || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
+			return fmt.Errorf("GHE API redirect outside original HTTPS host")
+		}
+		return redirect(req, via)
+	}}
+	return referenceLookupWithClient(client, rawURL, token)
+}
+
+// errReferenceLookupFailed is the error a guarded lookup answers when the
+// lookup itself panicked or timed out; errors.Is matches both of the
+// reference lookup's own errors below against it.
+var (
+	errReferenceLookupFailed   = errors.New("the GitHub lookup failed or timed out")
+	errReferenceLookupTimedOut = fmt.Errorf("%w: timed out", errReferenceLookupFailed)
+	errReferenceLookupPanicked = fmt.Errorf("%w: panicked", errReferenceLookupFailed)
+)
 
 func (p *GitHubProxy) referenceToken(pol ReferenceRepoPolicy) string {
 	if pol.Token == nil {
@@ -434,6 +521,25 @@ const receivePackPeekLimit = 64 * 1024
 // it names, and puts every byte back so the request forwards unchanged. A
 // content-encoded body cannot be read here and is an error (fail closed).
 func peekReceivePackRefs(req *http.Request) ([]string, error) {
+	cmds, err := peekReceivePackCommands(req)
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0, len(cmds))
+	for _, c := range cmds {
+		refs = append(refs, c.ref)
+	}
+	return refs, nil
+}
+
+// receivePackCommand is one "<old> <new> <ref>" update of a push.
+type receivePackCommand struct {
+	old, new, ref string
+}
+
+// peekReceivePackCommands is peekReceivePackRefs with each update's old and
+// new object ids.
+func peekReceivePackCommands(req *http.Request) ([]receivePackCommand, error) {
 	if req.Body == nil {
 		return nil, fmt.Errorf("no body")
 	}
@@ -443,7 +549,7 @@ func peekReceivePackRefs(req *http.Request) ([]string, error) {
 	br := bufio.NewReader(io.LimitReader(req.Body, receivePackPeekLimit))
 	var consumed bytes.Buffer
 	tee := io.TeeReader(br, &consumed)
-	var refs []string
+	var refs []receivePackCommand
 	for {
 		var hdr [4]byte
 		if _, err := io.ReadFull(tee, hdr[:]); err != nil {
@@ -468,10 +574,13 @@ func peekReceivePackRefs(req *http.Request) ([]string, error) {
 			line = line[:i]
 		}
 		fields := strings.Fields(string(line))
+		if len(fields) == 2 && fields[0] == "shallow" && isHexOID(fields[1]) {
+			continue // a shallow clone's push lists its shallow roots first
+		}
 		if len(fields) != 3 {
 			return nil, fmt.Errorf("malformed command %q", line)
 		}
-		refs = append(refs, fields[2])
+		refs = append(refs, receivePackCommand{old: strings.ToLower(fields[0]), new: strings.ToLower(fields[1]), ref: fields[2]})
 	}
 	// Whatever bufio read ahead past the flush belongs to the packfile; it is
 	// also in neither consumed nor req.Body any more, so splice it back too.
@@ -479,6 +588,21 @@ func peekReceivePackRefs(req *http.Request) ([]string, error) {
 	req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(consumed.Bytes()), bytes.NewReader(append([]byte(nil), rest...)), req.Body))
 	return refs, nil
 }
+
+// isHexOID reports whether s is a SHA-1 or SHA-256 object id in hex.
+func isHexOID(s string) bool {
+	if len(s) != sha1HexLen && len(s) != sha256HexLen {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// sha1HexLen and sha256HexLen are the hex lengths of git object ids.
+const (
+	sha1HexLen   = 40
+	sha256HexLen = 64
+)
 
 // referenceWriteAllowedByMode applies the agent's ACMM mode to an opt-in
 // reference write: the per-repo opt-in widens WHERE an agent may write, never

@@ -44,10 +44,12 @@
       if (navItem) navItem.style.display = '';
       const topBtn = document.getElementById('welcome-topbar-btn');
       if (topBtn) topBtn.style.display = '';
+      const helpItem = document.getElementById('welcome-help-menu-item');
+      if (helpItem) helpItem.style.display = '';
       // Kiosk displays (#15594) are unattended: nothing can dismiss a dialog.
       // A pop-out (#15829) is the tracker alone; the welcome tour belongs to the main window.
       if (window.hivePopoutMode && window.hivePopoutMode()) return;
-      if (!_welcomeState.dismissed && !(window.hiveKioskMode && window.hiveKioskMode())) openWelcomeDialog();
+      if (!_welcomeState.dismissed && !(window.hiveKioskMode && window.hiveKioskMode()) && !window.hiveOnboardingGateOpen) openWelcomeDialog();
     }
 
     /** Open the Getting Started guide; stepId (a WELCOME_STEPS id such as

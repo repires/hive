@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,17 @@ func (p *GitHubProxy) proxyHTTP(client net.Conn, upstream net.Conn, agentName st
 // of which host the TLS session was forged for is the CONNECT that opened it.
 // An empty host means GitHub, preserving every existing call site verbatim.
 func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host string, agentName string, mode agent.AgentMode, caps agent.AgentCapabilities) {
+	p.proxyHTTPHostFor(client, upstream, host, agentName, agentName, mode, caps)
+}
+
+// proxyHTTPHostFor is proxyHTTPHost with the person's-PR push guard keyed on
+// guardName (see guardIdentity) rather than agentName. The two differ only
+// for a person's dashboard terminal session, which the proxy cannot name but
+// which is not a lane: guardIdentity maps it to internalCallerName so its
+// pushes keep the behaviour they had before #20837, also when injection
+// (#1861) routes its github.com traffic through this loop. Every other gate
+// stays keyed on agentName.
+func (p *GitHubProxy) proxyHTTPHostFor(client net.Conn, upstream net.Conn, host, agentName, guardName string, mode agent.AgentMode, caps agent.AgentCapabilities) {
 	isLinear := IsLinearHost(host)
 	clientBuf := newBufferedConn(client)
 
@@ -45,14 +58,30 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 			p.logClientRead("proxy client request read timed out", err, "agent", agentName)
 			return
 		}
+		// #19223: a request naming another host, or a path the upstream could
+		// resolve differently from the gates below, is refused before any gate
+		// reads it, and the connection is closed behind it.
+		if reason, refused := relayRequestTargetRefusal(req, host); refused {
+			_ = client.SetReadDeadline(time.Time{})
+			p.recordViolation(agentName, req.Method, reason)
+			_ = client.SetWriteDeadline(time.Now().Add(httpWriteTimeout))
+			_ = writeRelayBadRequest(client, reason)
+			_ = client.SetWriteDeadline(time.Time{})
+			return
+		}
 
 		blocked := false
+		closeAfterBlock := false
 		blockReason := ""
 		// blockCode is the machine-readable reason (#12127) that rides on the
 		// one-line 403 body and the X-Hive-Proxy-Reason header. Each gate that
 		// sets blockReason sets it; a gate that sets neither falls back to a
 		// generic code in ProxyDenialBody.
 		blockCode := ""
+		// blockRetryAfter > 0 turns the block into a retryable 503: the
+		// review-thread gate's own GitHub lookup failed transiently, so
+		// nothing was decided about the write.
+		var blockRetryAfter time.Duration
 
 		// Per-repo pause (#6203) and per-repo agent scope (#6204) are both
 		// checked BEFORE the mode chain, and outside it, for the same two
@@ -73,6 +102,7 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 		// as paused even when the agent is also out of scope for it.
 		blockJSON := false
 		graphQLMutation := false
+		var graphQLBody []byte
 		// A direct write from a lane under write_surface.enforce (#9772) is
 		// refused and audited as agent_write_refused. Checked after pause and
 		// scope so their more specific reasons win when both apply.
@@ -113,8 +143,19 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 				blockReason = reason
 				blockCode = DenyReasonRepoAutoMergeOff
 				blockJSON = true
+			} else if v := p.reviewThreadGate(req, agentName); !isLinear && v.refused {
+				// Review-thread replies, PR review comments and comment deletes
+				// (#19096): allowed only on the hive's own PR for the agent that
+				// opened it, or for the hive's own recent comment.
+				blocked = true
+				blockReason = v.reason
+				blockCode = DenyReasonReviewThread
+				if v.retryAfter > 0 {
+					blockCode = DenyReasonReviewThreadRetry
+					blockRetryAfter = v.retryAfter
+				}
 			} else if !isLinear {
-				if reason, kind, refused := WriteSurfaceEnforceRefusal(p.writeSurfaceEnforcedFunc(), agentName, req.Method, req.URL.Path, req.URL.RawQuery); refused {
+				if reason, kind, refused := p.writeSurfaceEnforceRefusal(agentName, req.Method, req.URL.Path, req.URL.RawQuery); refused {
 					blocked = true
 					blockReason = reason
 					blockCode = DenyReasonWriteSurfaceEnforced
@@ -155,13 +196,25 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 				p.logTimeout("proxy GraphQL request body read timed out", readErr, "agent", agentName, "path", req.URL.Path)
 				return
 			}
-			if reason, refused := p.graphQLAutoMergeRefusal(body); agentName != internalCallerName && refused {
+			graphQLBody = body
+			if reason := graphQLBodyAmbiguity(req, body); agentName != internalCallerName && reason != "" {
+				// GitHub and this proxy must read the same document: a
+				// case-variant or duplicate key, or stringified variables,
+				// would let every GraphQL gate judge a different one.
+				blocked = true
+				blockReason = reason
+				blockCode = DenyReasonGraphQL
+			} else if reason, refused := p.graphQLAgentRepoScopeRefusal(agentName, body); agentName != internalCallerName && refused {
+				blocked = true
+				blockReason = reason
+				blockCode = DenyReasonAgentRepoScope
+			} else if reason, refused := p.graphQLAutoMergeRefusal(body); agentName != internalCallerName && refused {
 				blocked = true
 				blockReason = reason
 				blockCode = DenyReasonRepoAutoMergeOff
 				blockJSON = true
 			} else if agentName != internalCallerName {
-				if reason, refused := WriteSurfaceGraphQLRefusal(p.writeSurfaceEnforcedFunc(), agentName, body); refused {
+				if reason, refused := p.writeSurfaceGraphQLRefusal(agentName, body); refused {
 					blocked = true
 					blockReason = reason
 					blockCode = DenyReasonWriteSurfaceEnforced
@@ -178,6 +231,15 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 				} else {
 					blockReason = "graphql"
 					blockCode = DenyReasonGraphQL
+				}
+			}
+			if !blocked && agentName != internalCallerName && IsGitHubHost(host) {
+				// Lane label writes of merge-method/* and GraphQL ref writes
+				// onto a person's PR branch (#19545).
+				if reason := p.laneGraphQLRefusal(req, agentName, body); reason != "" {
+					blocked = true
+					blockReason = reason
+					blockCode = laneWriteDenyCode(reason)
 				}
 			}
 			req.Body = io.NopCloser(strings.NewReader(string(body)))
@@ -239,12 +301,39 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 				}
 			}
 		}
-		if reason, deny, ok := p.inspectCanaryEgress(agentName, req); ok {
+		if !blocked && IsGitHubHost(host) && agentName != internalCallerName {
+			// Apply the push broker's sign-off rules to in-pod pushes (#19297).
+			// GitHub hosts only: Forgejo pushes are intercepted too, but their
+			// lane identities (the forge user's noreply address) are not
+			// modelled here, so they are left to the forge relay's checks.
+			if reason, refused, closeConn := pushSignoffRefusal(req, agentName, p.pushAppBotIdentity()); refused {
+				closeAfterBlock = closeConn
+				blocked = true
+				blockReason = reason
+				blockCode = DenyReasonPushSignoff
+			} else if reason := p.personPRPushRefusal(req, guardName); reason != "" {
+				// A lane push onto a person's PR branch would land the lane's
+				// work under that person on squash (#19545). Keyed on the
+				// pushing lane and every ref it updates, not on the pack.
+				blocked = true
+				blockReason = reason
+				blockCode = DenyReasonPushPersonPR
+			} else if reason, refused, closeConn := p.laneRESTWriteRefusal(req, agentName); refused {
+				// The merge-method exemption is not self-grantable, and a
+				// REST ref delete is held to the same rule as a push (#19545).
+				closeAfterBlock = closeConn
+				blocked = true
+				blockReason = reason
+				blockCode = laneWriteDenyCode(reason)
+			}
+		}
+		if reason, code, deny, ok := p.inspectGitHubWriteEgress(agentName, req); ok {
 			if deny {
 				blocked = true
-				if blockReason == "" {
+				if blockReason == "" || blockRetryAfter > 0 {
 					blockReason = reason
-					blockCode = DenyReasonCanaryEgress
+					blockCode = code
+					blockRetryAfter = 0
 				}
 			}
 		}
@@ -272,7 +361,19 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 			if blockReason != "" {
 				detail = blockReason
 			}
-			p.recordViolation(agentName, req.Method, detail)
+			if blockRetryAfter > 0 {
+				// Not a violation: the agent retries. The draft is still
+				// handed on, marked transient, in case the retry never lands.
+				// INFO, not WARN: a handled condition, kept below the
+				// fleet-report feed so retries do not file an issue.
+				p.logger.Info("review-thread lookup failed transiently; agent told to retry", "agent", agentName, "method", req.Method, "path", req.URL.Path, "retry_after", blockRetryAfter)
+				p.noteReviewDraft(req, agentName, reviewThreadTransientReason(blockRetryAfter, time.Now()), true)
+			} else {
+				p.recordViolation(agentName, req.Method, detail)
+				if agentName != internalCallerName && !isLinear {
+					p.noteRefusedReviewReply(req, agentName, detail)
+				}
+			}
 			if writeSurfaceKind != "" {
 				p.auditWriteRefused(agentName, writeSurfaceKind, req.Method, repoScopePath(req))
 			}
@@ -301,12 +402,21 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 			resp.Header.Set("Content-Type", contentType)
 			resp.Header.Set("X-Hive-Proxy-Blocked", "true")
 			resp.Header.Set(ProxyDenialHeader, blockCode)
+			if blockRetryAfter > 0 {
+				resp.StatusCode = http.StatusServiceUnavailable
+				now := time.Now()
+				resp.Header.Set("Retry-After", strconv.Itoa(retryAfterSeconds(now, now.Add(blockRetryAfter))))
+			}
+			resp.Close = closeAfterBlock
 			_ = client.SetWriteDeadline(time.Now().Add(httpWriteTimeout))
 			writeErr := resp.Write(client)
 			_ = client.SetWriteDeadline(time.Time{})
 			if writeErr != nil {
 				p.logTimeout("proxy blocked response write timed out", writeErr, "agent", agentName)
 				return
+			}
+			if closeAfterBlock {
+				return // unread upload bytes remain; do not parse them as a request
 			}
 
 			if req.Body != nil {
@@ -331,6 +441,13 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 			}
 		}
 
+		// Advisory attribution can use a caller-supplied name, so it
+		// cannot exempt a request from header filtering.
+		filterAgentHeaders := agentName != internalCallerName || p.proxyAdvisoryOK
+		if filterAgentHeaders {
+			stripRelayRequestHeaders(req)
+		}
+
 		// #1861: with injection enabled, the upstream credential is decided
 		// HERE — after the ACMM/repo/canary gates, immediately before either
 		// forwarding branch — so every byte that reaches GitHub has passed
@@ -353,10 +470,37 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 		if isLinear && agentName != internalCallerName {
 			p.injectLinearCredential(req, agentName, mode)
 		}
+		// #19103: an allowed agent write's text fields get the same dash
+		// rewrite hive's own writes get, after every gate has read the body
+		// as the agent sent it. Git smart-HTTP traffic is never touched.
+		if err := p.sanitizeAgentWriteProse(req, agentName, isLinear); err != nil {
+			_ = client.SetReadDeadline(time.Time{})
+			if errors.Is(err, errSlashCommandUncheckable) {
+				// #20584: fail closed. An issue, PR or GraphQL write whose
+				// body cannot be checked for bot commands is refused, never
+				// forwarded, and the connection closed (the body may be
+				// partly unread).
+				if p.logger != nil {
+					p.logger.Warn("proxy: refused agent write whose body cannot be checked for bot slash commands",
+						"agent", agentName, "method", req.Method, "path", req.URL.Path, "reason", err.Error())
+				}
+				_ = client.SetWriteDeadline(time.Now().Add(httpWriteTimeout))
+				_ = slashCommandRefusalResponse(err).Write(client)
+				_ = client.SetWriteDeadline(time.Time{})
+				return
+			}
+			p.logTimeout("proxy prose-filter body read timed out", err, "agent", agentName, "path", req.URL.Path)
+			return
+		}
 		// Git smart HTTP uses chunked streaming that http.ReadResponse
 		// can't handle reliably. After the ACMM check passes, forward
 		// the request and switch to raw bidirectional streaming.
 		if isGitPath(req.URL.Path) {
+			// The relay below goes raw, so nothing after this request on the
+			// connection would be read by the gates. Close it after this
+			// exchange whatever the injection setting (#20637); with
+			// injection on, rewriteGitHubAuth already did.
+			req.Close = true
 			_ = upstream.SetWriteDeadline(time.Now().Add(httpWriteTimeout))
 			if err := req.Write(upstream); err != nil {
 				_ = upstream.SetWriteDeadline(time.Time{})
@@ -415,6 +559,19 @@ func (p *GitHubProxy) proxyHTTPHost(client net.Conn, upstream net.Conn, host str
 		// longer than responseBodyStallTimeout errors out and lets the
 		// handler's deferred Closes reclaim the sockets.
 		resp.Body = &stallBoundedBody{body: resp.Body, conn: upstream, idle: p.bodyStallTimeoutDuration()}
+		if graphQLBody != nil && resp.StatusCode == http.StatusOK {
+			resp.Body = &graphQLRepoCapture{
+				ReadCloser: resp.Body,
+				length:     resp.ContentLength,
+				observe: func(body []byte) {
+					p.observeGraphQLRepoResponse(agentName, graphQLBody, body, resp.Header.Get("Content-Encoding"))
+				},
+			}
+		}
+
+		if filterAgentHeaders {
+			stripRelayResponseHeaders(resp)
+		}
 
 		// Rolling per-Write deadline (see stallBoundedWriter): a response that
 		// keeps flowing is never cut for being long, while a client that stops

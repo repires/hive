@@ -23,6 +23,10 @@ func TestReviewModelsDefaultsAndValidation(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("Validate accepted an invalid review_models fallback")
 	}
+	cfg.Agents["reviewer"] = AgentConfig{Backend: "copilot", ReviewModels: ReviewModelsConfig{Pool: []ReviewModelPoolEntry{{Backend: "copilot", Model: "m", Effort: "hgih"}}}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted an invalid review_models.pool effort")
+	}
 }
 
 func TestReviewModelsSelect(t *testing.T) {
@@ -68,6 +72,28 @@ func TestReviewModelsSelect(t *testing.T) {
 			t.Fatalf("selection = %+v", got)
 		}
 	})
+	t.Run("exclude author family treats CLI aliases as their real family", func(t *testing.T) {
+		mixed := []ReviewModelPoolEntry{
+			{Backend: "gemini", Model: "gemini-2.5-flash"},
+			{Backend: "claude", Model: "claude-opus-5-5"},
+			{Backend: "codex", Model: "gpt-6.1-sol"},
+		}
+		cfg := ReviewModelsConfig{Pool: mixed, ExcludeAuthorFamily: true}
+		if got := SelectReviewModel(cfg, "flash", "claude", "pinned"); got.Model != "claude-opus-5-5" || got.Fallback {
+			t.Fatalf("flash author must skip the gemini reviewer: %+v", got)
+		}
+		if got := SelectReviewModel(cfg, "pro", "claude", "pinned"); got.Model != "claude-opus-5-5" || got.Fallback {
+			t.Fatalf("pro author must skip the gemini reviewer: %+v", got)
+		}
+		claudeFirst := ReviewModelsConfig{Pool: []ReviewModelPoolEntry{mixed[1], mixed[2]}, ExcludeAuthorFamily: true}
+		if got := SelectReviewModel(claudeFirst, "opus", "claude", "pinned"); got.Model != "gpt-6.1-sol" || got.Fallback {
+			t.Fatalf("opus author must skip the claude reviewer: %+v", got)
+		}
+		// auto is unchanged: its family is unknown, so nothing is excluded.
+		if got := SelectReviewModel(cfg, "auto", "claude", "pinned"); got.Model != "gemini-2.5-flash" || got.Fallback {
+			t.Fatalf("auto author selection changed: %+v", got)
+		}
+	})
 	t.Run("WithPool keeps exclusions and fallback", func(t *testing.T) {
 		base := ReviewModelsConfig{Pool: pool, ExcludeAuthorFamily: true, Fallback: ReviewModelsFallbackSkip}
 		got := SelectReviewModel(base.WithPool([]ReviewModelPoolEntry{{Backend: "copilot", Model: "claude-opus-4-6"}}), "claude-fable-5.1", "copilot", "pinned")
@@ -103,5 +129,65 @@ func TestReviewPerspectiveModelsValidation(t *testing.T) {
 		if err := base(entries).Validate(); err == nil {
 			t.Fatalf("%s: Validate accepted invalid perspective_models", name)
 		}
+	}
+}
+
+func TestReviewFinalReviewValidation(t *testing.T) {
+	base := func(f FinalReviewConfig) *Config {
+		return &Config{
+			Project: ProjectConfig{Org: "o"},
+			GitHub:  GitHubConfig{Token: "x"},
+			AgentRuntimeConfig: AgentRuntimeConfig{
+				Agents: map[string]AgentConfig{"reviewer": {Backend: "copilot"}},
+			},
+			Review: ReviewConfig{FinalReview: f},
+		}
+	}
+	for name, f := range map[string]FinalReviewConfig{
+		"no pin":            {Enabled: true},
+		"pin with effort":   {Enabled: true, Backend: "copilot", Model: "gpt-6.2-astra", Effort: "high"},
+		"codex xhigh":       {Enabled: true, Backend: "codex", Model: "gpt-6.2-astra", Effort: "xhigh"},
+		"off ignores rest!": {Backend: "definitely-not-real", Effort: "loud"},
+	} {
+		if err := base(f).Validate(); err != nil {
+			t.Fatalf("%s: valid final_review rejected: %v", name, err)
+		}
+	}
+	for name, f := range map[string]FinalReviewConfig{
+		"effort without model":     {Enabled: true, Effort: "high"},
+		"model without backend":    {Enabled: true, Model: "m"},
+		"unknown backend":          {Enabled: true, Backend: "definitely-not-real", Model: "m"},
+		"effort off the ladder":    {Enabled: true, Backend: "copilot", Model: "m", Effort: "loud"},
+		"effort backend refuses":   {Enabled: true, Backend: "agy", Model: "m", Effort: "xhigh"},
+		"perspective cap set, too": {Enabled: true},
+	} {
+		cfg := base(f)
+		if name == "perspective cap set, too" {
+			cfg.Review.MaxPerspectivesPerPR = 2
+			if err := cfg.FinalReviewEnableError(); err == nil {
+				t.Fatalf("%s: FinalReviewEnableError allowed the toggle", name)
+			}
+		}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("%s: Validate accepted invalid final_review", name)
+		}
+	}
+}
+
+func TestEffectivePerspectiveModelsAppliesFinalReviewPin(t *testing.T) {
+	r := ReviewConfig{PerspectiveModels: map[string]ReviewModelPoolEntry{
+		"security":             {Backend: "copilot", Model: "gpt-6-astra"},
+		FinalReviewPerspective: {Backend: "copilot", Model: "cheap"},
+	}}
+	if got := r.EffectivePerspectiveModels()[FinalReviewPerspective]; got.Model != "cheap" {
+		t.Fatalf("final_review off changed the pin: %+v", got)
+	}
+	r.FinalReview = FinalReviewConfig{Enabled: true, Backend: "copilot", Model: "gpt-6.2-astra", Effort: "high"}
+	got := r.EffectivePerspectiveModels()
+	if f := got[FinalReviewPerspective]; f.Model != "gpt-6.2-astra" || f.Effort != "high" || got["security"].Model != "gpt-6-astra" {
+		t.Fatalf("effective models = %+v", got)
+	}
+	if r.PerspectiveModels[FinalReviewPerspective].Model != "cheap" {
+		t.Fatal("EffectivePerspectiveModels modified the configured map")
 	}
 }

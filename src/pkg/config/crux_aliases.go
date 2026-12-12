@@ -3,64 +3,69 @@ package config
 import cruxconfig "github.com/hivecommons/hive/crux/config"
 
 type (
-	AgentBobConfig             = cruxconfig.AgentBobConfig
-	AgentConfig                = cruxconfig.AgentConfig
-	AgentRuntimeConfig         = cruxconfig.AgentRuntimeConfig
-	SessionRecycleConfig       = cruxconfig.SessionRecycleConfig
-	CLIMemoryConfig            = cruxconfig.CLIMemoryConfig
-	AgentRuntimeGovernorConfig = cruxconfig.AgentRuntimeGovernorConfig
-	AgentSandboxConfig         = cruxconfig.AgentSandboxConfig
-	AgentSandboxOverride       = cruxconfig.AgentSandboxOverride
-	BackendsConfig             = cruxconfig.BackendsConfig
-	BobConfig                  = cruxconfig.BobConfig
-	ChannelConfig              = cruxconfig.ChannelConfig
-	ConnectionAuth             = cruxconfig.ConnectionAuth
-	ConnectionConfig           = cruxconfig.ConnectionConfig
-	DefinitionSourceConfig     = cruxconfig.DefinitionSourceConfig
-	GatewayConfig              = cruxconfig.GatewayConfig
-	GatewayModelPrice          = cruxconfig.GatewayModelPrice
-	GatewayPrices              = cruxconfig.GatewayPrices
-	InferenceAuthConfig        = cruxconfig.InferenceAuthConfig
-	KickLimitsConfig           = cruxconfig.KickLimitsConfig
-	LiteLLMConfig              = cruxconfig.LiteLLMConfig
-	LiteLLMRouteSource         = cruxconfig.LiteLLMRouteSource
-	PRFollowUpConfig           = cruxconfig.PRFollowUpConfig
-	PromptSourceConfig         = cruxconfig.PromptSourceConfig
-	ProviderBudgetConfig       = cruxconfig.ProviderBudgetConfig
-	ProviderRotationConfig     = cruxconfig.ProviderRotationConfig
-	ProviderStatusConfig       = cruxconfig.ProviderStatusConfig
-	ProvidersConfig            = cruxconfig.ProvidersConfig
-	ReentrantTurnConfig        = cruxconfig.ReentrantTurnConfig
-	RepeatFailureConfig        = cruxconfig.RepeatFailureConfig
-	ReviewHead                 = cruxconfig.ReviewHead
-	ReviewModelPoolEntry       = cruxconfig.ReviewModelPoolEntry
-	ReviewModelsConfig         = cruxconfig.ReviewModelsConfig
-	RotationConfig             = cruxconfig.RotationConfig
-	SandboxJobConfig           = cruxconfig.SandboxJobConfig
-	SandboxGitHubReadProxy     = cruxconfig.SandboxGitHubReadProxy
-	SandboxPublishConfig       = cruxconfig.SandboxPublishConfig
-	SandboxJobResources        = cruxconfig.SandboxJobResources
-	SandboxJobToleration       = cruxconfig.SandboxJobToleration
-	SandboxJobVolume           = cruxconfig.SandboxJobVolume
-	SandboxOpenShellConfig     = cruxconfig.SandboxOpenShellConfig
-	SandboxSubstrateConfig     = cruxconfig.SandboxSubstrateConfig
-	StatsDisplayEntry          = cruxconfig.StatsDisplayEntry
-	ToolApprovalConfig         = cruxconfig.ToolApprovalConfig
-	ToolApprovalRule           = cruxconfig.ToolApprovalRule
-	ToolRule                   = cruxconfig.ToolRule
-	ToolsConfig                = cruxconfig.ToolsConfig
-	TrajectoryConfig           = cruxconfig.TrajectoryConfig
-	TurnConfig                 = cruxconfig.TurnConfig
-	VarDef                     = cruxconfig.VarDef
-	WatchdogConfig             = cruxconfig.WatchdogConfig
-	WatchdogLivenessConfig     = cruxconfig.WatchdogLivenessConfig
-	WatchdogReadinessConfig    = cruxconfig.WatchdogReadinessConfig
-	WatchdogRestartConfig      = cruxconfig.WatchdogRestartConfig
+	AgentBobConfig               = cruxconfig.AgentBobConfig
+	AgentConfig                  = cruxconfig.AgentConfig
+	AgentRuntimeConfig           = cruxconfig.AgentRuntimeConfig
+	SessionRecycleConfig         = cruxconfig.SessionRecycleConfig
+	SkillsConfig                 = cruxconfig.SkillsConfig
+	CLIMemoryConfig              = cruxconfig.CLIMemoryConfig
+	AgentRuntimeGovernorConfig   = cruxconfig.AgentRuntimeGovernorConfig
+	AgentSandboxConfig           = cruxconfig.AgentSandboxConfig
+	AgentSandboxOverride         = cruxconfig.AgentSandboxOverride
+	BackendsConfig               = cruxconfig.BackendsConfig
+	BobConfig                    = cruxconfig.BobConfig
+	ChannelConfig                = cruxconfig.ChannelConfig
+	ConnectionAuth               = cruxconfig.ConnectionAuth
+	ConnectionConfig             = cruxconfig.ConnectionConfig
+	DefinitionSourceConfig       = cruxconfig.DefinitionSourceConfig
+	GatewayConfig                = cruxconfig.GatewayConfig
+	GatewayModelPrice            = cruxconfig.GatewayModelPrice
+	GatewayPrices                = cruxconfig.GatewayPrices
+	InferenceAuthConfig          = cruxconfig.InferenceAuthConfig
+	KickLimitsConfig             = cruxconfig.KickLimitsConfig
+	LiteLLMConfig                = cruxconfig.LiteLLMConfig
+	LiteLLMRouteSource           = cruxconfig.LiteLLMRouteSource
+	PRFollowUpConfig             = cruxconfig.PRFollowUpConfig
+	PromptSourceConfig           = cruxconfig.PromptSourceConfig
+	ProviderBudgetConfig         = cruxconfig.ProviderBudgetConfig
+	ProviderRotationConfig       = cruxconfig.ProviderRotationConfig
+	ProviderStatusConfig         = cruxconfig.ProviderStatusConfig
+	ProvidersConfig              = cruxconfig.ProvidersConfig
+	ReentrantTurnConfig          = cruxconfig.ReentrantTurnConfig
+	RepeatFailureConfig          = cruxconfig.RepeatFailureConfig
+	ReviewHead                   = cruxconfig.ReviewHead
+	ReviewModelPoolEntry         = cruxconfig.ReviewModelPoolEntry
+	ReviewModelsConfig           = cruxconfig.ReviewModelsConfig
+	RotationConfig               = cruxconfig.RotationConfig
+	RotationFallbackTarget       = cruxconfig.RotationFallbackTarget
+	SandboxJobConfig             = cruxconfig.SandboxJobConfig
+	SandboxGitHubReadProxy       = cruxconfig.SandboxGitHubReadProxy
+	SandboxInferenceProxy        = cruxconfig.SandboxInferenceProxy
+	SandboxPublishConfig         = cruxconfig.SandboxPublishConfig
+	SandboxJobResources          = cruxconfig.SandboxJobResources
+	SandboxJobToleration         = cruxconfig.SandboxJobToleration
+	SandboxJobVolume             = cruxconfig.SandboxJobVolume
+	SandboxOpenShellConfig       = cruxconfig.SandboxOpenShellConfig
+	SandboxSubstrateConfig       = cruxconfig.SandboxSubstrateConfig
+	SandboxSubstrateBrokerConfig = cruxconfig.SandboxSubstrateBrokerConfig
+	StatsDisplayEntry            = cruxconfig.StatsDisplayEntry
+	ToolApprovalConfig           = cruxconfig.ToolApprovalConfig
+	ToolApprovalRule             = cruxconfig.ToolApprovalRule
+	ToolRule                     = cruxconfig.ToolRule
+	ToolsConfig                  = cruxconfig.ToolsConfig
+	TrajectoryConfig             = cruxconfig.TrajectoryConfig
+	TurnConfig                   = cruxconfig.TurnConfig
+	VarDef                       = cruxconfig.VarDef
+	WatchdogConfig               = cruxconfig.WatchdogConfig
+	WatchdogLivenessConfig       = cruxconfig.WatchdogLivenessConfig
+	WatchdogReadinessConfig      = cruxconfig.WatchdogReadinessConfig
+	WatchdogRestartConfig        = cruxconfig.WatchdogRestartConfig
 )
 
 type (
 	SandboxJobAffinity                = cruxconfig.SandboxJobAffinity
 	SandboxPreflightConfig            = cruxconfig.SandboxPreflightConfig
+	SandboxSetupConfig                = cruxconfig.SandboxSetupConfig
 	SandboxJobNodeAffinity            = cruxconfig.SandboxJobNodeAffinity
 	SandboxJobNodeSelector            = cruxconfig.SandboxJobNodeSelector
 	SandboxJobNodeSelectorTerm        = cruxconfig.SandboxJobNodeSelectorTerm
@@ -186,6 +191,7 @@ var (
 
 var (
 	APIKeySHA256              = cruxconfig.APIKeySHA256
+	CanonicalizeClaudeModel   = cruxconfig.CanonicalizeClaudeModel
 	CopiedSandboxBlock        = cruxconfig.CopiedSandboxBlock
 	AllowSecretFileRoot       = cruxconfig.AllowSecretFileRoot
 	DropDanglingModelFlag     = cruxconfig.DropDanglingModelFlag
@@ -193,6 +199,7 @@ var (
 	IsInferenceBackend        = cruxconfig.IsInferenceBackend
 	LiteLLMChatCompletionsURL = cruxconfig.LiteLLMChatCompletionsURL
 	LocalLiteLLMProxyURL      = cruxconfig.LocalLiteLLMProxyURL
+	OpenAIURL                 = cruxconfig.OpenAIURL
 	ModelArgs                 = cruxconfig.ModelArgs
 	ModelFlag                 = cruxconfig.ModelFlag
 	NormalizeKickLogSource    = cruxconfig.NormalizeKickLogSource
@@ -208,6 +215,24 @@ var (
 	ValidEffort               = cruxconfig.ValidEffort
 	ValidateReasoningEffort   = cruxconfig.ValidateReasoningEffort
 	WildcardMatch             = cruxconfig.WildcardMatch
+)
+
+// Model-scoped reasoning effort for litellm agents (hivecommons/hive#21416).
+var (
+	HasModelReasoningEffort        = cruxconfig.HasModelReasoningEffort
+	ValidateModelReasoningEffort   = cruxconfig.ValidateModelReasoningEffort
+	LiteLLMDefaultReasoningEfforts = cruxconfig.LiteLLMDefaultReasoningEfforts
+)
+
+// Copilot per-model reasoning effort (hivecommons/hive#23087).
+const (
+	CopilotBackend   = cruxconfig.CopilotBackend
+	CopilotAutoModel = cruxconfig.CopilotAutoModel
+)
+
+var (
+	CopilotReasoningEffortLevels = cruxconfig.CopilotReasoningEffortLevels
+	CopilotLaunchEffort          = cruxconfig.CopilotLaunchEffort
 )
 
 // origin_labels.go (moved to the leaf with pkg/proxy's migration).
@@ -272,3 +297,36 @@ const (
 var NormalizeStandbyTier = cruxconfig.NormalizeStandbyTier
 
 var DefaultRepeatFailureExclude = cruxconfig.DefaultRepeatFailureExclude
+
+// CanonicalizeModelForBackend is the one mapping between the Claude CLI and
+// Copilot CLI spellings of the same Claude model (see crux/config).
+var CanonicalizeModelForBackend = cruxconfig.CanonicalizeModelForBackend
+
+// Sandbox preflight and Job scheduling bounds the dashboard's Settings
+// controls validate against (hivecommons/hive#19553).
+const (
+	MaxSandboxPreflightCommands          = cruxconfig.MaxSandboxPreflightCommands
+	DefaultSandboxPreflightTimeoutS      = cruxconfig.DefaultSandboxPreflightTimeoutS
+	DefaultSandboxPreflightTotalTimeoutS = cruxconfig.DefaultSandboxPreflightTotalTimeoutS
+	DefaultSandboxScheduleTimeoutS       = cruxconfig.DefaultSandboxScheduleTimeoutS
+	// Sandbox setup step bounds (hivecommons/hive#19574).
+	MaxSandboxSetupCommands          = cruxconfig.MaxSandboxSetupCommands
+	DefaultSandboxSetupTimeoutS      = cruxconfig.DefaultSandboxSetupTimeoutS
+	DefaultSandboxSetupTotalTimeoutS = cruxconfig.DefaultSandboxSetupTotalTimeoutS
+)
+
+var (
+	ValidateSandboxPreflight = cruxconfig.ValidateSandboxPreflight
+	ValidateSandboxSetup     = cruxconfig.ValidateSandboxSetup
+	ValidateSandboxTimeoutS  = cruxconfig.ValidateSandboxTimeoutS
+	// Sandbox Job pod label/annotation validation the dashboard's Settings
+	// controls share with config load (hivecommons/hive#20155).
+	ValidateSandboxJobMetadata = cruxconfig.ValidateSandboxJobMetadata
+)
+
+// Reserved sandbox Job pod metadata keys (see crux/config).
+const (
+	SandboxPodJobNameLabel        = cruxconfig.SandboxPodJobNameLabel
+	SandboxPodManagedByLabel      = cruxconfig.SandboxPodManagedByLabel
+	SandboxPodReservedLabelPrefix = cruxconfig.SandboxPodReservedLabelPrefix
+)

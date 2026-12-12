@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"github.com/hivecommons/hive/crux/agentmode"
 	"os"
 	"path/filepath"
 	"strings"
@@ -311,7 +312,14 @@ func TestConnectionMCPFlags_NonClaude(t *testing.T) {
 
 func TestNormalizeModelName(t *testing.T) {
 	cases := []struct{ model, backend, want string }{
-		{"opus", "claude", "opus"},                // claude passes through
+		{"opus", "claude", "opus"}, // claude passes through
+		{"claude-sonnet-5-5", "claude", "claude-sonnet-5-5"},
+		// A copilot-spelled id carried over by a backend switch is launched
+		// in the Claude CLI's dashed spelling instead of failing every kick.
+		{"claude-sonnet-5.5", "claude", "claude-sonnet-5-5"},
+		// And the other way: the Claude CLI spelling on copilot launches as
+		// the Copilot spelling, even for an id the alias list does not know.
+		{"claude-haiku-5-5", "copilot", "claude-haiku-5.5"},
 		{"deepseek-14", "litellm", "deepseek-14"}, // inference passes through
 		// copilot no longer takes the blind digit-suffix dot-rewrite (#4262):
 		// ids are canonicalized against the CLI-accepted list and UNKNOWN ids
@@ -325,6 +333,11 @@ func TestNormalizeModelName(t *testing.T) {
 		{"gpt-4o-preview", "copilot", "gpt-4o-preview"},   // non-digit suffix unchanged
 		{"nohyphen", "copilot", "nohyphen"},               // no hyphen
 		{"trailing-", "copilot", "trailing-"},             // trailing hyphen
+		// Gemini CLI aliases go to `gemini --model` verbatim: no dot rewrite.
+		{"auto", "gemini", "auto"},
+		{"pro", "gemini", "pro"},
+		{"flash", "gemini", "flash"},
+		{"flash-lite", "gemini", "flash-lite"},
 	}
 	for _, c := range cases {
 		if got := normalizeModelNameForBackend(c.model, c.backend, IsInferenceBackend(c.backend)); got != c.want {
@@ -588,7 +601,7 @@ func TestSeedClaudeProjectTrustMergesExistingProject(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestAgentModeTokenTier(t *testing.T) {
-	cases := map[AgentMode]string{
+	cases := map[AgentMode]agentmode.TokenTier{
 		ModeAdvisory:       "advisor",
 		ModeIssuesOnly:     "newcomer",
 		ModeIssuesAndPRs:   "contributor",

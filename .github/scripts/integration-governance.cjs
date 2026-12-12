@@ -9,7 +9,7 @@ const MAX_COMMITS = 1000;
 const MAX_AUTHOR_BATCH = 50;
 // This literal is inside the enrolled .github closure. A caller-supplied
 // preparedBy.sourceSHA must never choose a new executable verifier tree.
-const TRUSTED_SCRIPTS_TREE = '337c51a3c0d26870b823801711580d5445982171';
+const TRUSTED_SCRIPTS_TREE = '8a17d6f47a429ba99a234bfe38cbc098af8e971c';
 const SOURCE = 'https://github.com/kubernetes-sigs/kubebuilder-release-tools/tree/012269a88fa4c034a0acf1ba84c26b195c0dbab4';
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
 const git = (args, cwd = process.cwd()) =>
@@ -47,9 +47,10 @@ async function snapshot(github, subject) {
 // Readonly adaptation of verify/type.go, verify/issue.go and notes/common/prefix.go
 // at SOURCE (SPDX-License-Identifier: Apache-2.0, Copyright 2020 The Kubernetes Authors).
 // https://www.apache.org/licenses/LICENSE-2.0 . The same two verdicts back
-// the required `PR Type` / `PR Issue` checks that pr-verifier.yml posts
-// (.github/scripts/pr-verifier.cjs, #18764) and the integration `contents`
-// policy below, where unavailable validation never becomes success.
+// the integration `contents` policy below, where unavailable validation never
+// becomes success, and they are the reference the hive's Go port of the
+// required `PR Type` / `PR Issue` statuses replays (src/pkg/prgate, shared
+// golden corpus; pr-verifier.yml was retired in #19040).
 // [type, String(), shortcodes and emoji in the order PRTypeFromTitle tries them]
 const PR_TYPES = [
   ['feature', ':sparkles:', '✨'], ['bugfix', ':bug:', '🐛'], ['docs', ':book:', '📖'],
@@ -174,7 +175,7 @@ async function verify(kind, subject, members, github) {
   if (kind === 'dco') {
     run('check-dco-trailers.sh', [String(count), range], root, {
       DCO_SKIP_BOT_AUTHORS: 'false', DCO_WAIVED_COMMITS: '', DCO_ALLOWLIST_EMAILS: '',
-      DCO_AUTHOR_LOGIN_MAP: '', DCO_SAME_PERSON_EVIDENCE_REFS: '',
+      DCO_AUTHOR_LOGIN_MAP: '', DCO_SAME_PERSON_EVIDENCE_REFS: '', DCO_PR_EVIDENCE: 'false',
       DCO_GITHUB_REPOSITORY: subject.repo,
     });
     for (const prefix of subject.prefixes) {

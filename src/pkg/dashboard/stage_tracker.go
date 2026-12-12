@@ -13,6 +13,7 @@ import (
 	forgequeue "github.com/hivecommons/hive/pkg/forgestate"
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/stageengine"
+	stageengineprstage "github.com/hivecommons/hive/pkg/stageengine/prstage"
 	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
@@ -103,6 +104,11 @@ type StageTrackerResponse struct {
 	// SPA tell a close from a merge when a row vanishes between two polls
 	// and say so instead of staying silent (hivecommons/hive#15808).
 	RecentlyClosed []StageTrackerClosed `json:"recently_closed,omitempty"`
+	// People is the per-person clanker counts block keyed by lower-case
+	// login (stage_tracker_people.go): the Activity monitor's hover
+	// popover on a person and its group-by-contributor headers read it
+	// (hivecommons/hive#22383).
+	People map[string]StageTrackerPerson `json:"people,omitempty"`
 	// MergedHoldMS is dashboard.stage_tracker.merged_hold_s in
 	// milliseconds: how long the SPA may keep a vanished row at "Merging ·
 	// merge landed" while it waits for the merged fact.
@@ -351,13 +357,29 @@ type StageTrackerItem struct {
 	Title         string                        `json:"title"`
 	URL           string                        `json:"url,omitempty"`
 	Author        string                        `json:"author,omitempty"`
+	// Abandoned is the idle clock's reason for a contributor PR flagged
+	// abandoned (governor.labels.stage.abandon_after): "abandoned 9d:
+	// check-failing:unit", with " (trusted contributor timer)" when
+	// abandon_after_trusted ran. Reason keeps the recorded park reason; the
+	// caption leads with this instead.
+	Abandoned string `json:"abandoned,omitempty"`
 	// Head is the PR head SHA the lane last evaluated ("" for issues), so
 	// a "waiting for a verdict" caption can name the revision it waits on.
-	Head           string                `json:"head,omitempty"`
-	BaseRef        string                `json:"base_ref,omitempty"`
-	ClaimReference bool                  `json:"claim_reference,omitempty"`
-	IsTracker      bool                  `json:"is_tracker,omitempty"`
-	Children       *github.IssueChildren `json:"children,omitempty"`
+	Head           string `json:"head,omitempty"`
+	BaseRef        string `json:"base_ref,omitempty"`
+	ClaimReference bool   `json:"claim_reference,omitempty"`
+	IsTracker      bool   `json:"is_tracker,omitempty"`
+
+	ReviewConversationBlocker string `json:"review_conversation_blocker,omitempty"`
+
+	// Umbrella is the rule that marks an open issue an umbrella (label:epic,
+	// marker, title-prefix:[epic], task-list, sub-issues, tracker-detector),
+	// and OwnerOnly the rule that marks it owner-only (hivecommons/hive#19078).
+	// Display only: the issue keeps its stage and stays actionable for the
+	// owner and the hive; the contributor relay is never offered it.
+	Umbrella  string                `json:"umbrella,omitempty"`
+	OwnerOnly string                `json:"owner_only,omitempty"`
+	Children  *github.IssueChildren `json:"children,omitempty"`
 	// OpenChildren is how many sub-issues of a decomposed parent are still
 	// open (the stage engine's "waiting on N open child issue(s)" suffix on
 	// a 010 reason). Non-zero means the parent is tracking its children,
@@ -381,6 +403,16 @@ type StageTrackerItem struct {
 	// from the author's contributor-hub registration ("registry").
 	AuthorKind       string `json:"author_kind,omitempty"`
 	AuthorKindSource string `json:"author_kind_source,omitempty"`
+	// attrAgent / attrBackend / attrModel are a PR's `— hive:` attribution
+	// trailer values (github.PullRequest.HiveAgent / HiveBackend /
+	// HiveModel). Server-side only: the People block carries the newest
+	// per person (stage_tracker_people.go).
+	attrAgent, attrBackend, attrModel string
+	// authorTrusted is the enumeration's github.Issue.AuthorTrusted for an
+	// issue row (false when unknown). Server-side only, not in the payload:
+	// it drops the needs-triage chip and the triage question on a trusted
+	// author's issue (hivecommons/hive#13298).
+	authorTrusted bool
 	// Tier is the author/<tier> admission label without its prefix.
 	Tier string `json:"tier,omitempty"`
 	// Origin is the origin/<source> provenance label without its prefix:
@@ -451,6 +483,14 @@ type StageTrackerItem struct {
 	// HumanAttention is the current item's actionable human requirement,
 	// separate from an actor/claimant icon or optional delegation action.
 	HumanAttention *StageTrackerHumanAttention `json:"human_attention,omitempty"`
+	// NeedsHumanWhy names the kind of wait and its one-line reason on every
+	// row a person must move (blocked-on-owner, decision-pending, level-gate,
+	// hive-hold, needs-approval, triage, author, needs-human); NeedsHuman is
+	// true whenever it is set. FiledForHelp is the agent named by the
+	// issue body's filed-for-help marker: that agent is never handed the
+	// issue back, but it is not by itself a wait on a person.
+	NeedsHumanWhy *StageTrackerNeedsHumanWhy `json:"needs_human_why,omitempty"`
+	FiledForHelp  string                     `json:"filed_for_help,omitempty"`
 	// OnHold is true when the item wears a hold pill: paused on purpose,
 	// waiting on nobody.
 	OnHold bool `json:"on_hold,omitempty"`
@@ -465,6 +505,10 @@ type StageTrackerItem struct {
 	// "Held by hive · reporter trust (issue #N by @X, contributor)" or
 	// "Held by @login" instead of a bare "hold".
 	Hold *StageTrackerHold `json:"hold,omitempty"`
+	// SHAHold says an issue is held by the SHA-hold gate (`needs-sha`) or
+	// that a maintainer waived it (`sha-waived`), with the ready-made pill,
+	// hover text and chevron note (hivecommons/hive#18866). Absent otherwise.
+	SHAHold *StageTrackerSHAHold `json:"sha_hold,omitempty"`
 	// RegressedFrom / RegressedTo / RegressedAt / RegressedReason narrate
 	// the unresolved regression behind the `regressed` modifier: the
 	// high-water stage the item fell from, the stage that fall landed on
@@ -488,6 +532,11 @@ type StageTrackerItem struct {
 	// owed something now, the verbs that would act, and what the item
 	// waits on when nothing is owed (stage_tracker_gate.go).
 	HumanGate *StageTrackerHumanGate `json:"human_gate,omitempty"`
+	// MidFlight is what a PR's CURRENT head still waits on (CI running,
+	// review queued or in progress, or activity on file for an earlier
+	// head): while set, no decision is offered on the row and the server's
+	// delegated decision answers no-effect (stage_tracker_midflight.go).
+	MidFlight *StageTrackerMidFlight `json:"mid_flight,omitempty"`
 	// Soak is the soak clock while the lane holds this head for the soak
 	// window, at 060/080/095: when it started, when it ends, the window
 	// and the head it was measured on. The SPA counts it down in place.
@@ -509,6 +558,19 @@ type StageTrackerItem struct {
 	// ciChecking is a real check observed running on this snapshot's head
 	// with no failing checks, not a pending reviewer or meta check.
 	ciChecking bool
+	// ciReportingStalled is the your-turn decision's instruction for a PR
+	// whose required check GitHub still reports unfinished after its job
+	// finished (ownership_ci_reporting.go), and ciReportingStalledHead the
+	// head that decision was made for; unexported: the payload shows it as
+	// needs_human_why, never as a stage.
+	ciReportingStalled     string
+	ciReportingStalledHead string
+	// hiveFixStalled is the your-turn decision's reason for a hive PR
+	// stalled at 070 that nothing in the hive will fix
+	// (ownership_hive_fix_stalled.go), and hiveFixStalledHead the head that
+	// decision was made for; unexported like ciReportingStalled.
+	hiveFixStalled     string
+	hiveFixStalledHead string
 	// SentinelAlert is true on a PR the suspicious-activity sentinel flagged:
 	// it wears the configured alert label (sentinel.label, default
 	// sentinel-alert) or the review evidence bundle for its current head
@@ -538,6 +600,25 @@ type StageTrackerItem struct {
 	// the maintainer's merge click.
 	HumanApprover string `json:"human_approver,omitempty"`
 	ManualMerge   bool   `json:"manual_merge,omitempty"`
+	// TrustedAuthorMerges is, at 085, the label that stops the merge when
+	// the stage pass recorded the head as a requires_human park the
+	// trusted-author lane merges anyway once green (its review gate does not
+	// enforce, hivecommons/hive#19421); "" otherwise. The decision popover
+	// then does not say the hive will not merge it.
+	TrustedAuthorMerges string `json:"trusted_author_merges,omitempty"`
+	// ChangesAddressedBy names the people whose CHANGES_REQUESTED review
+	// still stands on GitHub although their review was re-requested (the
+	// hive re-requests it once it has addressed every point,
+	// hivecommons/hive#19538): the row reads "changes addressed,
+	// re-approve" instead of a bare "needs decision", and an owner can
+	// approve the head.
+	ChangesAddressedBy []string `json:"changes_addressed_by,omitempty"`
+	// ChangesRequestedBy names the people whose CHANGES_REQUESTED review
+	// GitHub still counts against the PR: its review decision is changes
+	// requested, and the reviewer is an OWNER, MEMBER or COLLABORATOR of the
+	// repository (stageTrackerChangesRequestedBy), on any commit. At 090 the
+	// decision card says that review is what GitHub will not merge past.
+	ChangesRequestedBy []string `json:"changes_requested_by,omitempty"`
 	// HumanMergeReason is, at 090, the compact code naming why a person
 	// and not the hive merges this PR (prstage.HumanMergeReason*:
 	// "workflow-files", "untrusted-author", "branch-protection", …;
@@ -623,9 +704,14 @@ type StageTrackerItem struct {
 	// the block. State comes from the hive's caches only, never a fresh
 	// GitHub call (hivecommons/hive#14952; #14863 wore a bare grey `blocked`).
 	BlockedOnPR *StageTrackerBlockedOnPR `json:"blocked_on_pr,omitempty"`
-	NudgeCount  int                      `json:"nudge_count,omitempty"`
-	LastNudgeAt *time.Time               `json:"last_nudge_at,omitempty"`
-	AdoptedBy   int                      `json:"adopted_by,omitempty"`
+	// BlockedOwnerReason is set on a `blocked` issue whose blocker is a
+	// person's action (`<!-- hive:blocked-on kind=owner-action reason="..." -->`):
+	// the reason line ("needs an owner action: ..."). The row is Needs human
+	// with that line (stage_tracker_blocked_owner.go).
+	BlockedOwnerReason string     `json:"blocked_owner_reason,omitempty"`
+	NudgeCount         int        `json:"nudge_count,omitempty"`
+	LastNudgeAt        *time.Time `json:"last_nudge_at,omitempty"`
+	AdoptedBy          int        `json:"adopted_by,omitempty"`
 	// AdoptedByState qualifies AdoptedBy when the hive's copy is not simply
 	// open (hivecommons/hive#15052): "closed" — the copy was closed without
 	// merging and the hive is re-adopting; "closed-twice" — two copies were
@@ -675,6 +761,10 @@ type StageTrackerItem struct {
 	// Reroute offer and any pending reroute or forced adoption
 	// (hivecommons/hive#15038, stage_tracker_takeover.go).
 	Takeover *StageTrackerTakeover `json:"takeover,omitempty"`
+	// PersonTakeover is, on a person's 071 / 072 PR in a repository opted
+	// into governor.labels.stage.adoption.person_after, when the hive takes
+	// it over (hivecommons/hive#19395, stage_tracker_person_takeover.go).
+	PersonTakeover *StageTrackerPersonTakeover `json:"person_takeover,omitempty"`
 	// ClaimantKind is the author kind of whoever holds the live claim on a
 	// claimed issue (human / clanker / hive), from the worker-claim ledger.
 	ClaimantKind string `json:"claimant_kind,omitempty"`
@@ -697,6 +787,16 @@ type StageTrackerItem struct {
 	// named in the stage reason first) with everything the tracker needs
 	// to draw each as a sub-row nested under the issue.
 	LinkedPRs []StageTrackerLinkedPR `json:"linked_prs,omitempty"`
+	// TriagePR is, on an issue waiting on a maintainer's triage (015, the
+	// needs-triage pill, or a 000-new reporter-trust hold), the open
+	// contributor PR that covers it: the row reads "Triage needed ·
+	// contributor PR #N open" and its menu links the PR beside Accept
+	// triage (hivecommons/hive#19843). Display only — the triage gate and
+	// the PR's merge-side reporter-trust hold are unchanged.
+	TriagePR *StageTrackerTriagePR `json:"triage_pr,omitempty"`
+	// triageWaiting latches stageTrackerWaitsOnTriage before the linked-PR
+	// pass clears a 000-new hold's New block (stageTrackerLinkedPRProgress).
+	triageWaiting bool
 	// NestedUnder is, on a PR, the issue in the same repo whose row nests
 	// it (0 when the PR has no listed issue and stands on its own).
 	NestedUnder int `json:"nested_under,omitempty"`
@@ -783,6 +883,8 @@ type StageTrackerLinkedIssue struct {
 
 // StageTrackerLinkedPR is one covering PR nested under an issue row.
 type StageTrackerLinkedPR struct {
+	ReviewConversationBlocker string `json:"review_conversation_blocker,omitempty"`
+
 	CIActivity     *StageTrackerActivity       `json:"ci_activity,omitempty"`
 	ReviewActivity *StageTrackerActivity       `json:"review_activity,omitempty"`
 	CodeActivity   *StageTrackerActivity       `json:"code_activity,omitempty"`
@@ -846,6 +948,8 @@ type StageTrackerLinkedPR struct {
 	MergeTrain           *StageTrackerMergeTrain `json:"merge_train,omitempty"`
 	// HumanGate mirrors the nested PR's own row gate (stage_tracker_gate.go).
 	HumanGate *StageTrackerHumanGate `json:"human_gate,omitempty"`
+	// MidFlight mirrors the nested PR's own row field (stage_tracker_midflight.go).
+	MidFlight *StageTrackerMidFlight `json:"mid_flight,omitempty"`
 	// LeftTrain mirrors the nested PR's own row field so the sub-row's
 	// hover can say it left its train while under repair.
 	LeftTrain *StageTrackerLeftTrain `json:"left_train,omitempty"`
@@ -969,12 +1073,57 @@ func stageTrackerSetFinisher(it *StageTrackerItem, decisions map[string]Ownershi
 	if it.Finisher != finisherHive {
 		return
 	}
+	baseRed := stageTrackerBaseRedFinisherReason(*it)
 	switch {
 	case it.Stage == trackerNumberNeedsAuthor, it.Stage == trackerNumberReturned, it.Stage == stagelabels.PossiblyExisting.Number():
 		it.Finisher, it.FinisherReason = finisherElsewhere, it.Caption
 	case draft && it.AuthorKind == authorKindHuman:
 		it.Finisher, it.FinisherReason = finisherElsewhere, "Draft — its author must mark it ready for review"
+	case it.Kind == "pr" && it.Stage == trackerNumberFixing && stageTrackerBotAuthor(it.Author, it.AuthorKind):
+		// A foreign bot's PR the lane filed under 070: no hive lane pushes
+		// to it (stageTrackerBotFixingCaption), the bot's next run replaces
+		// it (projectbluefin/utah#1490, #1497).
+		it.Finisher, it.FinisherReason = finisherElsewhere, "Bot-authored PR (@"+it.Author+"): "+stageTrackerBotWaitWords
+	case baseRed != "":
+		it.Finisher, it.FinisherReason = finisherElsewhere, baseRed
 	}
+}
+
+// stageTrackerBaseRedFinisherReason says why a PR held at 050 / 060
+// because its base branch or a shared CI incident is red waits on that
+// recovery rather than on a hive lane (prstage.StageReasonBaseBranchRed,
+// prstage.StageReasonSharedCIIncident); "" for any other row.
+func stageTrackerBaseRedFinisherReason(it StageTrackerItem) string {
+	if it.Kind != "pr" || (it.Stage != trackerNumberReviewPending && it.Stage != trackerNumberReviewed) {
+		return ""
+	}
+	reason, _ := stagelabels.HumanApprovedReason(it.Reason)
+	if rest, ok := strings.CutPrefix(reason, stageengineprstage.StageReasonBaseBranchRed); ok {
+		checks := ""
+		if rest = strings.TrimSpace(rest); rest != "" {
+			checks = " (" + strings.ReplaceAll(rest, ",", ", ") + ")"
+		}
+		return "Red because the base branch is red" + checks + "; it moves on once the base branch's CI recovers"
+	}
+	if rest, ok := strings.CutPrefix(reason, stageengineprstage.StageReasonSharedCIIncident); ok {
+		return sharedCIIncidentWaitReason(strings.TrimSpace(rest))
+	}
+	return ""
+}
+
+// sharedCIIncidentWaitPrefix leads the wait reason of a PR red because of
+// a numbered shared-CI incident.
+const sharedCIIncidentWaitPrefix = "Red because of shared-CI incident #"
+
+// sharedCIIncidentWaitReason says that a PR red because of shared-CI
+// incident number incident ("" when unknown) waits on it. The 050 / 060
+// finisher above and the stalled 070 rule (ownership_hive_fix_stalled.go)
+// share it.
+func sharedCIIncidentWaitReason(incident string) string {
+	if incident == "" {
+		return "Red because of a shared-CI incident; it moves on once the incident closes"
+	}
+	return sharedCIIncidentWaitPrefix + incident + "; it moves on once the incident closes"
 }
 
 // Stage numbers the tracker lays out by. Pinned to stagelabels.Table in

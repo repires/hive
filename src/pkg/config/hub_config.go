@@ -55,6 +55,8 @@ type ContributeAnnouncement struct {
 	Text      string `yaml:"text,omitempty" json:"text,omitempty"`
 	Level     string `yaml:"level,omitempty" json:"level,omitempty"`
 	ExpiresAt string `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
+	// SetBy is the GitHub login of the person who last changed the text.
+	SetBy string `yaml:"set_by,omitempty" json:"set_by,omitempty"`
 }
 
 // ContributeConfig groups operator-facing settings for contributor surfaces that
@@ -133,6 +135,24 @@ type HubConfig struct {
 	// /contribute. Default false so no deployment gets a public posting surface
 	// without an operator decision.
 	ContributeWallEnabled bool `yaml:"contribute_wall_enabled,omitempty"`
+	// ContributeEvalEnabled opts this hive into the head-to-head evaluation
+	// mode (hivecommons/hive#22316): the operator may enqueue `eval` tasks and
+	// opted-in relays may be handed them when no real work is assignable.
+	// Default false - no relay is ever handed an eval task, and no eval
+	// dispatch code path fires, until an operator turns this on.
+	ContributeEvalEnabled bool `yaml:"contribute_eval_enabled,omitempty"`
+	// EvalJudgeModel is the model the hub's own blinded pairwise LLM-judge
+	// comparison runs on (#22316 / #22359). Empty (the default) keeps the
+	// judge fully disabled - no judge call is ever made. HIVE_EVAL_JUDGE_MODEL
+	// overrides it. Resolve with EffectiveEvalJudgeModel(), never the raw
+	// field.
+	EvalJudgeModel string `yaml:"eval_judge_model,omitempty"`
+	// EvalJudgeMaxPerDay caps how many judge comparisons the hub runs per UTC
+	// day when the judge is enabled (#22359); 0 disables judging even when a
+	// model is set, so enabling the judge always takes an explicit positive
+	// cap. HIVE_EVAL_JUDGE_MAX_PER_DAY overrides it. Resolve with
+	// EffectiveEvalJudgeMaxPerDay(), never the raw field.
+	EvalJudgeMaxPerDay int `yaml:"eval_judge_max_per_day,omitempty"`
 	// ContributeWallRetentionDays bounds persisted contributor-wall posts on the
 	// hub data volume. 0/unset resolves to the dashboard's 90-day default.
 	ContributeWallRetentionDays int `yaml:"contribute_wall_retention_days,omitempty"`
@@ -213,6 +233,10 @@ type HubConfig struct {
 	// ContributeRepoFilters are optional, full owner/name keyed admission
 	// filters layered on top of the hive-wide title/author/label filters.
 	ContributeRepoFilters map[string]ContributeRepoFilter `yaml:"contribute_repo_filters,omitempty" json:"contribute_repo_filters,omitempty"`
+	// ContributeUmbrella decides which issues are umbrella, tracker or
+	// owner-only work that a contributor relay is never handed, with a
+	// per-repo override map (hivecommons/hive#19078). See ContributeUmbrella.
+	ContributeUmbrella ContributeUmbrella `yaml:"contribute_umbrella,omitempty" json:"contribute_umbrella,omitempty"`
 	// ContributeSkipAssignedToOthers, when true, makes the /contribute queue
 	// skip any issue that is already assigned to someone OTHER than the
 	// contributor requesting work. An issue assigned to the contributor
@@ -584,11 +608,32 @@ func (h HubConfig) ContributeSkipLabelPatterns() []string {
 // contributor-skip set. Patterns are case-insensitive and use path.Match-style
 // glob syntax; invalid patterns fall back to exact case-insensitive matching so
 // a typo cannot broaden the skip set.
+//
+// It does not know who filed the issue, so it treats the author as untrusted
+// (the reporter-trust awaiting label skips). Callers that know the author use
+// MatchContributeSkipLabelFor.
 func (h HubConfig) MatchContributeSkipLabel(labels []string) (string, bool) {
+	return h.MatchContributeSkipLabelFor(labels, false)
+}
+
+// MatchContributeSkipLabelFor is MatchContributeSkipLabel for an issue whose
+// author the caller knows. The reporter-trust awaiting label
+// (DefaultReporterTrustAwaitingLabel, `needs-triage`) means "awaiting a
+// person's first look" only on an untrusted author's issue: a triage bot such
+// as Prow puts it on every new issue, including the hive's own and a
+// maintainer's, and the owner decided triage is not a step for those
+// (hivecommons/hive#13298). So when authorTrusted is true that one label is
+// passed over and every other skip label still matches; with no other match
+// the issue is not skipped. authorTrusted is false for an unknown author, so
+// the label keeps withholding the issue exactly as before.
+func (h HubConfig) MatchContributeSkipLabelFor(labels []string, authorTrusted bool) (string, bool) {
 	patterns := h.ContributeSkipLabelPatterns()
 	for _, label := range labels {
 		trimmed := strings.TrimSpace(label)
 		if trimmed == "" {
+			continue
+		}
+		if authorTrusted && strings.EqualFold(trimmed, DefaultReporterTrustAwaitingLabel) {
 			continue
 		}
 		candidate := strings.ToLower(trimmed)

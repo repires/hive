@@ -59,6 +59,9 @@ func decisionForHumanMerge(it StageTrackerItem, held bool) *StageTrackerDecision
 		d.Question = "@" + admitter + " approved it. Hive merges it on its next pass."
 		details = []string{"Admitted by @" + admitter + " (" + it.AdmittedBy + "). Hive merges this exact version once CI is green; a new push asks again."}
 	}
+	if blocker := decisionChangeRequestBlocker(it.ChangesRequestedBy); blocker != "" {
+		details = append(details, blocker)
+	}
 	if dco := decisionDCOBlocker(it); dco != "" {
 		details = append(details, dco)
 	}
@@ -77,6 +80,9 @@ func decisionForHumanMerge(it StageTrackerItem, held bool) *StageTrackerDecision
 		// it is queued (hivecommons/hive#15442): the merge-now click is the
 		// one path, so queueing is offered greyed with the reason.
 		queue.Enabled, queue.ReasonIfDisabled = false, "Hive never merges a breaking change; merge it now as maintainer"
+		if stageengineprstage.HumanMergeLabelOnly(it.Title, it.Labels) {
+			queue.ReasonIfDisabled = "Hive never merges a PR with the needs-owner-merge label; merge it now as maintainer"
+		}
 	}
 	if it.DCOUnsigned > 0 {
 		mergeNow.Consequence += "; " + decisionDCOConsequence(it)
@@ -95,6 +101,18 @@ func decisionForHumanMerge(it StageTrackerItem, held bool) *StageTrackerDecision
 	}
 	d.Options = append(d.Options, delegate, direction, closeSup, closeWontfix, decisionHoldOption(held))
 	return d
+}
+
+// decisionChangeRequestBlocker is the 090 card's line for a change request
+// GitHub still counts against the PR (StageTrackerItem.ChangesRequestedBy),
+// "" when none stands. The row is ready for a person's merge, yet GitHub
+// keeps that review blocking across pushes until its reviewer re-reviews or
+// it is dismissed, so the card names it as what holds the merge.
+func decisionChangeRequestBlocker(by []string) string {
+	if len(by) == 0 {
+		return ""
+	}
+	return "GitHub will not merge it yet: " + decisionReReviewNames(by) + " requested changes, and that review blocks the merge until they re-review or a maintainer dismisses it."
 }
 
 // decisionQueueMergeLabel is the lead merge-gate answer on a 090 row: the

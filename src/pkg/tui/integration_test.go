@@ -2174,6 +2174,14 @@ func footerAdvertises(key string) bool {
 		key = "tab"
 	case "ctrl+c":
 		key = "q"
+	case "enter":
+		// Help's "z / enter" zoom pair; the footer names only `z zoom` (#23374).
+		key = "z"
+	case "C":
+		// The Contributors roster (#23382) is deliberately left out of the
+		// strip: it would push the footer past comfortableWidth. See the
+		// footerText comment in app.go; help is where `C` is listed.
+		return true
 	case "↓", "↑", "j", "k":
 		// Pane-local movement. The footer names the panes' actions, not their
 		// cursors, and help marks these as pane-scoped rather than global.

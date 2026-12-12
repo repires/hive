@@ -427,3 +427,56 @@ func TestManagerExplainModeDefault_ReadsLiveValue(t *testing.T) {
 		t.Errorf("explainModeDefault() after config change = %q, want %q", got, config.ExplainModeBrief)
 	}
 }
+
+// #19559: the idle bootstrap a fresh inference session receives carries no
+// task. Appending "Begin immediately by running your first command" sent the
+// agent hunting through its workspace for work, where it found and obeyed a
+// stale agent-written .kick note. The bootstrap must reach the CLI unchanged.
+func TestKickMessageWithSuffixes_IdleBootstrapGetsNoSuffix(t *testing.T) {
+	for _, mode := range []string{config.ExplainModeOff, config.ExplainModeBrief, config.ExplainModeFull} {
+		got := kickMessageWithSuffixes(inferenceIdleBootstrapPrompt, true, mode)
+		if got != inferenceIdleBootstrapPrompt {
+			t.Errorf("explain=%q: idle bootstrap was altered: %q", mode, got)
+		}
+	}
+	if !strings.Contains(inferenceIdleBootstrapPrompt, "No task yet") {
+		t.Error("idle bootstrap must say there is no task yet")
+	}
+	// A real kick on an inference backend still gets the action suffix.
+	if got := kickMessageWithSuffixes("Do the thing.", true, config.ExplainModeOff); !strings.Contains(got, inferenceKickActionSuffix) {
+		t.Error("a real inference kick lost the action suffix")
+	}
+}
+
+// hivecommons/hive#20038: the execute suffix reaches every agent on a
+// self-hosted inference backend, the no-GitHub supervisor included, so it must
+// not advertise gh as one of the agent's tools.
+func TestInferenceKickActionSuffixNamesNoGitHubTool(t *testing.T) {
+	got := kickMessageWithSuffixes("Do the thing.", true, config.ExplainModeOff)
+	for _, banned := range []string{"Bash, file edit, gh", " gh)", " gh,", "`gh`"} {
+		if strings.Contains(got, banned) {
+			t.Errorf("inference suffix names a GitHub tool (%q):\n%s", banned, got)
+		}
+	}
+	if !strings.Contains(got, "EXECUTE, DO NOT NARRATE") {
+		t.Errorf("inference suffix lost its action demand:\n%s", got)
+	}
+}
+
+// hivecommons/hive#20356: "every response that contains no tool execution is
+// a failure", read literally, forbids the tool-free final reply that ends a
+// turn, so the ADVISORY supervisor ran one turn for hours and every governor
+// kick was undeliverable. The suffix must still demand action during the pass
+// and must end by allowing a summary with no tool call once the pass is done.
+func TestInferenceKickActionSuffixAllowsPassToEnd(t *testing.T) {
+	got := kickMessageWithSuffixes("Do the thing.", true, config.ExplainModeOff)
+	if !strings.HasSuffix(got, "When your pass is done, reply with the summary and no tool call.") {
+		t.Errorf("inference suffix does not end by allowing a tool-free summary:\n%s", got)
+	}
+	if strings.Contains(got, "Every response that contains no tool execution is a failure.") {
+		t.Errorf("inference suffix still forbids every tool-free response, including the final one:\n%s", got)
+	}
+	if !strings.Contains(got, "Until your pass is done, every response that contains no tool execution is a failure.") {
+		t.Errorf("inference suffix lost the action requirement during the pass:\n%s", got)
+	}
+}

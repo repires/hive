@@ -657,8 +657,8 @@
       if (st.completedAt) return '✅ Upgraded to ' + target + (elapsed ? ' · ' + elapsed : '');
       const mu = v && v.manualUpgrade;
       const um = v && v.upgradeMarker;
-      if ((mu && mu.state === 'failed') || (um && um.failed)) return '⚠ upgrade failed — check Audit Log';
-      if (st.overdue) return '⚠ upgrade taking longer than expected — <a href="#audit-section" data-action="ocNavigate" data-arg0="audit-section">check Audit Log</a>' + (elapsed ? ' · ' + escapeHtml(elapsed) : '');
+      if ((mu && mu.state === 'failed') || (um && um.failed)) return '⚠ upgrade failed — check Audit log';
+      if (st.overdue) return '⚠ upgrade taking longer than expected — <a href="#audit-section" data-action="ocNavigate" data-arg0="audit-section">check Audit log</a>' + (elapsed ? ' · ' + escapeHtml(elapsed) : '');
       let phase = 'queued';
       if (v && v.stableV4ImageReady === false) phase = 'building';
       else if (um && !um.failed) phase = 'restarting';
@@ -843,6 +843,75 @@
       return stdioShort.slice(0, n).toLowerCase() !== hub.slice(0, n).toLowerCase();
     }
 
+    /* "Does this build contain PR #N?" (#18915). The lookup is answered by
+       GET /api/version/contains from git ancestry of the running commit: yes,
+       no, or unknown. Unknown is never a guess (commit not resolvable, PR not
+       found, lookup failed, or no GitHub access) and the reason says which.
+       The query and last answer live in window._versionContains so the menu,
+       which re-renders on every version poll, does not lose them. */
+    function versionContainsResultHTML(r) {
+      if (!r) return '';
+      if (r.error) return '<span class="text-muted">' + escapeHtml(String(r.error)) + '</span>';
+      const verdict = r.contains === 'yes' || r.contains === 'no' ? r.contains : 'unknown';
+      const q = r.query || {};
+      const what = q.kind === 'pr' ? 'PR #' + q.pr : 'commit ' + String(q.commit || '').slice(0, 7);
+      const tested = r.commit ? ' (' + String(r.commit).slice(0, 7) + ')' : '';
+      return '<span class="oc-version-contains-chip is-' + verdict + '">' + verdict + '</span> ' +
+        escapeHtml(what + tested) + (r.reason ? ': ' + escapeHtml(String(r.reason)) : '');
+    }
+
+    /* The newest image commit and the newest merged commit are shown
+       separately: a channel image can sit on an older commit than the newest
+       merge (merged, not yet built), and one number would hide that. */
+    function versionBuildBlockHTML(v) {
+      const newestImage = String((v && v.target && v.target.short) || (v && v.stableV4Short) || '');
+      const newestMerged = String((v && v.latestShort) || '');
+      const cell = function(label, text, title) {
+        return '<div class="oc-version-row" title="' + escapeHtml(title) + '"><span>' + escapeHtml(label) + '</span><strong>' + escapeHtml(text) + '</strong></div>';
+      };
+      let html = '';
+      if (newestImage) html += cell('Newest image', newestImage, 'The newest commit whose image is published for the channel this hive follows');
+      if (newestMerged) {
+        const unbuilt = newestImage && !versionSameCommit(newestImage, newestMerged);
+        html += cell('Newest merged', newestMerged + (unbuilt ? ' (not in the newest image)' : ''), 'The newest commit merged on this hive\'s branch');
+      }
+      const st = window._versionContains || {};
+      html += '<div class="oc-version-contains">' +
+        '<div class="oc-version-contains-form">' +
+        '<input type="text" id="oc-version-contains-q" placeholder="Contains PR # or commit SHA?" autocomplete="off" aria-label="Does this build contain a PR number or commit SHA" value="' + escapeHtml(st.q || '') + '" data-input-action="versionContainsDraft" data-arg-types="w" data-keydown-action="runVersionContains" data-keys="Enter">' +
+        '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="runVersionContains">Check</button>' +
+        '</div>' +
+        '<div id="oc-version-contains-result" class="oc-version-contains-result" role="status" aria-live="polite">' + (st.html || '') + '</div>' +
+        '</div>';
+      return html;
+    }
+
+    function versionContainsDraft(value) {
+      window._versionContains = Object.assign({}, window._versionContains, { q: String(value || '') });
+    }
+
+    async function runVersionContains() {
+      const input = document.getElementById('oc-version-contains-q');
+      const out = document.getElementById('oc-version-contains-result');
+      const q = String((input && input.value) || (window._versionContains && window._versionContains.q) || '').trim();
+      if (!out || !q) return;
+      const seq = (window._versionContainsSeq = (window._versionContainsSeq || 0) + 1);
+      window._versionContains = { q: q, html: 'Checking…' };
+      out.textContent = 'Checking…';
+      let html;
+      try {
+        const res = await fetch('/api/version/contains?q=' + encodeURIComponent(q));
+        const body = await res.json();
+        html = versionContainsResultHTML(res.ok ? body : { error: body && body.error || 'Lookup failed; try again.' });
+      } catch (_) {
+        html = versionContainsResultHTML({ error: 'Lookup failed; try again.' });
+      }
+      if (seq !== window._versionContainsSeq) return;
+      window._versionContains = { q: q, html: html };
+      const live = document.getElementById('oc-version-contains-result');
+      if (live) live.innerHTML = html;
+    }
+
     function renderVersionDetails(v, ctx) {
       ctx = ctx || {};
       const fullHash = String(v && v.hash || 'unknown');
@@ -913,12 +982,14 @@
       if (lastUpgrade) html += row('History', value(lastUpgrade.text, lastUpgrade.title || lastUpgrade.text), lastUpgrade.title || lastUpgrade.text);
       const historyHTML = versionUpgradeHistoryHTML(v);
       if (historyHTML) html += '<div class="oc-version-row" title="Recent scheduled and manual upgrade attempts, as recorded by the hub"><span>Upgrade history</span></div>' + historyHTML;
+      html += versionBuildBlockHTML(v);
       if (compareURL && (v && (v.behind || (v.commitsBehind != null && v.commitsBehind > 0)))) {
         html += '<a class="avatar-menu-item" href="' + escapeHtml(compareURL) + '" target="_blank" rel="noopener noreferrer">Compare with target ↗</a>';
       }
       html += '<a class="avatar-menu-item" href="https://github.com/hivecommons/hive/releases" target="_blank" rel="noopener noreferrer">Changelog / release notes ↗</a>';
       html += '<div class="avatar-menu-divider"></div>';
-      html += '<div class="oc-version-actions">' + upgradeActionHTML + '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="copyVersionHashFromMenu">Copy SHA</button><button type="button" class="hv-btn btn-secondary btn-sm" data-action="copyVersionFromMenu">Copy version details</button></div>';
+      const restart = typeof versionRestartHTML === 'function' ? versionRestartHTML(window._versionRestart, window._hiveRole) : { button: '', note: '' };
+      html += '<div class="oc-version-actions">' + upgradeActionHTML + restart.button + '<button type="button" class="hv-btn btn-secondary btn-sm" data-action="copyVersionHashFromMenu">Copy SHA</button><button type="button" class="hv-btn btn-secondary btn-sm" data-action="copyVersionFromMenu">Copy version details</button></div>' + restart.note;
       return html;
     }
 
@@ -1189,6 +1260,7 @@
         positionVersionMenu();
         const first = menu.querySelector('button, a, [tabindex]:not([tabindex="-1"])');
         if (first) first.focus();
+        if (typeof versionRestartRefresh === 'function') versionRestartRefresh();
       }
     }
 
@@ -1232,6 +1304,12 @@
       if (ch.resolved && ch.channel) {
         chTone = 'info'; chIcon = '📡';
         chLabel = 'Channel <strong>' + escapeHtml(ch.channel) + '</strong>';
+        if (ch.desiredChannel) {
+          // The image tag names no channel; the hub's policy does. Say so, and
+          // keep the observed tag visible instead of hiding it.
+          chLabel += ' <span class="text-muted">(desired' +
+            (ch.imageTag ? '; running image tag <code>' + escapeHtml(ch.imageTag) + '</code>' : '') + ')</span>';
+        }
         if (ch.pendingChannel && ch.pendingChannel !== ch.channel) {
           chLabel += ' <span class="release-status-row--warn">(switch to <code>' + escapeHtml(ch.pendingChannel) + '</code> requested)</span>';
         }
@@ -1257,7 +1335,10 @@
           (ch.pendingChannel && ch.pendingChannel !== ch.channel ? '<span class="release-status-row--warn">switch to <code>' + escapeHtml(ch.pendingChannel) + '</code> pending</span>' : '') +
           '<span class="release-status-hint" id="release-channel-switch-msg" title="' + escapeHtml(channelHelp) + '">?</span>' +
           '</div>';
-      } else if (ch.selectorDetail) {
+      } else if (ch.selectorDetail && !ch.desiredChannel) {
+        // Never call selection "unavailable" when the hub reports a target
+        // channel: the desired channel is known and actionable even if this
+        // particular surface cannot render the switch control.
         channelHtml += '<div class="release-status-row text-muted">Selection unavailable <span class="release-status-hint" title="' + escapeHtml(ch.selectorDetail) + '">?</span></div>';
       }
 

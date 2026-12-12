@@ -126,6 +126,12 @@ type UserSessionRuntime struct {
 	// (usersession_workspace.go); cloneMinter mints its scoped token.
 	git         gitRunFunc
 	cloneMinter pushbroker.TokenMinter
+	// privStream runs the session-uid bundle step of a hive-side branch push
+	// (usersession_publish.go) with its stdout streamed to a file.
+	privStream privStreamFunc
+	// forgeRemotes names the forge and minter of a repo that is not on
+	// github.com (SetForgeRemotes); nil keeps every repo on github.com.
+	forgeRemotes pushbroker.ForgeRemoteResolver
 	// orphaned judges whether an attached tmux client has lost its terminal
 	// attacher (usersession_clients.go); nil disables the reaper.
 	orphaned clientOrphanFunc
@@ -150,15 +156,16 @@ func NewUserSessionRuntime(logger *slog.Logger) *UserSessionRuntime {
 		logger = slog.Default()
 	}
 	return &UserSessionRuntime{
-		logger:   logger,
-		run:      execUserSessionTmux,
-		priv:     execUserSessionPriv,
-		statUID:  statPathUID,
-		lookPath: exec.LookPath,
-		environ:  os.Environ,
-		now:      time.Now,
-		git:      execUserSessionGit,
-		orphaned: procClientOrphaned,
+		logger:     logger,
+		run:        execUserSessionTmux,
+		priv:       execUserSessionPriv,
+		statUID:    statPathUID,
+		lookPath:   exec.LookPath,
+		environ:    os.Environ,
+		now:        time.Now,
+		git:        execUserSessionGit,
+		orphaned:   procClientOrphaned,
+		privStream: execUserSessionPrivStream,
 	}
 }
 
@@ -335,8 +342,14 @@ func (r *UserSessionRuntime) launchArgv(spec crux.UserSessionSpec) ([]string, er
 	if err != nil {
 		return nil, fmt.Errorf("%s is not installed on this spoke", v.binary)
 	}
+	// Fixed, hive-chosen vendor flags go before any resume words and are never
+	// taken from the caller-supplied resume command.
+	base := []string{bin}
+	if v.id == "codex" {
+		base = append(base, "-c", codexNoDaemonConfig)
+	}
 	if spec.ResumeCommand == "" {
-		return []string{bin}, nil
+		return base, nil
 	}
 	if !userSessionResumeCmdPattern.MatchString(spec.ResumeCommand) {
 		return nil, fmt.Errorf("resume command rejected")
@@ -353,7 +366,7 @@ func (r *UserSessionRuntime) launchArgv(spec crux.UserSessionSpec) ([]string, er
 			return nil, fmt.Errorf("resume command rejected")
 		}
 	}
-	return append([]string{bin}, fields[1:]...), nil
+	return append(base, fields[1:]...), nil
 }
 
 // Probe reads the session's live tmux state in one call.

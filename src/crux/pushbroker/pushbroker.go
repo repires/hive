@@ -15,6 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hivecommons/hive/crux/agentmode"
+	"github.com/hivecommons/hive/crux/authz"
+	"github.com/hivecommons/hive/crux/config"
 	"github.com/hivecommons/hive/crux/effects"
 	"github.com/hivecommons/hive/crux/gitidentity"
 	"github.com/hivecommons/hive/crux/logscrub"
@@ -22,7 +25,7 @@ import (
 
 const (
 	DefaultRemote = "origin"
-	DefaultTier   = "contributor"
+	DefaultTier   = agentmode.TokenTierContributor
 	ReadOnlyTier  = "spektacular-read"
 )
 
@@ -49,14 +52,9 @@ const pushTokenEnvVar = "HIVE_PUSH_TOKEN"
 const pushCredentialHelper = `!f() { echo username=x-access-token; echo "password=$` + pushTokenEnvVar + `"; }; f`
 
 var credentialEnvPrefixes = []string{
-	"GITHUB_TOKEN=", "GH_TOKEN=", "HIVE_GITHUB_TOKEN=", "COPILOT_GITHUB_TOKEN=",
+	"GITHUB_TOKEN=", "GH_TOKEN=", "HIVE_GITHUB_TOKEN=", "COPILOT_GITHUB_TOKEN=", "GITLAB_TOKEN=", "GITEA_TOKEN=", "FORGEJO_TOKEN=",
 	"GIT_ASKPASS=", "SSH_ASKPASS=",
 }
-
-// pushRemoteHost is the only host a sandbox workspace is cloned from
-// (SandboxExecutor.prepareWorkspace), and therefore the only host the broker
-// will hand a minted token to.
-const pushRemoteHost = "github.com"
 
 type TokenMinter interface {
 	MintPushToken(ctx context.Context, repo string) (string, error)
@@ -92,7 +90,7 @@ func (ExecRunner) Run(ctx context.Context, dir string, env []string, name string
 // needs from the host's GitHub App credential (*github.AppAuth in hive), kept
 // as an interface so this package stays inside the Crux ring.
 type TokenScoper interface {
-	ScopedTokenForRepos(ctx context.Context, tier string, repos []string) (string, error)
+	ScopedTokenForRepos(ctx context.Context, tier agentmode.TokenTier, repos []string) (string, error)
 }
 
 // GitHubAppMinter mints a per-push token through the host's TokenScoper.
@@ -101,14 +99,14 @@ type TokenScoper interface {
 // storing a typed nil (see cmd/hive's appMinter).
 type GitHubAppMinter struct {
 	Auth TokenScoper
-	Tier string
+	Tier agentmode.TokenTier
 }
 
 func (m GitHubAppMinter) MintPushToken(ctx context.Context, repo string) (string, error) {
 	if m.Auth == nil {
 		return "", errors.New("pushbroker: nil GitHub App auth")
 	}
-	tier := strings.TrimSpace(m.Tier)
+	tier := agentmode.TokenTier(strings.TrimSpace(string(m.Tier)))
 	if tier == "" {
 		tier = DefaultTier
 	}
@@ -120,11 +118,15 @@ func (m GitHubAppMinter) MintPushToken(ctx context.Context, repo string) (string
 }
 
 type Broker struct {
-	Workspace      string
-	Branch         string
-	BaseRef        string
-	Repo           string
-	AgentName      string
+	Workspace string
+	Branch    string
+	BaseRef   string
+	Repo      string
+	AgentName string
+	// AppBotUserID and AppBotLogin come from the host's trusted App identity,
+	// not the sandbox workspace or its git configuration.
+	AppBotUserID   int64
+	AppBotLogin    string
 	Remote         string
 	ProtectedPaths []string
 	Minter         TokenMinter
@@ -132,6 +134,11 @@ type Broker struct {
 	Logger         *slog.Logger
 	Now            func() time.Time
 	Mutation       effects.Boundary
+	// Shadow, when set, observes the changed-files guard in shadow mode
+	// (RFC #18988 phase 0/1): the authz evaluator is compared with this
+	// guard's own verdict and an event is recorded. It enforces nothing. Nil
+	// uses authz.DefaultShadow(), which is off unless HIVE_AUTHZ_SHADOW is true.
+	Shadow *authz.Shadow
 	// LeaseSHA, when set, makes the push an update of an EXISTING branch: a
 	// hive-opened PR's head that a sandboxed kick checked out
 	// (hivecommons/hive#18574). The outgoing commits must descend from it,
@@ -142,6 +149,11 @@ type Broker struct {
 	// pushed. Set BaseRef to the same commit so the scans judge only the
 	// kick's own commits.
 	LeaseSHA string
+	// RemoteBaseURL is the forge instance root the workspace was cloned from
+	// (SandboxExecutor.prepareWorkspace), and the only one the broker pushes
+	// to and hands the minted token to. Empty is DefaultForgeBaseURL
+	// (github.com). Minter must mint tokens for this forge.
+	RemoteBaseURL string
 }
 
 // leaseSHARE is a full object name; anything else is refused before it can
@@ -216,9 +228,18 @@ func (b *Broker) Run(ctx context.Context) (res Result, err error) {
 	// the final newline (kubestellar/hive#5116). Fixing it here, once, covers
 	// every backend and every target-repo language instead of teaching each
 	// coding CLI's own formatter to run first.
-	if amended, err := b.stripTrailingBlankLines(ctx, res.ChangedFiles); err != nil {
+	amended, err := b.stripTrailingBlankLines(ctx, res.ChangedFiles)
+	if err != nil {
 		return b.fail(res, fmt.Errorf("normalising trailing newlines: %w", err))
-	} else if amended {
+	}
+	// The commit message travels inside the pushed objects, out of the
+	// egress proxy's reach, so the broker applies the outbound dash rule to
+	// it here (hivecommons/hive#19103), and removes AI tool attribution
+	// from it (hivecommons/hive#20620).
+	if b.sanitizeHeadCommitMessage(ctx) {
+		amended = true
+	}
+	if amended {
 		commit, err = b.git(ctx, "rev-parse", "HEAD")
 		if err != nil {
 			return b.fail(res, fmt.Errorf("reading HEAD after newline normalisation: %w", err))
@@ -229,6 +250,13 @@ func (b *Broker) Run(ctx context.Context) (res Result, err error) {
 		}
 		// The amend rewrote HEAD, so judge the commit that actually leaves.
 		if err := b.guardChangedFiles(ctx, &res); err != nil {
+			return b.fail(res, err)
+		}
+	}
+	if rewritten, err := b.cleanOutgoingAttribution(ctx, baseRef, baseExists); err != nil {
+		return b.fail(res, err)
+	} else if rewritten {
+		if err := b.rejudgeReplayedHead(ctx, &res, baseRef, baseExists); err != nil {
 			return b.fail(res, err)
 		}
 	}
@@ -258,9 +286,17 @@ func (b *Broker) Run(ctx context.Context) (res Result, err error) {
 	// process owner via /proc/<pid>/environ) and have a credential helper echo
 	// it back to git. The helper text itself carries only the variable NAME, so
 	// the secret stays out of argv and off disk.
+	//
+	// The helper is scoped to the forge's origin: git consults it only for a
+	// request to that exact scheme, host and port, so the token cannot follow
+	// a redirect or reach any other host.
+	helperKey, err := CredentialHelperKey(b.RemoteBaseURL)
+	if err != nil {
+		return b.fail(res, err)
+	}
 	args := []string{
 		"-c", "core.hooksPath=/dev/null",
-		"-c", "credential.helper=" + pushCredentialHelper,
+		"-c", helperKey + "=" + pushCredentialHelper,
 		"push", "--no-verify",
 	}
 	inputs := map[string]string{"commit": res.Commit, "remote": b.remote()}
@@ -275,16 +311,25 @@ func (b *Broker) Run(ctx context.Context) (res Result, err error) {
 	// helpers are reset before the -c helper above is appended, and the
 	// remote's URL is the pinned one.
 	env := append(b.gitEnv(), pushTokenEnvVar+"="+token)
+	var pushOutput []byte
 	_, err = effects.Execute(ctx, b.Mutation, effects.Claim{
 		Repo:   b.Repo,
 		Kind:   effects.KindBranchPush,
 		Target: b.Branch,
 		Inputs: inputs,
 	}, func(ctx context.Context) (effects.Result, error) {
-		_, runErr := b.runner().Run(ctx, b.Workspace, env, "git", args...)
+		out, runErr := b.runner().Run(ctx, b.Workspace, env, "git", args...)
+		pushOutput = out
 		return effects.Result{Provenance: res.Commit}, runErr
 	})
 	if err != nil {
+		// Keep git's own diagnostics (a 403 for a missing scope, a rejected
+		// ref, a DNS failure) so the operator and the agent can tell them
+		// apart. The tail is scrubbed first: git can echo a remote URL, and
+		// the minted token must never travel in an error string.
+		if detail := pushFailureDetail(pushOutput, token); detail != "" {
+			err = fmt.Errorf("%w: %s", err, detail)
+		}
 		if res.Lease != "" {
 			return b.fail(res, fmt.Errorf("git push to existing branch %q refused or failed; with the lease, a branch that moved off %s since the kick checked it out is never overwritten: %w", b.Branch, shortSHA(res.Lease), err))
 		}
@@ -294,9 +339,57 @@ func (b *Broker) Run(ctx context.Context) (res Result, err error) {
 	return res, nil
 }
 
+const (
+	// pushFailureTailLines bounds how many trailing lines of git's output a
+	// push error carries. Git prints the cause last ("remote: Forbidden",
+	// "The requested URL returned error: 403"); progress noise comes first.
+	pushFailureTailLines = 6
+	// pushFailureTailBytes caps the carried tail so a chatty remote cannot
+	// turn one error string into a log flood.
+	pushFailureTailBytes = 1024
+)
+
+// urlUserinfoRE matches the userinfo part of a URL (scheme://user:pass@host).
+// Git prints remote URLs in its diagnostics, and a URL written with embedded
+// credentials would otherwise carry them into the error.
+var urlUserinfoRE = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@`)
+
+// pushFailureDetail returns a scrubbed, bounded tail of git's push output for
+// an error message, or "" when git printed nothing useful. It removes the
+// minted token verbatim, any URL userinfo, and every credential shape
+// logscrub knows, then keeps the last pushFailureTailLines non-empty lines
+// within pushFailureTailBytes.
+func pushFailureDetail(out []byte, token string) string {
+	text := string(out)
+	if t := strings.TrimSpace(token); t != "" {
+		text = strings.ReplaceAll(text, t, "[REDACTED]")
+	}
+	text = urlUserinfoRE.ReplaceAllString(text, "${1}[REDACTED]@")
+	text = logscrub.ScrubString(text)
+	var lines []string
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", "\n"), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > pushFailureTailLines {
+		lines = lines[len(lines)-pushFailureTailLines:]
+	}
+	detail := strings.Join(lines, " | ")
+	if len(detail) > pushFailureTailBytes {
+		detail = "..." + detail[len(detail)-pushFailureTailBytes:]
+		// Never cut inside a multi-byte rune.
+		detail = strings.ToValidUTF8(detail, "")
+	}
+	return detail
+}
+
 func (b *Broker) validate() error {
 	if strings.TrimSpace(b.Workspace) == "" || strings.TrimSpace(b.Branch) == "" || strings.TrimSpace(b.Repo) == "" {
 		return errors.New("pushbroker: workspace, branch, and repo are required")
+	}
+	if _, err := NormalizeForgeBaseURL(b.RemoteBaseURL); err != nil {
+		return err
 	}
 	if lease := strings.TrimSpace(b.LeaseSHA); lease != "" && !leaseSHARE.MatchString(lease) {
 		return fmt.Errorf("pushbroker: lease %q is not a full commit SHA", lease)
@@ -424,31 +517,32 @@ func (b *Broker) ensureDescendsFromLease(ctx context.Context, lease string) erro
 	return nil
 }
 
-var signedOffByRE = regexp.MustCompile(`(?mi)^Signed-off-by:\s*(.*?)\s*<([^<>]+)>\s*$`)
-
 // gitIdentRE parses the `git var GIT_AUTHOR_IDENT` output format:
 // "Name <email> <timestamp> <tzoffset>". Only the name/email prefix is used.
 var gitIdentRE = regexp.MustCompile(`^(.*?)\s*<([^<>]*)>`)
 
+// foreignSignoffAdvice closes the refusal of a lane Signed-off-by on a
+// commit the lane did not write. A sign-off certifies the signer wrote the
+// change (DCO), so a lane may only sign its own commits; `git rebase
+// --signoff` over a branch with someone else's commits appends the lane's
+// trailer to theirs too and breaks the "Sign-off survives the squash" check
+// (seen on hivecommons/hive#19102).
+const foreignSignoffAdvice = "a lane signs off only commits it authored. Do not run git rebase --signoff over someone else's commits; keep their commits as they wrote them and leave DCO remediation to the author (ask them on the PR to sign off)"
+
+// rejectForgedLaneSignoffs judges every outgoing non-merge commit against
+// the pushing lane's identity: a commit the lane authored and committed must
+// carry the lane's Signed-off-by, and a commit someone else authored (or
+// committed) must not.
 func (b *Broker) rejectForgedLaneSignoffs(ctx context.Context, base string, baseExists bool) error {
-	laneName, laneEmail, err := b.laneGitIdentity(ctx)
-	if err != nil {
+	lane, ok, err := b.signoffLane(ctx)
+	if err != nil || !ok {
 		return err
 	}
-	if laneName == "" || laneEmail == "" {
-		return nil
-	}
+	laneName, laneEmail := lane.Name, lane.Emails[0]
 
 	// Merge commits (e.g. `git merge origin/<base>` for conflict resolution)
 	// are skipped, as the DCO App and Prow's plugin skip them.
-	var logArgs []string
-	if baseExists {
-		rangeSpec := base + "..HEAD"
-		logArgs = []string{"log", "--no-merges", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e", rangeSpec}
-	} else {
-		logArgs = []string{"log", "-1", "--no-merges", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e", "HEAD"}
-	}
-	out, err := b.git(ctx, logArgs...)
+	out, err := b.git(ctx, outgoingCommitLogArgs(base, baseExists)...)
 	if err != nil {
 		return fmt.Errorf("reading outgoing commits for sign-off guard: %w", err)
 	}
@@ -465,29 +559,18 @@ func (b *Broker) rejectForgedLaneSignoffs(ctx context.Context, base string, base
 		authorName, authorEmail := strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2])
 		committerName, committerEmail := strings.TrimSpace(parts[3]), strings.TrimSpace(parts[4])
 		msg := parts[5]
-		authorMatches := sameIdentity(authorName, authorEmail, laneName, laneEmail)
-		committerMatches := sameIdentity(committerName, committerEmail, laneName, laneEmail)
-		laneSigned := false
-		for _, match := range signedOffByRE.FindAllStringSubmatch(msg, -1) {
-			if len(match) == 3 && sameIdentity(strings.TrimSpace(match[1]), strings.TrimSpace(match[2]), laneName, laneEmail) {
-				laneSigned = true
-				break
-			}
+		violation := lane.CheckSignoff(authorName, authorEmail, committerName, committerEmail, msg, false)
+		if violation == gitidentity.SignoffMissing {
+			return fmt.Errorf("pushbroker: refusing to push commit %s authored and committed by %s <%s> without %s's Signed-off-by trailer; use git commit -s or amend with --signoff before pushing", shortSHA(sha), authorName, authorEmail, laneName)
 		}
-		if authorMatches && committerMatches {
-			if !laneSigned {
-				return fmt.Errorf("pushbroker: refusing to push commit %s authored and committed by %s <%s> without %s's Signed-off-by trailer; use git commit -s or amend with --signoff before pushing", shortSHA(sha), authorName, authorEmail, laneName)
-			}
-			continue
-		}
-		if !authorMatches && b.Logger != nil {
+		if !lane.Matches(authorName, authorEmail) && b.Logger != nil {
 			b.Logger.Warn("outgoing commit author differs from pushing lane identity",
 				"commit", shortSHA(sha),
 				"author", fmt.Sprintf("%s <%s>", authorName, authorEmail),
 				"lane", fmt.Sprintf("%s <%s>", laneName, laneEmail))
 		}
-		if laneSigned {
-			return fmt.Errorf("pushbroker: refusing to push commit %s authored by %s <%s> and committed by %s <%s> with %s's Signed-off-by trailer; leave DCO remediation to the author", shortSHA(sha), authorName, authorEmail, committerName, committerEmail, laneName)
+		if violation == gitidentity.SignoffForged {
+			return fmt.Errorf("pushbroker: refusing to push commit %s authored by %s <%s> and committed by %s <%s> with %s's Signed-off-by trailer: %s", shortSHA(sha), authorName, authorEmail, committerName, committerEmail, laneName, foreignSignoffAdvice)
 		}
 	}
 	return nil
@@ -526,11 +609,6 @@ func parseGitIdent(ident string) (name, email string, ok bool) {
 		return "", "", false
 	}
 	return strings.TrimSpace(match[1]), strings.TrimSpace(match[2]), true
-}
-
-func sameIdentity(name, email, wantName, wantEmail string) bool {
-	return strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(wantName)) &&
-		strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(wantEmail))
 }
 
 func shortSHA(sha string) string {
@@ -583,7 +661,7 @@ func (b *Broker) gitEnv() []string {
 			strings.HasPrefix(entry, "GIT_CONFIG_PARAMETERS=") ||
 			strings.HasPrefix(entry, "GIT_TRACE")
 	})
-	env = append(env, configEnv(workspaceConfigOverrides(b.remote(), b.Repo))...)
+	env = append(env, configEnv(workspaceConfigOverrides(b.remote(), b.expectedRemoteURL()))...)
 	if name, email, ok := gitidentity.AgentIdentity(strings.TrimSpace(b.AgentName)); ok {
 		env = append(env,
 			"GIT_AUTHOR_NAME="+name,
@@ -630,6 +708,12 @@ func PushEnv(env []string) []string {
 		blocked := false
 		for _, prefix := range credentialEnvPrefixes {
 			if strings.HasPrefix(entry, prefix) {
+				blocked = true
+				break
+			}
+		}
+		for _, name := range config.ExtraCredentialEnvVars() {
+			if strings.HasPrefix(entry, name+"=") {
 				blocked = true
 				break
 			}

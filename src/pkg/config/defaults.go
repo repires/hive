@@ -145,6 +145,8 @@ func (c *Config) applyDefaults() {
 	// path (boot, reload, dashboard save) and Save() persists the explicit
 	// value, after which this is a no-op for the life of the hive.
 	c.MigrateReviewFixHumanPRs()
+	c.ImplyReviewFanOut()
+	c.ImplyReviewDispatchForEnforcingGate()
 	c.WarnDeprecatedReviewAllAuthors()
 	c.WarnDeprecatedSpektacularRecheck()
 	c.applyUpstreamWatchDefaults()
@@ -498,6 +500,9 @@ func (c *Config) applyDefaults() {
 		if c.Knowledge.Primer.MaxBytes == 0 {
 			c.Knowledge.Primer.MaxBytes = defaultKnowledgeMaxBytes
 		}
+		if c.Knowledge.Primer.MMRLambda == 0 {
+			c.Knowledge.Primer.MMRLambda = DefaultKnowledgePrimerMMRLambda
+		}
 		if c.Knowledge.AdvisorMaxPerKick == 0 {
 			c.Knowledge.AdvisorMaxPerKick = DefaultKnowledgeAdvisorMaxPerKick
 		}
@@ -583,7 +588,10 @@ func applyKnownAgentDefaults(name string, agent *AgentConfig) {
 		"supervisor": {
 			Emoji: "👑", Color: "#e74c3c", Aliases: []string{"su"},
 			DetectKeywords: []string{"supervisor", "sweep", "monitor"},
-			BeadRole:       "supervisor", SortOrder: 10, IncludeRepos: true,
+			// No repo list: the supervisor has no GitHub access and the
+			// AUTHORIZED REPOS block tells its reader to clone and implement
+			// (hivecommons/hive#20038).
+			BeadRole: "supervisor", SortOrder: 10, IncludeRepos: false,
 		},
 		"sec-check": {
 			Emoji: "🛡", Color: "#1abc9c", Aliases: []string{"se"},

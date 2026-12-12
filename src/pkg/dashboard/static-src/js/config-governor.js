@@ -11,6 +11,7 @@
       const attrib = (_configState.data || {}).attribution || {};
       const genAdv = (_configState.data || {}).general_advanced || {};
       const attribOn = genAdv.attribution_trailer !== undefined ? genAdv.attribution_trailer !== false : attrib.attributionTrailer !== false; // default on
+      const plainFooterOn = genAdv.plain_text_agent_footer === true; // default off
       const evalInterval = genAdv.eval_interval_s || 0;
       const explainMode = genAdv.explain_mode || '';
       return `
@@ -50,7 +51,47 @@
           <div class="config-toggle-switch ${attribOn ? 'on' : ''}" data-action="toggleAttributionTrailer" data-arg-types="t"></div>
           <span class="config-toggle-label">Show attribution trailer on PRs/issues ${settingHelpMark('settings', 'general', 'Show attribution trailer on PRs/issues', `Append attribution trailer (agent, backend, model) to agent-created PRs and issues &mdash; audit log always records regardless. Hive-wide: one setting for all agents.`)}</span>
         </div>
+        ${renderGovWriteForFloorTier(genAdv)}
+        <div class="config-toggle mt-5" data-setting-key="project.plain_text_agent_footer">
+          <div class="config-toggle-switch ${plainFooterOn ? 'on' : ''}" data-action="togglePlainTextAgentFooter" data-arg-types="t"></div>
+          <span class="config-toggle-label">Plain-text agent footer (no emoji) ${yamlHint('project.plain_text_agent_footer')} ${settingHelpMark('settings', 'general', 'Plain-text agent footer (no emoji)', `Write the footer on agent comments, PRs and issues without the emoji, for projects that ask for plain text. Hive-wide: one setting for all agents. New agent sessions read it at launch, so no restart is needed.`)}</span>
+        </div>
         ${renderGovLoopPacing(genAdv)}`;
+    }
+
+    // renderGovWriteForFloorTier is the issues.write_for_floor_tier toggle on
+    // the General tab, next to the attribution trailer: both are about the
+    // issues the hive's agents write. It saves at once through PUT
+    // /api/config/governor/general-advanced, like the pacing toggle, and the
+    // admin MCP's governor.general_settings writes the same field. Under it,
+    // whether the switch is on or off, sit the reminder and the issue-writing
+    // agents with the backend and model each runs now; facts only.
+    function renderGovWriteForFloorTier(genAdv) {
+      const on = genAdv.write_for_floor_tier === true;
+      const owner = dashboardRoleAtLeast(window._hiveRole || 'read', 'owner');
+      const action = owner ? 'data-action="toggleWriteForFloorTier" data-arg-types="t"' : 'aria-disabled="true"';
+      return `
+        <div class="config-toggle">
+          <div class="config-toggle-switch ${on ? 'on' : ''}" role="switch" aria-checked="${on ? 'true' : 'false'}" ${action}></div>
+          <span class="config-toggle-label">Write contributor issues for the weakest model contributors use ${yamlHint('issues.write_for_floor_tier')} ${settingHelpMark('settings', 'general', 'Write contributor issues for the weakest model contributors use', `Off by default. When on, the agents that file work items for contributors are shown the models contributors ran in the last 30 days (backend, model and effort, with run counts, verified-PR rate and failure rate) and asked to write each issue so the weakest of them can finish it on the first try, picking the weakest by the model itself, not by its rates. The rates can only add detail: a high verified-PR rate is never a reason to write less. A model with fewer than 5 runs is marked too few to judge, so the agent judges it by its name. With no contributor runs, or while the list is not available, issues are written for a small, weak model. Role-mode contributors get the same block in their task guidance. The filing kicks also get a checklist (files with file:line, current and wanted behaviour, numbered steps, tests and how to run them, out of scope, one task per issue). The issue relay always files the issue: each new work item records the models it was written for, and one that lacks file references, tests or an out-of-scope section gets a short note naming what is missing for a weaker model. It never blocks or drops an issue, and it never changes who may take an issue. Owner only; applies from the next kick and the next issue request.`)}</span>
+        </div>
+        <div class="config-help" id="gov-issue-writers">${issueWritersHtml(genAdv.write_for_floor_tier_writers)}</div>`;
+    }
+
+    // issueWritersHtml is the reminder and the issue-writing agents
+    // (write_for_floor_tier_writers of the general-advanced settings): the
+    // enabled agents whose kicks carry the issue-writing block, each with
+    // its current backend and model.
+    function issueWritersHtml(writers) {
+      const reminder = 'The resident agents that write issues should run stronger models than your contributors.';
+      const list = Array.isArray(writers) ? writers : [];
+      if (list.length === 0) return `${reminder} Issue writers: none found.`;
+      const items = list.map(w => {
+        const backend = w.backend || 'default backend';
+        const model = w.model ? `${backend}/${w.model}` : `${backend}, default model`;
+        return `${esc(w.agent)} (${esc(model)})`;
+      });
+      return `${reminder} Issue writers: ${items.join(', ')}.`;
     }
 
     // renderGovApiBudgetPacing is the API budget pacing toggle
@@ -170,6 +211,46 @@
       }
     }
 
+    async function toggleWriteForFloorTier(el) {
+      const turningOn = !el.classList.contains('on');
+      el.classList.toggle('on');
+      el.setAttribute('aria-checked', turningOn ? 'true' : 'false');
+      try {
+        const res = await fetch('/api/config/governor/general-advanced', {
+          method: 'PUT',
+          headers: _inceptionAuthHeaders(),
+          body: JSON.stringify({ write_for_floor_tier: turningOn }),
+        });
+        if (!res.ok) throw new Error(await saveErrorMessage(res));
+        const data = await res.json();
+        _configState.data.general_advanced = data;
+        showToast('Writing contributor issues for the weakest model contributors use ' + (turningOn ? 'on' : 'off') + ': applies from the next kick');
+      } catch (err) {
+        el.classList.toggle('on'); // revert on failure
+        el.setAttribute('aria-checked', turningOn ? 'false' : 'true');
+        showToast('Failed to update issue writing for the weakest model contributors use: ' + err.message, 'error');
+      }
+    }
+
+    async function togglePlainTextAgentFooter(el) {
+      const turningOn = !el.classList.contains('on');
+      el.classList.toggle('on');
+      try {
+        const res = await fetch('/api/config/governor/general-advanced', {
+          method: 'PUT',
+          headers: _inceptionAuthHeaders(),
+          body: JSON.stringify({ plain_text_agent_footer: turningOn }),
+        });
+        if (!res.ok) throw new Error(await saveErrorMessage(res));
+        const data = await res.json();
+        _configState.data.general_advanced = data;
+        showToast('Plain-text agent footer ' + (turningOn ? 'enabled' : 'disabled') + ' for new agent sessions');
+      } catch (err) {
+        el.classList.toggle('on'); // revert on failure
+        showToast('Failed to update plain-text agent footer: ' + err.message, 'error');
+      }
+    }
+
     async function toggleApiBudgetPacing(el) {
       const turningOn = !el.classList.contains('on');
       el.classList.toggle('on');
@@ -257,6 +338,16 @@
       }
     }
 
+    // Mode, cadence and queue-effect category (hivecommons/hive#22462) side
+    // by side, so the operator sees which agents produce, drain or gate work
+    // next to how and how often they run.
+    function govAgentModeCadenceHtml(name, cfg, live) {
+      const a = Object.assign({ name }, typeof cfg === 'object' && cfg ? cfg : {}, live || {});
+      const mode = a.mode ? esc(a.mode) : '—';
+      const cadence = a.cadence ? esc(a.cadence) : '—';
+      return ` <span class="gov-agent-meta" data-gov-agent-meta="${esc(name)}"><span class="gov-agent-mode" title="Mode">${mode}</span> · <span class="gov-agent-cadence" title="Cadence">${cadence}</span> · ${queueEffectLabelHTML(a)}</span>`;
+    }
+
     function renderGovAgents(agents) {
       const sec = (_configState.data || {}).security || {};
       const backendPolicy = (_configState.data || {}).backends || {};
@@ -267,14 +358,16 @@
         const name = typeof a === 'string' ? a : (a && a.name) || '';
         const sandboxed = (liveMap[name] && liveMap[name].sandboxed) || false;
         const badge = sandboxed ? ' <span class="status-badge done" title="This agent is opted into the sandbox and the global sandbox gate is on">sandboxed</span>' : '';
-        return `<li><span class="agent-link" data-action="openConfigDialog" data-config-type="agent" data-agent="${esc(name)}">${esc(name)}</span>${badge}<button class="remove-agent" data-action="removeAgent" data-agent="${esc(name)}">✕</button></li>`;
+        return govBulkRowHtml(name, badge + govAgentModeCadenceHtml(name, a, liveMap[name]));
       }).join('');
       const sandboxNote = sec.agentSandboxEnabled
         ? `${sec.sandboxedAgents || 0}/${sec.totalAgents || agents.length} agents sandboxed`
         : 'Sandbox global gate is off — per-agent opt-ins are staged but not active.';
       return `
         <p class="fs-sm text-muted mb-4">Managed agents. Click name to configure.</p>
+        ${drainControlHtml()}
         <div style="font-size:0.72rem;color:var(--muted);margin-bottom:10px">${esc(sandboxNote)}</div>
+        ${govBulkToolbarHtml()}
         <ul class="config-agent-list">${list}</ul>
         <div class="config-list-add mt-5">
           <input type="text" id="cfg-new-agent" placeholder="agent name" title="Internal name for the new agent. Used as the tmux session name and config file name. Use lowercase with no spaces (e.g. scanner, code-reviewer).">
@@ -722,6 +815,138 @@
         </div>`;
     }
 
+    // Settings → Labels → Close abandoned PRs: stage the whole selection
+    // (governor.labels.stage.abandon_close_repos); none clears the opt-in.
+    function markDirtyStageAbandonCloseRepos() {
+      const el = (this && this.selectedOptions) ? this : document.getElementById('cfg-stage-abandon-close-repos');
+      const repos = el ? Array.from(el.selectedOptions).map(o => o.value).filter(Boolean) : [];
+      markDirty('labels', 'stage_abandon_close_repos', repos);
+    }
+
+    // Settings → Labels → person-PR takeover timer: stage the whole selection
+    // (governor.labels.stage.adoption.person_repos / person_human_repos);
+    // none clears the opt-in.
+    function markDirtyStagePersonRepos() {
+      const el = (this && this.selectedOptions) ? this : document.getElementById('cfg-stage-person-repos');
+      const repos = el ? Array.from(el.selectedOptions).map(o => o.value).filter(Boolean) : [];
+      markDirty('labels', 'stage_adoption_person_repos', repos);
+    }
+    function markDirtyStagePersonHumanRepos() {
+      const el = (this && this.selectedOptions) ? this : document.getElementById('cfg-stage-person-human-repos');
+      const repos = el ? Array.from(el.selectedOptions).map(o => o.value).filter(Boolean) : [];
+      markDirty('labels', 'stage_adoption_person_human_repos', repos);
+    }
+
+    // stageRepoSelectOptions renders project.repos as owner/repo options with
+    // the configured ones selected (owner/repo or a bare name), plus any
+    // configured entry outside project.repos, kept selected so a save never
+    // drops it silently.
+    function stageRepoSelectOptions(projectRepos, selectedList) {
+      const selected = new Set(selectedList.map(r => String(r).toLowerCase()));
+      const known = new Set(projectRepos.map(r => String(r).toLowerCase()));
+      return projectRepos.map(r => {
+        const full = String(r).toLowerCase();
+        const on = selected.has(full) || selected.has(full.slice(full.indexOf('/') + 1));
+        return `<option value="${esc(r)}"${on ? ' selected' : ''}>${esc(r)}</option>`;
+      }).join('') + selectedList
+        .filter(r => { const v = String(r).toLowerCase(); return !known.has(v) && !Array.from(known).some(k => k.slice(k.indexOf('/') + 1) === v); })
+        .map(r => `<option value="${esc(r)}" selected>${esc(r)}</option>`).join('');
+    }
+
+    // Label-to-priority mapping (hivecommons/hive#22215):
+    // governor.labels.priority decides which labels admit a human-filed
+    // issue to tier 0 and how they rank inside it. State lives in
+    // _configState.data.labelPriority (null = absent: the legacy seeding
+    // from HIVE_ACTIONABLE_PRIORITY_LABELS and priority_order) and every
+    // edit re-stages the WHOLE array under dirty.labels.label_priority,
+    // because the server replaces the list when the key is present.
+    const LABEL_PRIORITY_SCALE = ['urgent', 'high', 'medium', 'low', 'none'];
+
+    function labelPriorityDefaults() {
+      return ((_configState.data || {}).labelPriorityDefaults || []).map(e => ({ label: e.label || '', priority: e.priority || 'none' }));
+    }
+
+    function labelPriorityConfigured() {
+      return Array.isArray((_configState.data || {}).labelPriority);
+    }
+
+    function labelPriorityState() {
+      const dirty = ((_configState.dirty.labels || {}).label_priority);
+      if (dirty !== undefined) return Array.isArray(dirty) ? dirty : [];
+      if (labelPriorityConfigured()) {
+        return _configState.data.labelPriority.map(e => ({ label: e.label || '', priority: e.priority || 'none' }));
+      }
+      // Absent: show the default mapping the effective ranking is seeded
+      // with, so the operator sees the real rows without saving anything.
+      return labelPriorityDefaults();
+    }
+
+    function stageLabelPriority(entries) {
+      if (!_configState.data) _configState.data = {};
+      _configState.data.labelPriority = entries;
+      markDirty('labels', 'label_priority', entries);
+    }
+
+    function labelPriorityEdit(idx, field, value) {
+      const entries = labelPriorityState().map(e => Object.assign({}, e));
+      if (!entries[idx]) return;
+      entries[idx][field] = field === 'priority' ? String(value || 'none').toLowerCase() : String(value || '').trim();
+      stageLabelPriority(entries);
+    }
+
+    function labelPriorityAdd() {
+      stageLabelPriority(labelPriorityState().concat([{ label: '', priority: 'none' }]));
+      renderConfigTab(_configState.tab);
+    }
+
+    function labelPriorityRemove(idx) {
+      stageLabelPriority(labelPriorityState().filter((_, i) => i !== idx));
+      renderConfigTab(_configState.tab);
+    }
+
+    function labelPriorityRestoreDefaults() {
+      stageLabelPriority(labelPriorityDefaults());
+      renderConfigTab(_configState.tab);
+    }
+
+    // govLabelPriorityErrors validates the staged table before save, the
+    // same rules the server enforces: non-empty unique labels, the five
+    // scale names, and never `hold` (a hold is hands-off, not a ranking).
+    function govLabelPriorityErrors() {
+      const seen = new Set();
+      for (const e of labelPriorityState()) {
+        const label = String(e.label || '').trim();
+        if (!label) return 'Every label priority row needs a label name.';
+        if (label.toLowerCase() === 'hold') return '"hold" is never a priority label: a hold is hands-off.';
+        if (seen.has(label.toLowerCase())) return `Label "${label}" appears more than once in the label priorities.`;
+        seen.add(label.toLowerCase());
+        if (!LABEL_PRIORITY_SCALE.includes(String(e.priority || '').toLowerCase())) {
+          return `Priority for "${label}" must be one of ${LABEL_PRIORITY_SCALE.join(', ')}.`;
+        }
+      }
+      return null;
+    }
+
+    function renderLabelPriorityTable() {
+      const entries = labelPriorityState();
+      const staged = ((_configState.dirty.labels || {}).label_priority) !== undefined;
+      const options = (selected) => LABEL_PRIORITY_SCALE.map(p =>
+        `<option value="${p}" ${String(selected || 'none') === p ? 'selected' : ''}>${p === 'none' ? 'none (tier 0, unranked)' : p}</option>`).join('');
+      const rows = entries.map((e, i) => `<tr>
+          <td><input type="text" value="${esc(e.label || '')}" placeholder="label name" title="GitHub label name" data-change-action="labelPriorityEdit" data-arg0="${i}" data-arg1="label" data-arg-types="j,s,w"></td>
+          <td><select title="Resolved priority" data-change-action="labelPriorityEdit" data-arg0="${i}" data-arg1="priority" data-arg-types="j,s,v">${options(e.priority)}</select></td>
+          <td><button class="remove-item" data-action="labelPriorityRemove" data-arg0="${i}" data-arg-types="j" title="Remove this mapping row">✕</button></td>
+        </tr>`).join('');
+      return `<div class="config-table-wrap mb-2">
+          <table class="config-table"><thead><tr><th>Label ${yamlHint('governor.labels.priority[].label')}</th><th>Priority ${yamlHint('governor.labels.priority[].priority')}</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+        </div>
+        <div class="config-list-add mb-2">
+          <button class="hv-btn btn-primary" data-action="labelPriorityAdd" title="Add a mapping row">+ Add label</button>
+          <button class="hv-btn" data-action="labelPriorityRestoreDefaults" title="Replace the table with the default mapping">Restore defaults</button>
+        </div>
+        ${staged || labelPriorityConfigured() ? '<div class="fs-xs text-muted mb-4">An empty list turns the tier-0 ranking off (membership keeps its legacy source). Applies without restart.</div>' : '<div class="fs-xs text-muted mb-4">Not set in hive.yaml: the table shows the default mapping (seeded from the legacy surfaces below); the first edit writes it explicitly. Applies without restart.</div>'}`;
+    }
+
     function renderGovLabels(labels, holdLabels, requireLabels) {
       const permanentLabels = (holdLabels || []).concat(['do-not-merge']);
       const staticList = permanentLabels.map(l =>
@@ -758,6 +983,9 @@
       const nudgeRepeatAfter = (_configState.dirty.labels && _configState.dirty.labels.nudge_repeat_after !== undefined)
         ? _configState.dirty.labels.nudge_repeat_after
         : (_configState.data.nudgeRepeatAfter || '');
+      const filedForHelpReleaseAfter = (_configState.dirty.labels && _configState.dirty.labels.filed_for_help_release_after !== undefined)
+        ? _configState.dirty.labels.filed_for_help_release_after
+        : (_configState.data.filedForHelpReleaseAfter || '');
       const stageNudgeCICooldown = (_configState.dirty.labels && _configState.dirty.labels.stage_nudge_ci_failure_cooldown !== undefined)
         ? _configState.dirty.labels.stage_nudge_ci_failure_cooldown
         : (_configState.data.stageNudgeCICooldown || '');
@@ -789,6 +1017,44 @@
       const stageGraceOffline = (_configState.dirty.labels && _configState.dirty.labels.stage_grace_offline !== undefined)
         ? _configState.dirty.labels.stage_grace_offline
         : (_configState.data.stageGraceOffline || '');
+      // governor.labels.stage.abandon_after / abandon_close_repos: the stale
+      // contributor PR idle clock and the repositories that close abandoned
+      // PRs (ACMM L6 only). The repo list offers project.repos as owner/repo
+      // and keeps a configured entry outside it selected, so a save never
+      // drops it silently.
+      const stageAbandonAfter = (_configState.dirty.labels && _configState.dirty.labels.stage_abandon_after !== undefined)
+        ? _configState.dirty.labels.stage_abandon_after
+        : (_configState.data.stageAbandonAfter || '');
+      // governor.labels.stage.abandon_after_trusted: the same clock for a
+      // trusted contributor's PR ("" = never flagged).
+      const stageAbandonAfterTrusted = (_configState.dirty.labels && _configState.dirty.labels.stage_abandon_after_trusted !== undefined)
+        ? _configState.dirty.labels.stage_abandon_after_trusted
+        : (_configState.data.stageAbandonAfterTrusted || '');
+      const stageAbandonCloseRepos = (_configState.dirty.labels && _configState.dirty.labels.stage_abandon_close_repos !== undefined)
+        ? _configState.dirty.labels.stage_abandon_close_repos
+        : (Array.isArray(_configState.data.stageAbandonCloseRepos) ? _configState.data.stageAbandonCloseRepos : []);
+      const stageAbandonProjectRepos = Array.isArray(_configState.data.repos) ? _configState.data.repos : [];
+      const stageAbandonSelected = new Set(stageAbandonCloseRepos.map(r => String(r).toLowerCase()));
+      const stageAbandonKnown = new Set(stageAbandonProjectRepos.map(r => String(r).toLowerCase()));
+      const stageAbandonRepoOptions = stageAbandonProjectRepos.map(r => {
+        const full = String(r).toLowerCase();
+        const on = stageAbandonSelected.has(full) || stageAbandonSelected.has(full.slice(full.indexOf('/') + 1));
+        return `<option value="${esc(r)}"${on ? ' selected' : ''}>${esc(r)}</option>`;
+      }).join('') + stageAbandonCloseRepos
+        .filter(r => { const v = String(r).toLowerCase(); return !stageAbandonKnown.has(v) && !Array.from(stageAbandonKnown).some(k => k.slice(k.indexOf('/') + 1) === v); })
+        .map(r => `<option value="${esc(r)}" selected>${esc(r)}</option>`).join('');
+      const stageAbandonRepoSize = Math.min(Math.max(stageAbandonProjectRepos.length || 3, 3), 8);
+      // governor.labels.stage.adoption.person_after / person_grace /
+      // person_repos / person_human_repos: the opt-in timer for a person's
+      // sent-back PR (hivecommons/hive#19395; ACMM L6 only).
+      const stagePersonDirty = (key, fallback) => (_configState.dirty.labels && _configState.dirty.labels[key] !== undefined)
+        ? _configState.dirty.labels[key] : fallback;
+      const stagePersonAfter = stagePersonDirty('stage_adoption_person_after', _configState.data.stageAdoptionPersonAfter || '');
+      const stagePersonGrace = stagePersonDirty('stage_adoption_person_grace', _configState.data.stageAdoptionPersonGrace || '');
+      const stagePersonRepos = stagePersonDirty('stage_adoption_person_repos', Array.isArray(_configState.data.stageAdoptionPersonRepos) ? _configState.data.stageAdoptionPersonRepos : []);
+      const stagePersonHumanRepos = stagePersonDirty('stage_adoption_person_human_repos', Array.isArray(_configState.data.stageAdoptionPersonHumanRepos) ? _configState.data.stageAdoptionPersonHumanRepos : []);
+      const stagePersonRepoOptions = stageRepoSelectOptions(stageAbandonProjectRepos, stagePersonRepos);
+      const stagePersonHumanRepoOptions = stageRepoSelectOptions(stageAbandonProjectRepos, stagePersonHumanRepos);
       return `
         ${renderOutsideBucketsPanel(labels, requireLabels)}
         <h4 style="margin:var(--sp-0) var(--sp-0) var(--sp-3)">Exempt labels (deny-list)</h4>
@@ -812,6 +1078,9 @@
             <button class="hv-btn btn-primary" data-action="addListItem" data-arg0="labels" data-arg1="require" data-arg2="cfg-require-label-input" title="Add this label to the required (allow) list">+ Add</button>
           </div>
         </div>
+        <h4 class="mt-6 mb-3">Label priorities</h4>
+        <p class="fs-sm text-muted mb-2">Maps GitHub labels to the normalised priority scale shared with Jira and Projects ${yamlHint('governor.labels.priority')} ${settingHelpMark('settings', 'labels', 'Label priorities', `Which labels admit a human-filed issue to the front of the kick list (tier 0) and how they rank inside it. urgent ranks first, then high, medium, low; rows with the same priority keep their table order; everything else inside tier 0 is oldest first. none keeps a label in tier 0 without ranking it. Replaces the legacy governor.labels.priority_order[] key and the HIVE_ACTIONABLE_PRIORITY_LABELS env var (both still honoured when this key is absent; a conflict logs a boot warning). Beads filed for issues with a mapped label get the mapped priority deterministically.`)}</p>
+        ${renderLabelPriorityTable()}
         <h4 class="mt-6 mb-3">Auto-merge queue label</h4>
         <div class="config-field">
           <label for="cfg-automerge-label">Queue label ${yamlHint('governor.labels.automerge')} ${settingHelpMark('settings', 'labels', 'Auto-merge queue label', `The label a merger or owner queue action applies to a PR to queue it for auto-merge. Configurable because the label lives in the managed repository, where a convention may already exist (Prow-style projects use lgtm). Empty uses the default.`)}</label>
@@ -843,6 +1112,11 @@
           <div class="config-help">How long a contributor PR must stay red for the same reason before its one <code>hive:contributor-nudge</code> comment is rewritten a second (and last) time; empty = 72h.</div>
         </div>
         <div class="config-field">
+          <label for="cfg-filed-for-help-release-after">Release filed-for-help issues after ${yamlHint('project.filed_for_help_release_after')}</label>
+          <input type="text" id="cfg-filed-for-help-release-after" value="${esc(filedForHelpReleaseAfter)}" placeholder="unset (keep the marker)" data-change-action="markDirty" data-arg0="labels" data-arg1="filed_for_help_release_after" data-arg-types="s,s,w">
+          <div class="config-help">An issue an agent filed without a claim is left for outside help and the filing agent may not claim it. A Go duration such as <code>24h</code> hands it back to the filer once the issue is that old; <code>off</code> never marks self-filed issues; empty keeps the marker until a maintainer removes it.</div>
+        </div>
+        <div class="config-field">
           <label for="cfg-stage-nudge-ci-cooldown">CI-failure nudge cooldown ${yamlHint('governor.labels.stage.contributor_nudge.ci_failure_cooldown')}</label>
           <input type="text" id="cfg-stage-nudge-ci-cooldown" value="${esc(stageNudgeCICooldown)}" placeholder="6h" data-change-action="markDirty" data-arg0="labels" data-arg1="stage_nudge_ci_failure_cooldown" data-arg-types="s,s,w">
           <div class="config-help">After a CI-failure nudge, a new head failing a different set of checks within this window is folded into the PR's existing <code>hive:contributor-nudge</code> comment instead of counting as a fresh nudge; empty = 6h.</div>
@@ -867,6 +1141,41 @@
           <label for="cfg-stage-grace-offline">Offline contributor grace ${yamlHint('governor.labels.stage.contributor_grace_offline')}</label>
           <input type="text" id="cfg-stage-grace-offline" value="${esc(stageGraceOffline)}" placeholder="1h" data-change-action="markDirty" data-arg0="labels" data-arg1="stage_grace_offline" data-arg-types="s,s,w">
           <div class="config-help">Go duration after the comment-only nudge before an offline or external author's red PR is adopted. With live hub presence the hive instead waits ${yamlHint('governor.labels.stage.adoption.after_offline')} (default 30m) after a registered relay's last heartbeat, or ${yamlHint('governor.labels.stage.adoption.after_unregistered')} (default 2h) for an author with no profile here, and adopts in place on the PR's own branch when GitHub permits ${yamlHint('governor.labels.stage.adoption.in_place')} (default on) rather than opening a superseding PR. An in-place adoption keeps a changed head only when GitHub links the commit to the App bot ${yamlHint('governor.labels.stage.adoption.strict_attribution')} (default on); otherwise the hive hands the PR back to the contributor. Once the hive owns the head, the contributor lane merges it under the hive's own authority when the hive-authored gates pass (CI green on the adopted head, reviewer verdict, DCO, diff fences, soak), without requiring the original author's trust tier ${yamlHint('governor.labels.stage.adoption.auto_merge')} (default on). When the hive supersedes instead, it closes the original in the same pass that opens its copy — one note naming the copy, <code>hive/superseded</code> — and reopens it if the copy is closed unmerged or red at two heads ${yamlHint('governor.labels.stage.adoption.supersede.close_first')} (default on; off keeps the original open at stage 074 until the copy merges). A clanker- or hive-authored original closes in that pass by policy even without the repo's write-back opt-in label, since the copy carries its commits and sign-off ${yamlHint('governor.labels.stage.adoption.close_superseded')} (default <code>on_adopt</code>; <code>on_merge</code> waits for the copy to merge; a person's PR always waits unless the label is present). A copy that conflicts with the base is handed to the fixer's rebase-resolve episode (two attempts, then stage 085 <code>rebase-failed-twice</code>); each fixer rebase attempt that sees no push within ${yamlHint('governor.labels.stage.adoption.rebase_attempt_timeout')} (default 15m) counts as failed, and an in-place adoption whose attempts are spent re-homes to a superseding PR at once; an adoption attempt that opened nothing is retried once the author's clanker has stayed offline for ${yamlHint('governor.labels.stage.adoption.offline_grace')} (default 30m).</div>
+        </div>
+        <div class="config-field">
+          <label for="cfg-stage-abandon-after">Abandon idle contributor PRs after ${yamlHint('governor.labels.stage.abandon_after')} ${settingHelpMark('settings', 'labels', 'Abandoned contributor PRs', `The stale contributor PR idle clock. A contributor PR parked at stage/071-needs-author, or at stage/085-needs-decision with an adoption-stalled reason (the hive adopted it but has nothing it can push), that has had no push, comment or review from anyone but the hive for this long is flagged abandoned. The stage does not change. The row reads "abandoned Nd: &lt;the original blocker&gt;", it moves to the inbox's "Stale: close or take over" group (the review_queue to_close count), the delegate recommends closing it as stale or a person taking it over (never doing either itself), and an issue it locks shows withheld covering_pr_stalled instead of open_pr_claim or open_pr_linked. The issue stays locked: whether to close or take over another author's PR is the owner's call. Only a head push the hive did not make, a new comment, or a new review by a person restarts the clock and clears the flag. Label, CI and verdict changes and the hive's own comments do not; comments other hive processes post (the review swarm's) do count. Maintainers' PRs are never flagged: this hive's owners (dashboard.authorized_users), OWNER, MEMBER and COLLABORATOR authors, and trusted bots. A trusted contributor's PR (role/trusted, none of those) follows the trusted contributor timer below instead. Empty or 0 is off (the default).`)}</label>
+          <input type="text" id="cfg-stage-abandon-after" value="${esc(stageAbandonAfter)}" placeholder="off (e.g. 168h)" data-change-action="markDirty" data-arg0="labels" data-arg1="stage_abandon_after" data-arg-types="s,s,w">
+          <div class="config-help">Go duration such as <code>168h</code> (7 days); empty or <code>0</code> = off, nothing changes. Applies to contributor PRs only.</div>
+        </div>
+        <div class="config-field">
+          <label for="cfg-stage-abandon-after-trusted">Abandon idle trusted contributor PRs after ${yamlHint('governor.labels.stage.abandon_after_trusted')} ${settingHelpMark('settings', 'labels', 'Trusted contributor idle timer', `The idle clock above, with its own, longer threshold for a trusted contributor: an author the hive trusts only through the contributor tier (role/trusted from the contributor registry or a claim), who is not one of this hive's owners, not an OWNER, MEMBER or COLLABORATOR author, and not a trusted bot. Such a PR gets more time because its author is trusted, but it does not sit forever: idle this long, it is flagged abandoned exactly like any contributor PR, its row says "(trusted contributor timer)", and in a repository selected under Close abandoned PRs it gets the same notice, 24-hour grace and close. Must be at least the threshold above, and works only while that is set. Maintainers' PRs are never flagged. Empty or 0 never flags a trusted contributor's PR (the default, as before).`)}</label>
+          <input type="text" id="cfg-stage-abandon-after-trusted" value="${esc(stageAbandonAfterTrusted)}" placeholder="never (e.g. 336h)" data-change-action="markDirty" data-arg0="labels" data-arg1="stage_abandon_after_trusted" data-arg-types="s,s,w">
+          <div class="config-help">Go duration such as <code>336h</code> (14 days), at least the idle time above; empty or <code>0</code> = never, nothing changes.</div>
+        </div>
+        <div class="config-field">
+          <label for="cfg-stage-abandon-close-repos">Close abandoned PRs in ${yamlHint('governor.labels.stage.abandon_close_repos[]')} ${settingHelpMark('settings', 'labels', 'Close abandoned PRs', `Per-repository opt-in, off for every repository by default, and only at ACMM L6 (Autonomous), like supersession_sweep.close_contributor_prs. In a selected repository the hive posts one polite notice on an abandoned contributor PR, waits 24 hours, and closes it with a comment saying how to reopen — only if no one but the hive pushed, commented or reviewed since the notice, the PR carries no hold label and no hive/keep-open label. Either label added during the grace cancels the countdown; once removed, the hive warns again and waits a full grace. Needs the idle clock above set.`)}</label>
+          <select id="cfg-stage-abandon-close-repos" multiple size="${stageAbandonRepoSize}" data-change-action="markDirtyStageAbandonCloseRepos">${stageAbandonRepoOptions}</select>
+          <div class="config-help">Ctrl/Cmd-click to select. No selection = the hive never closes an abandoned PR. Only at ACMM L6.</div>
+        </div>
+        <div class="config-field">
+          <label for="cfg-stage-person-after">Take over a person's idle PR after ${yamlHint('governor.labels.stage.adoption.person_after')} ${settingHelpMark('settings', 'labels', 'Person PR takeover timer', `Opt-in timer for a person's sent-back PR: an owner's agent-written PR, or one labelled author/human, waiting on its author at stage/071-needs-author or stage/072-returned-to-contributor. Without it the hive never takes such a PR over on its own; only an operator's Adopt now does. With it set, in a repository selected below for the PR's kind (ACMM L6 only), a PR that has had no push, comment or review from anyone but the hive for this long, and was sent back for work the hive can do (a merge conflict, a failed check, or a change request from the review swarm or a review bot), gets one notice. When the grace below has passed with no push, comment or review, no hold, do-not-merge, needs-human or hive/keep-open label, and no change request from a person, the hive takes it over through the same path as Adopt now: a hive copy that keeps the author's commits and sign-off, with the original left open until the copy merges. A PR from a fork is never taken over. A person's change request means a person is engaged, so the hive keeps waiting. The hive's own comments, label changes and CI results do not restart the clock. Let hive decide never takes over a person's PR either way. Empty or 0 is off (the default).`)}</label>
+          <input type="text" id="cfg-stage-person-after" value="${esc(stagePersonAfter)}" placeholder="off (e.g. 24h)" data-change-action="markDirty" data-arg0="labels" data-arg1="stage_adoption_person_after" data-arg-types="s,s,w">
+          <div class="config-help">Go duration such as <code>24h</code>; empty or <code>0</code> = off, nothing changes. Applies only in the repositories selected below.</div>
+        </div>
+        <div class="config-field">
+          <label for="cfg-stage-person-grace">Takeover grace after the notice ${yamlHint('governor.labels.stage.adoption.person_grace')} ${settingHelpMark('settings', 'labels', 'Person PR takeover grace', `How long the hive waits after posting its takeover notice on a person's idle PR before it takes the PR over. A push, comment or review in that time, or a hold, do-not-merge, needs-human or hive/keep-open label, cancels the countdown; once the PR is idle again the hive warns again and waits a full grace. Before the takeover the hive reads the PR's comments and reviews once more. Empty or 0 means the default, 24h: there is no takeover without a grace.`)}</label>
+          <input type="text" id="cfg-stage-person-grace" value="${esc(stagePersonGrace)}" placeholder="24h" data-change-action="markDirty" data-arg0="labels" data-arg1="stage_adoption_person_grace" data-arg-types="s,s,w">
+          <div class="config-help">Go duration; empty or <code>0</code> = 24h (the default).</div>
+        </div>
+        <div class="config-field">
+          <label for="cfg-stage-person-repos">Take over owners' agent PRs in ${yamlHint('governor.labels.stage.adoption.person_repos[]')} ${settingHelpMark('settings', 'labels', 'Take over owners agent PRs', `Repositories where the takeover timer above applies to the agent-written PRs of this hive's owners: PRs by an author in dashboard.authorized_users that are not labelled author/human. Off for every repository by default, and only at ACMM L6 (Autonomous). Needs the timer above set.`)}</label>
+          <select id="cfg-stage-person-repos" multiple size="${stageAbandonRepoSize}" data-change-action="markDirtyStagePersonRepos">${stagePersonRepoOptions}</select>
+          <div class="config-help">Ctrl/Cmd-click to select. No selection = the hive never takes over an owner's PR on its own. Only at ACMM L6.</div>
+        </div>
+        <div class="config-field">
+          <label for="cfg-stage-person-human-repos">Take over hand-written PRs in ${yamlHint('governor.labels.stage.adoption.person_human_repos[]')} ${settingHelpMark('settings', 'labels', 'Take over hand-written PRs', `Repositories where the takeover timer above applies to hand-written PRs labelled author/human, an owner's or anyone else's. A separate switch from the owners' agent PRs: a person's own PR is further from the offline-agent case. Off for every repository by default, and only at ACMM L6 (Autonomous). Needs the timer above set.`)}</label>
+          <select id="cfg-stage-person-human-repos" multiple size="${stageAbandonRepoSize}" data-change-action="markDirtyStagePersonHumanRepos">${stagePersonHumanRepoOptions}</select>
+          <div class="config-help">Ctrl/Cmd-click to select. No selection = the hive never takes over a hand-written PR on its own. Only at ACMM L6.</div>
         </div>
         ${renderReporterTrustBlock()}
         <h4>Writing guide</h4>
@@ -1052,6 +1361,8 @@
       /* Reference repos (#18136): painted asynchronously from their own
          owner-only endpoint, like the Security tab's write allowlist. */
       loadReferenceRepos();
+      /* Parent auto-close (#19070): per-repo policy, same async pattern. */
+      loadParentAutoClose();
       const primary = _configState.data.primaryRepo || '';
       const selfAuthDefault = _configState.data.selfAuthorizationHold !== false;
       const selfAuthEnvLocked = !!_configState.data.selfAuthorizationHoldEnvLocked;
@@ -1146,6 +1457,11 @@
         const cbInherit = cbHasOverride
           ? '<button class="remove-item" data-action="clearRepoCurrentBaseOverride" data-arg0="' + esc(r) + '" data-arg-types="s" title="Clear this repo override and inherit the Features default">inherit</button>'
           : '<span class="rt-inherit">inherits</span>';
+        // Per-repo open-PRs mode (repo_policies[].open_prs), saved at once
+        // like the repo card's auto-merge switch (POST /api/repos/open-prs).
+        const opPolicy = (_configState.data.repoOpenPRs || {})[r] || {};
+        const opSetting = opPolicy.value || 'on';
+        const opRow = repoOpenPRsSelectHtml(r, opSetting, _configState.data.openPRsHiveWide === false, dashboardRoleAtLeast(window._hiveRole || 'read', 'read-write'), 'rt-check');
         const cbRow = '<label title="' + cbTitle + '" class="rt-check"><input type="checkbox" ' + (cbEffective ? 'checked' : '') + ' data-change-action="toggleRepoCurrentBase" data-arg0="' + esc(r) + '" data-arg-types="s,c"> Merge only on current base</label>' + cbInherit;
         // #11313 label-driven approvals (Prow-style): opt-in per repo, with the
         // sub-row (approval labels + help) only while the toggle is on.
@@ -1156,9 +1472,18 @@
             <div class="config-field"><label>Approval labels ${settingHelpMark('maintainer-commands', 'label-driven-repositories', 'Approval labels', 'Comma-separated labels whose trusted addition approves an issue on this repo. Empty inherits the all-repos default (' + esc(ldDefaultLabels.join(', ')) + ').')}</label><input type="text" ${ldLocked ? 'disabled' : ''} value="${esc((ld.approvalLabels || []).join(', '))}" placeholder="${esc(ldDefaultLabels.join(', '))}" data-change-action="setRepoLabelDrivenLabels" data-arg0="${esc(r)}" data-arg-types="s,v"></div>
             <p class="config-help">Opt-in: <code>${esc((ld.effectiveLabels || ldDefaultLabels).join('</code>, <code>'))}</code> applied by a trusted triager/org member releases parked issues and counts as human sign-off. <a href="${esc(dashboardDocsHref('maintainer-commands', 'label-driven-repositories'))}" target="_blank" rel="noopener noreferrer" data-docs-page="maintainer-commands" data-docs-anchor="label-driven-repositories" data-action="gh3" data-stop="1">How label-driven repositories work</a></p>` : ''}
           </div>`;
+        // Per-repo path ignore list (#21574). One gitignore-style pattern per
+        // line; empty means every path in the repo is in scope, which is the
+        // default and the empty state the box names.
+        const ipEntry = (_configState.data.repoIgnorePaths || {})[r] || {};
+        const ipPatterns = ipEntry.patterns || [];
+        const ipLocked = !dashboardRoleAtLeast(window._hiveRole || 'read', 'read-write');
+        const baseChecks = (_configState.data.repoWaitForBaseChecks || {})[r] || [];
+        const dependencyRow = `<p class="config-help">Depends-on after merge ${yamlHint('repos.<key>.dependencies.wait_for_base_checks[]')}: ${baseChecks.length ? 'wait for ' + esc(baseChecks.join(', ')) : 'no base-branch workflows required'}</p>`;
+        const ipSub = repoIgnorePathsEditorHtml(r, ipPatterns, ipLocked, ipEntry.filePatterns || []);
         // Fully forge-qualified so the row is unambiguous: github.ibm.com/org/repo.
         const displayName = ghHost + '/' + r;
-        return `<div class="config-list-item config-repo-row" style="align-items:center;gap:var(--sp-3)"><span data-action="setDefaultRepo" data-arg0="${esc(r)}" style="${starStyle}" title="${starTitle}">${isDefault ? '★' : '☆'}</span><span class="config-repo-name" title="${esc(displayName)}">${esc(displayName)}</span><label class="rt-check" title="${holdTitle}"><input type="checkbox" ${effectiveHold ? 'checked' : ''} ${selfAuthEnvLocked ? 'disabled' : ''} data-change-action="toggleRepoSelfAuthHold" data-arg0="${esc(r)}" data-arg-types="s,c"> Hold hive-authored PRs for human sign-off (#5117)</label>${inheritButton}${rtRow}${cbRow}<span style="${pillBase}" title="${pillTitle}">${pillLabel}</span><button class="remove-item" data-action="removeListItem" data-arg0="repos" data-arg1="list" data-arg2="${i}" data-arg-types="s,s,j">&#x2715;</button></div>` + ldSub + renderRepoWorkflowRow(r);
+        return `<div class="config-list-item config-repo-row" style="align-items:center;gap:var(--sp-3)"><span data-action="setDefaultRepo" data-arg0="${esc(r)}" style="${starStyle}" title="${starTitle}">${isDefault ? '★' : '☆'}</span><span class="config-repo-name" title="${esc(displayName)}">${esc(displayName)}</span><label class="rt-check" title="${holdTitle}"><input type="checkbox" ${effectiveHold ? 'checked' : ''} ${selfAuthEnvLocked ? 'disabled' : ''} data-change-action="toggleRepoSelfAuthHold" data-arg0="${esc(r)}" data-arg-types="s,c"> Hold hive-authored PRs for human sign-off (#5117)</label>${inheritButton}${rtRow}${cbRow}${opRow}<span style="${pillBase}" title="${pillTitle}">${pillLabel}</span><button class="remove-item" data-action="removeListItem" data-arg0="repos" data-arg1="list" data-arg2="${i}" data-arg-types="s,s,j">&#x2715;</button></div>` + dependencyRow + ipSub + ldSub + renderRepoWorkflowRow(r);
       }).join('');
       const hostNote = isGHE
         ? ` on <strong style="color:var(--indigo)">${esc(ghHost)}</strong> (GitHub Enterprise)`
@@ -1191,7 +1516,7 @@
           <div class="config-list-add" style="align-items:stretch">
             <div style="display:flex;flex:1;min-width:0;align-items:stretch;border:1px solid var(--border);border-radius:var(--r);overflow:hidden">
               <span style="display:inline-flex;align-items:center;padding:var(--sp-0) var(--sp-4);background:color-mix(in srgb, ${prefixColor} 12%, var(--surface));color:${prefixColor};font-size:0.78rem;font-weight:600;white-space:nowrap;border-right:1px solid var(--border)" title="This hive's forge — every repo must live on ${esc(ghHost)}">${esc(ghHost)}/</span>
-              <input type="text" id="cfg-repo-input" style="flex:1;min-width:0;border:none;border-radius:0" placeholder="org/repo or GitHub URL" data-keydown-action="addListItem" data-arg0="repos" data-arg1="list" data-arg2="cfg-repo-input" data-prevent="1" data-keys="Enter" title="GitHub repository in org/repo format (e.g. kubestellar/console) or a full GitHub URL. It must live on this hive's forge, ${esc(ghHost)} — saving a repo from a different org migrates this hive to that org. It will be monitored for issues, PRs, and CI status.">
+              <input type="text" id="cfg-repo-input" style="flex:1;min-width:0;border:none;border-radius:0" placeholder="org/repo or GitHub URL" data-keydown-action="addListItem" data-arg0="repos" data-arg1="list" data-arg2="cfg-repo-input" data-prevent="1" data-keys="Enter" title="GitHub repository in org/repo format (e.g. hivecommons/hive) or a full GitHub URL. It must live on this hive's forge, ${esc(ghHost)} — saving a repo from a different org migrates this hive to that org. It will be monitored for issues, PRs, and CI status.">
             </div>
             <button class="hv-btn btn-primary" data-action="addListItem" data-arg0="repos" data-arg1="list" data-arg2="cfg-repo-input" title="Add this repository to the monitored list">+ Add</button>
           </div>
@@ -1200,6 +1525,8 @@
         </div>
         <div class="settings-subsection-title mt-4">Reference repos ${yamlHint('project.reference_repos[]')} ${settingHelpMark('settings', 'repos', 'Reference repos', 'Repositories outside this project that agents may clone and read but do not manage: no queue, no kicks, no work items. Read-only by default; a write opt-in allows opening issues and/or PRs there with a credential the hive verifies on save. Post on other projects as (project.remote_write_identity) picks whether those posts appear as the hive bot or as you. A repo is either monitored above or a reference repo, never both.')}</div>
         <div id="cfg-reference-repos-host"><div class="fs-sm text-muted">Loading…</div></div>
+        <div class="settings-subsection-title mt-4">Parent auto-close ${yamlHint('repos.<key>.parent_autoclose')} ${settingHelpMark('settings', 'repos', 'Parent auto-close', 'Per repo: whether the hive closes a split-up parent issue once all of its children are closed. Close finished parents (default) skips parents labelled epic or hold; Also close epics and holds includes them; Never auto-close parents leaves every parent to a person. A parent a person reopened is never closed again, and issues marked as tracking issues are never auto-closed.')}</div>
+        <div id="cfg-parent-autoclose-host"><div class="fs-sm text-muted">Loading…</div></div>
         ${anyLabelDriven ? `<div class="ld-defaults" id="cfg-label-driven-defaults">
           <div class="config-toggle">
             <div class="config-toggle-switch ${ldApproval.trustOrgMembers !== false ? 'on' : ''} ${ldLocked ? 'disabled' : ''}" data-action="${ldLocked ? '' : 'toggleLabelDrivenTrustOrgMembers'}" data-arg-types="t" title="Prow's own rule: public members of the repo's org may apply the approval label. Off: only triage/write/maintain/admin collaborators and trusted bots."></div>
@@ -1240,6 +1567,58 @@
             </div>
           </div>
         </div>`;
+    }
+
+    /* Per-repo path ignore list (#21574): a textarea under the repo row, one
+       gitignore-style pattern per line. Empty is the default and the empty
+       state says so in words, not just a placeholder. Everything from config
+       is escaped. filePatterns are the extra patterns the repo's committed
+       .hiveignore adds (#22189); they are listed read-only because only a
+       commit to the repo changes them. */
+    function repoIgnorePathsEditorHtml(repo, patterns, locked, filePatterns) {
+      const list = Array.isArray(patterns) ? patterns : [];
+      const fileList = Array.isArray(filePatterns) ? filePatterns : [];
+      const fileHtml = fileList.length
+        ? `<p class="config-help">Also out of scope from the repo's committed <code>.hiveignore</code> (read-only, edit the file in the repo): ${fileList.map(p => '<code>' + esc(p) + '</code>').join(', ')}</p>`
+        : '';
+      const help = list.length
+        ? list.length + ' pattern(s) out of scope - .github/** and root metadata stay in scope.'
+        : 'No patterns: every path in this repo is in scope.';
+      return `<div class="config-list-item repo-ignore-paths" data-ignore-repo="${esc(repo)}">
+            <div class="config-field">
+              <label>Ignore paths ${yamlHint('project.repo_policies[].ignore_paths[]')} ${settingHelpMark('settings', 'repos', 'Ignore paths', `Paths this hive treats as out of scope in this repo even though the repo is watched. One gitignore-style pattern per line: a bare name matches at any depth, a pattern with a slash is relative to the repo root, ** crosses directories, and a trailing slash names a directory. Lanes skip ignored paths when listing files and building context, do not file issues about them, and do not open a PR whose diff touches only them. .github/** and root metadata (README, LICENSE, SECURITY, CODEOWNERS, ...) are never ignored, and a pattern that would match the whole tree is refused. Leave empty and every path in the repo is in scope.`)}</label>
+              <textarea rows="${Math.min(Math.max(list.length, 2), 8)}" spellcheck="false" ${locked ? 'disabled' : ''} placeholder="None - every path in this repo is in scope" data-change-action="setRepoIgnorePaths" data-arg0="${esc(repo)}" data-arg-types="s,v">${esc(list.join('\n'))}</textarea>
+              <p class="config-help">${esc(help)} Saving applies on the next kick or sweep, without a restart.</p>${fileHtml}
+            </div>
+          </div>`;
+    }
+
+    /* Per-repo path ignore list (#21574). The textarea saves on change with
+       its complete new list; the server re-validates every pattern and
+       refuses an overbroad or protected one, and its message is shown
+       as-is. An error repaints the tab so the box shows what was actually
+       stored. */
+    async function setRepoIgnorePaths(repo, value) {
+      const paths = String(value || '').split('\n').map(s => s.trim()).filter(Boolean);
+      try {
+        const resp = await fetch('/api/repos/ignore-paths', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo: repo, paths: paths })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+        if (_configState.data.repoIgnorePaths) {
+          _configState.data.repoIgnorePaths[repo] = { patterns: data.patterns || [], filePatterns: data.filePatterns || [] };
+        }
+        showToast(paths.length
+          ? ('Out of scope in ' + repo + ': ' + (data.patterns || []).length + ' pattern(s)')
+          : ('Every path in ' + repo + ' is in scope again'), 'success');
+        noteStatusMutation(data.minStatusSeq);
+      } catch (e) {
+        showToast('Ignore paths not saved: ' + (e && e.message ? e.message : 'network error'), 'error', true);
+        renderConfigTab('Repos');
+      }
     }
 
     /* Reference repos editor (#18136): project.reference_repos, loaded from
@@ -2129,7 +2508,7 @@
     // below names its docs page and anchor literally (settings_help test).
     function channelsToggle(group, key, on, label, yamlKey, mark) {
       return `<div class="config-toggle mt-3">
-          <div class="config-toggle-switch ${on ? 'on' : ''}" data-action="toggleChannelsFlag" data-arg0="${group}" data-arg1="${key}" data-arg-types="t,s,s" role="switch" aria-checked="${on ? 'true' : 'false'}"></div>
+          <div class="config-toggle-switch ${on ? 'on' : ''}" data-action="toggleChannelsFlag" data-arg1="${group}" data-arg2="${key}" data-arg-types="t,s,s" role="switch" aria-checked="${on ? 'true' : 'false'}"></div>
           <span class="config-toggle-label">${label} ${yamlHint(yamlKey)} ${mark}</span>
         </div>`;
     }

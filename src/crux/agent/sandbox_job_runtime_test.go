@@ -147,7 +147,15 @@ func TestJobOptionsFromConfig(t *testing.T) {
 		EnvFromSecrets:      []string{"artifact-registry"},
 		Volumes:             []config.SandboxJobVolume{{Name: "cache", Claim: "compile-cache", MountPath: "/cache", ReadOnly: true}},
 		TTLSeconds:          600,
+		WorkspaceTransport:  config.SandboxJobWorkspaceCopy,
+		RuntimeClassName:    "kata",
 	})
+	if got.WorkspaceTransport != config.SandboxJobWorkspaceCopy {
+		t.Errorf("workspace_transport not carried: %q", got.WorkspaceTransport)
+	}
+	if got.RuntimeClassName != "kata" {
+		t.Errorf("runtime_class_name not carried: %q", got.RuntimeClassName)
+	}
 	if got.WorkspaceClaim != "hive-data" || got.WorkspaceClaimMount != "/data" || got.ServiceAccount != "hive" || got.SchedulerName != "spyre-scheduler" || got.TTLSeconds != 600 {
 		t.Errorf("scalar fields not carried: %+v", got)
 	}
@@ -176,7 +184,7 @@ func TestJobOptionsFromConfig(t *testing.T) {
 // the executor and silently run the kick on the hive node.
 func TestJobLauncherDefaultsToKubejob(t *testing.T) {
 	m := NewManager(map[string]config.AgentConfig{}, quietTestLogger(), ProjectContext{})
-	l := m.jobLauncherLocked(config.SandboxJobConfig{WorkspaceClaim: "hive-data"}, 0)
+	l := m.jobLauncherLocked(config.SandboxJobConfig{WorkspaceClaim: "hive-data"}, 0, "")
 	if l == nil {
 		t.Fatal("jobLauncherLocked returned nil")
 	}
@@ -191,12 +199,36 @@ func TestJobLauncherDefaultsToKubejob(t *testing.T) {
 func TestJobLauncherSetsDeadlineFromKickTimeout(t *testing.T) {
 	m := NewManager(map[string]config.AgentConfig{}, quietTestLogger(), ProjectContext{})
 	const kickTimeout = 20 * time.Minute
-	l, ok := m.jobLauncherLocked(config.SandboxJobConfig{WorkspaceClaim: "hive-data"}, kickTimeout).(*kubejob.Launcher)
+	l, ok := m.jobLauncherLocked(config.SandboxJobConfig{WorkspaceClaim: "hive-data"}, kickTimeout, "").(*kubejob.Launcher)
 	if !ok {
 		t.Fatal("jobLauncherLocked did not return a kubejob launcher")
 	}
 	want := int64((kickTimeout + kubejob.DeadlineMargin) / time.Second)
 	if l.Options.ActiveDeadlineSeconds != want {
 		t.Fatalf("ActiveDeadlineSeconds = %d, want %d", l.Options.ActiveDeadlineSeconds, want)
+	}
+}
+
+// TestJobOptionsFromConfigRuntimeClassEnv: the env var overrides
+// job.runtime_class_name for the launcher.
+func TestJobOptionsFromConfigRuntimeClassEnv(t *testing.T) {
+	t.Setenv(config.SandboxJobRuntimeClassEnv, "kata-clh")
+	if got := JobOptionsFromConfig(config.SandboxJobConfig{RuntimeClassName: "kata"}).RuntimeClassName; got != "kata-clh" {
+		t.Errorf("RuntimeClassName = %q, want the env override kata-clh", got)
+	}
+}
+
+// The Job gets the cache root only as a template; the launcher narrows it to
+// the kick's own entry at launch (#23309).
+func TestJobOptionsVenvCacheIsEntryTemplate(t *testing.T) {
+	job := config.SandboxJobConfig{WorkspaceClaim: "hive-data"}
+	opts := jobOptionsForKick(job, time.Minute, "/data/cache/sandbox-venvs")
+	if opts.VenvCache == nil || opts.VenvCache.SubPath != "cache/sandbox-venvs" || opts.VenvCache.MountPath != "/data/cache/sandbox-venvs" {
+		t.Fatalf("VenvCache = %+v", opts.VenvCache)
+	}
+	for _, v := range opts.ExtraVolumes {
+		if v.Name == "hive-venv-cache" {
+			t.Fatalf("cache root mounted unconditionally: %+v", v)
+		}
 	}
 }

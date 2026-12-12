@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/hive/pkg/askai"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
 	spoke "github.com/hivecommons/hive/pkg/hub/spoke"
@@ -29,6 +30,7 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	}
 	s.deps = deps
 	s.surfaceLaunchCmdDegradations()
+	s.surfaceModelIDNormalizations()
 	s.loadSidebarFromDisk()
 	s.mergedLedger()
 	s.registerContributeRoutes()
@@ -36,18 +38,32 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	// handlers answer "not enabled" when deps.IssueClaims is nil.
 	s.registerClaimsRoutes()
 	s.registerWorkflowRoutes()
+	s.registerTaskWorkflowRoutes()
+	// Skin marketplace surface (RFC #22969 S-38): hub proxy, verified
+	// install, publish, rollback and pin. Routes register unconditionally;
+	// handlers answer "not enabled" when deps.SkinLibrary is nil.
+	s.registerSkinMarketplaceRoutes()
 	// Approval desk (RFC #4000). Routes register unconditionally; the handlers
 	// report "not enabled" when deps.ApprovalInbox is nil, so a disabled desk is
 	// an honest 200 the panel can render rather than a 404 that looks broken.
 	s.registerApprovalRoutes()
 	s.registerSwarmRoutes()
 	s.registerLogReadRoutes()
+	// Skins look layer (RFC #22969). Routes register unconditionally; with
+	// no saved documents they resolve to the built-in theme.
+	s.registerSkinRoutes()
 
 	s.mux.HandleFunc("GET /api/version", s.handleVersion)
 	s.mux.HandleFunc("GET /api/version/release-notes", s.handleVersionReleaseNotes)
 	s.mux.HandleFunc("GET /api/style", s.handleStyle)
 	s.mux.HandleFunc("GET /api/themes", s.handleThemesList)
 	s.mux.HandleFunc("GET /api/theme.css", s.handleThemeCSS)
+	s.mux.HandleFunc("GET /api/skins", s.handleSkinsList)
+	s.mux.HandleFunc("GET /api/skin.css", s.handleSkinCSS)
+	s.mux.HandleFunc("GET /api/skin/layout", s.handleSkinLayout)
+	s.mux.HandleFunc("POST /api/skins/import", s.handleSkinsImport)
+	s.mux.HandleFunc("GET /api/skins/{owner}/{slug}/{version}", s.handleSkinManifest)
+	s.mux.HandleFunc("DELETE /api/skins/{owner}/{slug}/{version}", s.handleSkinDelete)
 	s.mux.HandleFunc("GET /api/config", s.handleConfig)
 	s.mux.HandleFunc("GET /api/config/download", s.handleConfigDownload)
 	s.mux.HandleFunc("GET /api/config/export", s.handleConfigExport)
@@ -59,9 +75,12 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("GET /api/config/authorized-users", s.handleAuthorizedUsersList)
 	s.mux.HandleFunc("GET /api/config/dashboard/theme", s.handleDashboardThemeGet)
 	s.mux.HandleFunc("PUT /api/config/dashboard/theme", s.handleDashboardThemePut)
+	s.mux.HandleFunc("GET /api/config/dashboard/skin", s.handleDashboardSkinGet)
+	s.mux.HandleFunc("PUT /api/config/dashboard/skin", s.handleDashboardSkinPut)
 	s.mux.HandleFunc("PUT /api/config/variables/{name}", s.handleVariableUpsert)
 	s.mux.HandleFunc("DELETE /api/config/variables/{name}", s.handleVariableDelete)
 	s.mux.HandleFunc("GET /api/audit", s.handleAuditLog)
+	s.mux.HandleFunc("GET /api/audit/item", s.handleAuditItemHistory)
 	s.mux.HandleFunc("GET /api/advisor/records", s.handleAdvisorRecords)
 	s.mux.HandleFunc("GET /api/advisor/spend", s.handleAdvisorSpend)
 	s.mux.HandleFunc("GET /api/config/advisor", s.handleAdvisorSettingsGet)
@@ -69,6 +88,7 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("PUT /api/config/advisor/roles", s.handleAdvisorRolesPut)
 	s.mux.HandleFunc("PUT /api/config/advisor/agent/{name}", s.handleAdvisorAgentPut)
 	s.mux.HandleFunc("GET /api/providers/headroom", s.handleProvidersHeadroom)
+	s.mux.HandleFunc("GET /api/agents/identity", s.handleAgentsIdentity)
 	s.mux.HandleFunc("GET /api/presence", s.handlePresenceSnapshot)
 	s.mux.HandleFunc("POST /api/presence", s.handlePresence)
 	s.mux.HandleFunc("GET /api/prompt-history", s.handlePromptHistory)
@@ -85,6 +105,13 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("GET /api/feedback/nps/status", s.handleNPSStatus)
 	s.mux.HandleFunc("POST /api/feedback/nps", s.handleNPSSubmit)
 	s.mux.HandleFunc("POST /api/feedback/nps/issue", s.handleNPSIssue)
+	// Ask AI help (#19183): 404 unless ask is on and configured.
+	s.mux.HandleFunc("GET /api/ask/status", s.handleAskStatus)
+	s.mux.HandleFunc("PUT /api/ask/consent", s.handleAskConsent)
+	s.mux.HandleFunc("DELETE /api/ask/consent", s.handleAskConsent)
+	s.mux.HandleFunc("POST /api/ask", s.handleAsk)
+	s.mux.HandleFunc("GET /ask-panel.js", s.handleAskPanelAsset("text/javascript; charset=utf-8", askai.PanelJS))
+	s.mux.HandleFunc("GET /ask-panel.css", s.handleAskPanelAsset("text/css; charset=utf-8", askai.PanelCSS))
 	s.mux.HandleFunc("GET /api/feedback/status", s.handleFeedbackStatus)
 	s.mux.HandleFunc("POST /api/feedback/report", s.handleFeedbackReport)
 	s.mux.HandleFunc("GET /api/feedback/mine", s.handleFeedbackMine)
@@ -155,6 +182,9 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("GET /api/token-access", s.handleTokenAccess)
 	s.mux.HandleFunc("GET /api/tokens", s.handleTokens)
 	s.mux.HandleFunc("GET /api/cost", s.handleCost)
+	// ADR-0027 phase P4 (#21096): read-only wire-versus-transcript
+	// reconciliation report. 404s when the wire ledger knob is off.
+	s.mux.HandleFunc("GET /api/cost/reconcile", s.handleCostReconcile)
 	s.mux.HandleFunc("GET /api/repo-activity", s.handleRepoActivity)
 	s.mux.HandleFunc("GET /api/repo-cost", s.handleRepoCost)
 	// #12128: per-issue/PR/head-SHA launch attribution over the same collector.
@@ -191,6 +221,8 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("PUT /api/config/agent/{name}/general", s.handleAgentConfigGeneral)
 	s.mux.HandleFunc("PUT /api/config/agent/{name}/cadences", s.handleAgentConfigCadences)
 	s.mux.HandleFunc("PUT /api/config/agent/{name}/models", s.handleAgentConfigModels)
+	s.mux.HandleFunc("POST /api/config/agents/bulk-models", s.handleAgentConfigBulkModels)
+	s.mux.HandleFunc("GET /api/config/agents/bulk-models/last", s.handleBulkModelsLast)
 	s.mux.HandleFunc("PUT /api/config/agent/{name}/pipeline", s.handleAgentConfigPipeline)
 	s.mux.HandleFunc("PUT /api/config/agent/{name}/hooks", s.handleAgentConfigHooks)
 	s.mux.HandleFunc("PUT /api/config/agent/{name}/restrictions", s.handleAgentConfigRestrictions)
@@ -212,6 +244,11 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("GET /api/config/governor/cadence-scope", s.handleGovernorCadenceScopeGet)
 	s.mux.HandleFunc("PUT /api/config/governor/cadence-scope", s.handleGovernorCadenceScope)
 	s.mux.HandleFunc("POST /api/config/governor/cadence-templates", s.handleGovernorCadenceTemplates)
+	// Deterministic auto-balancer and Drain mode (hivecommons/hive#22459).
+	s.mux.HandleFunc("GET /api/flow-balance", s.handleFlowBalanceGet)
+	s.mux.HandleFunc("POST /api/flow-balance/apply", s.handleFlowBalanceApply)
+	s.mux.HandleFunc("GET /api/producers/hold", s.handleProducerHoldGet)
+	s.mux.HandleFunc("POST /api/producers/hold", s.handleProducerHold)
 	s.mux.HandleFunc("GET /api/config/governor/threshold-scaling", s.handleGovernorThresholdScalingGet)
 	s.mux.HandleFunc("PUT /api/config/governor/threshold-scaling", s.handleGovernorThresholdScaling)
 	s.mux.HandleFunc("PUT /api/config/governor/coverage-target", s.handleGovernorCoverageTarget)
@@ -320,6 +357,11 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	// Owner-facing webhook setup for the same tab: payload URL, events,
 	// secret generation and App-side hook creation (hivecommons/hive#18017).
 	s.registerGitHubWebhookSetupRoutes()
+	// GitLab and Gitea webhook receivers and sign-in (hivecommons/hive#22087):
+	// the receivers are public but secret-verified (api_forge_webhook.go),
+	// the sign-in legs are public but state-verified (api_forge_oauth.go).
+	s.registerForgeWebhookRoutes()
+	s.registerForgeOAuthRoutes()
 
 	s.mux.HandleFunc("GET /api/agents", s.handleAgentsList)
 	s.mux.HandleFunc("POST /api/agents", s.handleAgentCreate)
@@ -342,6 +384,7 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("POST /api/repos/pause", s.handleRepoPause)
 	s.mux.HandleFunc("POST /api/repos/resume", s.handleRepoResume)
 	s.mux.HandleFunc("POST /api/repos/auto-merge", s.handleRepoAutoMerge)
+	s.mux.HandleFunc("POST /api/repos/open-prs", s.handleRepoOpenPRs)
 	s.mux.HandleFunc("GET /api/repos/pauses", s.handleRepoPauses)
 	s.mux.HandleFunc("GET /api/repos/merge-strategy", s.handleRepoMergeStrategyGet)
 	s.mux.HandleFunc("POST /api/repos/merge-strategy", s.handleRepoMergeStrategySet)
@@ -351,6 +394,7 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	// monitor's ✓ badge remembers them (operator_actions.go).
 	s.mux.HandleFunc("GET /api/repos/{owner}/{repo}/items/{number}", s.handleRepoItemDetail)
 	s.mux.HandleFunc("POST /api/repos/{owner}/{repo}/items/{number}/hold", s.recordOperatorAction(s.handleRepoItemHold))
+	s.mux.HandleFunc("POST /api/repos/{owner}/{repo}/items/{number}/sha-waiver", s.handleRepoItemSHAWaiver)
 	s.mux.HandleFunc("POST /api/repos/{owner}/{repo}/items/{number}/decision", s.recordOperatorAction(s.handleRepoItemDecision))
 	s.mux.HandleFunc("POST /api/repos/{owner}/{repo}/items/{number}/sentinel-confirm", s.recordOperatorAction(s.handleRepoItemSentinelConfirm))
 	// Per-item maintainer notes shared across the hive's maintainers
@@ -520,6 +564,7 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("POST /api/beads/reset/{agent}", s.handleBeadsResetAgent)
 
 	s.mux.HandleFunc("GET /api/auth/token", s.handleAuthToken)
+	s.mux.HandleFunc("POST /api/auth/github-link/revoke", s.handleGitHubLinkRevoke)
 
 	// Watchdog activity readout for the Health tab (#7254): the watchdog-*
 	// audit actions in a trailing window, bucketed per day, plus per-agent
@@ -560,6 +605,14 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("POST /api/runs/{key}/abandon", s.handleRunAbandon)
 	// Settings → Compliance framework picker (#11080, api_compliance_settings.go).
 	s.mux.HandleFunc("PUT /api/config/governor/compliance", s.handleComplianceFrameworksPut)
+	// Settings → Features → Chat → Config assist toggle (#19979, api_chat_config_assist.go).
+	s.mux.HandleFunc("GET /api/config/chat/config-assist", s.handleChatConfigAssistGet)
+	s.mux.HandleFunc("PUT /api/config/chat/config-assist", s.handleChatConfigAssistPut)
+	// Chat config assist card Dismiss (#19978, api_chat_config_proposal.go).
+	s.mux.HandleFunc("POST /api/chat/config-proposals/{id}/decline", s.handleChatConfigProposalDecline)
+	// Chat config assist card Undo (#19985, api_chat_config_apply.go): returns
+	// the reverse proposal the card then applies like any other.
+	s.mux.HandleFunc("POST /api/chat/config-proposals/{id}/undo", s.handleChatConfigProposalUndo)
 	// Write-back containment (api_writeback.go): suppressed-write drill-down
 	// and the sentinel findings held internally, written or not.
 	s.mux.HandleFunc("GET /api/writeback/suppressed", s.handleWritebackSuppressed)
@@ -567,6 +620,15 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	// Issues close-on-merge closed on a PR that left them open
 	// (api_close_on_merge_audit.go): a read-only list to reopen by hand.
 	s.mux.HandleFunc("GET /api/close-on-merge/wrong-closes", s.handleCloseOnMergeWrongCloses)
+	// Sentinel release feedback (api_sentinel_refinements.go): the Security
+	// tab's proposed rule refinements from recorded maintainer releases
+	// (#22246, #22247). The confirm and revert mutations write
+	// `sentinel.refinements` in hive.yaml; dismiss remembers the decision
+	// next to the recorded releases.
+	s.mux.HandleFunc("GET /api/sentinel/refinements", s.handleSentinelRefinementsGet)
+	s.mux.HandleFunc("POST /api/sentinel/refinements/confirm", s.handleSentinelRefinementsConfirm)
+	s.mux.HandleFunc("POST /api/sentinel/refinements/revert", s.handleSentinelRefinementsRevert)
+	s.mux.HandleFunc("POST /api/sentinel/refinements/dismiss", s.handleSentinelRefinementsDismiss)
 	// Merge-hotspot advisor (api_hotspots.go): files repeatedly touched by
 	// concurrent PRs and the modularize issues filed for them.
 	s.mux.HandleFunc("GET /api/hotspots", s.handleHotspots)
@@ -597,6 +659,14 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	// project.reference_repos editor on the Repos tab (#18136, api_config_reference_repos.go).
 	s.mux.HandleFunc("GET /api/config/reference-repos", s.handleReferenceReposGet)
 	s.mux.HandleFunc("PUT /api/config/reference-repos", s.handleReferenceReposPut)
+	// repos.<repo>.parent_autoclose editor on the Repos tab (#19070, api_config_parent_autoclose.go).
+	s.mux.HandleFunc("GET /api/config/repos/parent-autoclose", s.handleParentAutoCloseGet)
+	s.mux.HandleFunc("PUT /api/config/repos/parent-autoclose", s.handleParentAutoClosePut)
+	// review_feedback.rules.* editor on the Features tab (#19135, api_config_review_rules.go).
+	s.mux.HandleFunc("GET /api/config/review-feedback/rules", s.handleReviewRulesGet)
+	s.mux.HandleFunc("PUT /api/config/review-feedback/rules", s.handleReviewRulesPut)
+	s.mux.HandleFunc("GET /api/config/review-feedback/retry", s.handleReviewRetryGet)
+	s.mux.HandleFunc("PUT /api/config/review-feedback/retry", s.handleReviewRetryPut)
 	// project.remote_write_identity on the same Settings section (#18516, api_config_remote_write_identity.go).
 	s.mux.HandleFunc("PUT /api/config/reference-repos/write-identity", s.handleRemoteWriteIdentityPut)
 	// The hive owner's GitHub identity for remote repos (#18197,
@@ -605,6 +675,10 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	s.mux.HandleFunc("POST /api/github-owner-identity/start", s.handleOwnerIdentityStart)
 	s.mux.HandleFunc("POST /api/github-owner-identity/poll", s.handleOwnerIdentityPoll)
 	s.mux.HandleFunc("DELETE /api/github-owner-identity", s.handleOwnerIdentityDelete)
+	// Write-only PAT rotation for PAT-mode hives (#19633,
+	// api_github_token.go): status and replace, never read back.
+	s.mux.HandleFunc("GET /api/github-token", s.handleGitHubTokenGet)
+	s.mux.HandleFunc("PUT /api/github-token", s.handleGitHubTokenPut)
 	// Owner-approved prompt/definition source repos (#18490,
 	// api_config_prompt_sources.go).
 	s.mux.HandleFunc("GET /api/config/prompt-sources", s.handlePromptSourcesGet)
@@ -612,6 +686,58 @@ func (s *Server) RegisterAPI(deps *Dependencies) {
 	// Agents discovered in managed repos' .hive/agents/ (#18491,
 	// api_repo_agents.go): list, approve, reject, rescan.
 	s.registerRepoAgentRoutes()
+	s.registerVersionContainsRoute()
+	// Per-kick outcome record (#18916, api_kick_outcomes.go).
+	s.registerKickOutcomeRoutes()
+	// The merged ledger over a window (merged_prs_api.go).
+	s.registerMergedPRsRoute()
+	// What a pack level needs before applying it (#20520, api_packs.go).
+	s.mux.HandleFunc("GET /api/packs/{level}/preflight", s.handlePackPreflight)
+	// Input classifier outcome counts for the Input Defense card (#20765,
+	// api_ioscan_classifier_outcomes.go).
+	s.registerIoscanClassifierOutcomeRoutes()
+	// Read-only session taint view (#20799, api_session_taint.go).
+	s.registerSessionTaintRoutes()
+	// Scanner config is a top-level Config field (Config.Scanner); its Settings
+	// control sits beside the reviewer autoscale control on the Features tab.
+	// Registered last so the api-reference citations below this block stay put.
+	// See api_config_scanner.go (hivecommons/hive#21296).
+	s.mux.HandleFunc("GET /api/config/scanner", s.handleScannerConfigGet)
+	s.mux.HandleFunc("PUT /api/config/scanner", s.handleScannerConfigPut)
+	// Restart the hive on its current image through the host bridge (#21686,
+	// deployment_restart.go). Registered last for the same reason.
+	s.registerHiveRestartRoutes()
+	// Timed governor boost: start, stop and read (#21675,
+	// api_governor_boost.go). Registered last for the same reason.
+	s.registerGovernorBoostRoutes()
+	// Per-repo path ignore list (#21574, api_repo_ignore_paths.go).
+	// Registered last so the api-reference citations stay put.
+	s.mux.HandleFunc("POST /api/repos/ignore-paths", s.handleRepoIgnorePaths)
+	// CI cost per repo (#22642, api_ci_cost.go). Registered last for the
+	// same reason.
+	s.mux.HandleFunc("GET /api/ci-cost", s.handleCICost)
+	// Settings → Skills: the server-side /data/skills registry browser and
+	// editor, because a hosted user has no PVC access to the directory
+	// (#22797, api_config_skills.go). Registered last so the api-reference
+	// citations stay put.
+	s.registerSkillsRoutes()
+	// Widget surface (RFC #22969 S-51) and the PWA manifest (S-19).
+	// Registered last so the api-reference citations stay put.
+	s.mux.HandleFunc("GET /api/widget/skin", s.handleWidgetSkin)
+	s.mux.HandleFunc("GET /api/widget/export", s.handleWidgetExport)
+	// Focused desktop widgets (RFC #22969 S-51 follow-up): one aggregate panel
+	// each, read-only and token-authenticated like the summary and the skin.
+	s.mux.HandleFunc("GET "+widgetActivityPath, s.handleWidgetActivity)
+	s.mux.HandleFunc("GET "+widgetCostPath, s.handleWidgetCost)
+	s.mux.HandleFunc("GET "+widgetGovernorPath, s.handleWidgetGovernor)
+	s.mux.HandleFunc("GET "+widgetContributorsPath, s.handleWidgetContributors)
+	s.mux.HandleFunc("GET "+widgetCustomersPath, s.handleWidgetCustomers)
+	s.mux.HandleFunc("GET "+widgetActivityDetailPath, s.handleWidgetActivityDetail)
+	// The manifest is served with the display member resolved from
+	// dashboard.pwa_display; the exact path wins over the static "GET /"
+	// file server, and it is not an /api/ path, so the OpenAPI parity scan
+	// ignores it like the other page routes.
+	s.mux.HandleFunc("GET /manifest.webmanifest", s.handleManifestWebmanifest)
 }
 
 var (
@@ -816,10 +942,34 @@ func (s *Server) saveConfig() error {
 	if s.deps == nil || s.deps.Config == nil || s.deps.Config.SourcePath == "" {
 		return nil
 	}
+	return s.saveConfigWith(s.deps.Config.Save)
+}
+
+// errNoConfigSource is what saveConfigStrict reports for a hive whose config
+// has no source path: saveConfig would silently skip the write and the change
+// would live only in memory until the next restart or reload (#19847).
+var errNoConfigSource = errors.New("this hive has no writable config source, so the change would be lost on restart")
+
+// saveConfigStrict is saveConfig for handlers that report the save to the
+// caller. Unlike saveConfig it refuses a config with no source path instead
+// of reporting success, and it returns the HTTP status for the failure: 409
+// when there is nothing writable to save to, 500 when the write failed. The
+// caller rolls back its in-memory change on any error.
+func (s *Server) saveConfigStrict() (int, error) {
+	if s.deps == nil || s.deps.Config == nil || s.deps.Config.SourcePath == "" {
+		return http.StatusConflict, errNoConfigSource
+	}
+	if err := s.saveConfigWith(s.deps.Config.Save); err != nil {
+		return http.StatusInternalServerError, err
+	}
+	return http.StatusOK, nil
+}
+
+func (s *Server) saveConfigWith(save func() error) error {
 	if s.deps.SkipReloadFunc != nil {
 		s.deps.SkipReloadFunc()
 	}
-	if err := s.deps.Config.Save(); err != nil {
+	if err := save(); err != nil {
 		return err
 	}
 	if s.deps.Governor != nil {
@@ -1485,6 +1635,16 @@ func (s *Server) handleQueuePRAutoMerge(w http.ResponseWriter, r *http.Request) 
 	}
 	if strings.EqualFold(author, user) {
 		jsonError(w, "users cannot queue their own pull requests", http.StatusForbidden)
+		return
+	}
+	// QueuePRAutoMerge submits the App's APPROVE review: on a PR wearing the
+	// sentinel label that is an approval past a person's gate (#20605), so
+	// it is refused like merge-now and queue-merge.
+	if on, err := s.pullRequestSentinelLabels(r.Context(), repo, number); err != nil {
+		jsonError(w, "reading the pull request labels: "+err.Error(), http.StatusBadGateway)
+		return
+	} else if len(on) > 0 {
+		jsonError(w, sentinelMergeRefusal(number, on[0]), http.StatusConflict)
 		return
 	}
 	if err := s.deps.GHClient.QueuePRAutoMerge(r.Context(), repo, number, user); err != nil {

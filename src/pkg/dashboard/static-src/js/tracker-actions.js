@@ -57,7 +57,7 @@
     // is not generic: a row offers it either from the nudge (`adoption`)
     // or as a server decision option (a contributor PR's DCO / fixer
     // exhaustion, where it replaced "re-author"), never both.
-    const STAGE_TRACKER_GENERIC_ACTIONS = ['hold', 'release', 'retry', 'needs-human', 'accept-triage', 'open', 'copy', 'decide:delegate', 'decide:delegate-all', 'decide:close-issue'];
+    const STAGE_TRACKER_GENERIC_ACTIONS = ['hold', 'release', 'sha-waive', 'sha-restore', 'retry', 'needs-human', 'accept-triage', 'open', 'copy', 'decide:delegate', 'decide:delegate-all', 'decide:close-issue'];
     const _stageTrackerCloseIssueBusy = new Set();
     // Accept triage shows on an issue the chevron calls "Triage needed":
     // stage 015, or the needs-triage pill on a pre-claim stage (010 / 017 /
@@ -289,7 +289,8 @@
         out.push({ id: 'decide:close-superseded', label: 'Close as superseded by…', enabled, why, danger: true });
         out.push({ id: 'decide:close-wontfix', label: "Won't fix…", enabled, why, danger: true });
         out.push({ id: 'decide:direction', label: 'Give direction…', enabled, why });
-        return out;
+        // A head whose CI or review is still running is not decided on yet.
+        return typeof stageTrackerMidFlightApply === 'function' ? stageTrackerMidFlightApply(out, item) : out;
       }
       out.push({ id: 'decide:approve', label: 'Approve direction', enabled, why });
       out.push({ id: 'decide:direction', label: 'Send back to the hive…', enabled, why });
@@ -364,13 +365,36 @@
       ctx = ctx || {};
       const who = ctx.login ? '@' + ctx.login : 'you';
       const when = stageTrackerNextPassWord(stageTrackerNextPassLeftMs(item, nowMs || Date.now(), governor));
-      return 'adds `' + stageTrackerTriageLabel(item) + '` as ' + who + '; the hive takes it on its next pass' + (when ? ' (' + when + ')' : '');
+      // Guarded: fixtures lift this function by name without the helper.
+      const pr = typeof stageTrackerTriagePRNumber === 'function' ? stageTrackerTriagePRNumber(item) : 0;
+      // Accepting the issue is also what lifts the open PR's merge-side
+      // reporter-trust hold (hivecommons/hive#19843).
+      const lifts = pr ? '; PR #' + pr + ' can then be reviewed and merged' : '';
+      return 'adds `' + stageTrackerTriageLabel(item) + '` as ' + who + '; the hive takes it on its next pass' + (when ? ' (' + when + ')' : '') + lifts;
+    }
+    // Pure: the open contributor PR number on an issue waiting on triage
+    // (the payload's triage_pr), or 0.
+    function stageTrackerTriagePRNumber(item) {
+      if (!item || item.kind === 'pr' || !item.triage_pr || typeof item.triage_pr !== 'object') return 0;
+      return Number(item.triage_pr.number) || 0;
+    }
+    // Pure: the "Open contributor PR #N" menu entry under Accept triage, or
+    // null when the issue has no open contributor PR. It opens the PR on
+    // GitHub; the review itself happens there.
+    function stageTrackerTriagePRAction(item) {
+      const n = stageTrackerTriagePRNumber(item);
+      if (!n) return null;
+      const url = String(item.triage_pr.url || '');
+      const by = item.triage_pr.author ? ' by @' + item.triage_pr.author : '';
+      return { id: 'open:triage-pr', label: 'Open contributor PR #' + n, hint: 'review the PR' + by + ' on GitHub', enabled: !!url, why: url ? '' : 'No GitHub link', url, lead: true };
     }
     // Pure: the item as it reads once triage is accepted — 010 Actionable,
     // the needs-triage pill and the 👤 next-move gone — for the optimistic
     // re-render before the tracker's next payload confirms it.
     function stageTrackerTriageAccepted(item) {
       const next = Object.assign({}, item);
+      // Accepted: the contributor PR is ordinary covering work now.
+      delete next.triage_pr;
       next.modifiers = (Array.isArray(item.modifiers) ? item.modifiers : []).filter(m => m !== 'needs-triage');
       if ((Number(item.stage) || 0) === STAGE_TRACKER_TRIAGE_STAGE) {
         next.stage = STAGE_TRACKER_ACTIONABLE_STAGE;
@@ -461,7 +485,14 @@
       const nested = stageTrackerNestedOpenPRs(item);
       if (nested.length >= STAGE_TRACKER_DELEGATE_ALL_MIN) {
         const can = write && !!ctx.user;
-        out.push({ id: 'decide:delegate-all', label: 'Let hive decide — all ' + nested.length + ' PRs', hint: 'per PR', enabled: can, why: can ? '' : STAGE_TRACKER_WHY_WRITE, prs: nested.map(p => p.number) });
+        // PRs whose CI or review is still running on the current head are
+        // skipped by the fan-out (the server answers each one no-effect);
+        // when every PR is mid-flight the action is disabled with the reason
+        // (hivecommons/hive#18889).
+        const flying = typeof stageTrackerMidFlightOf === 'function' ? nested.filter(stageTrackerMidFlightOf) : [];
+        const allFlying = flying.length === nested.length;
+        const flightWhy = allFlying ? 'Every PR is still waiting: ' + flying.map(p => '#' + p.number + ' ' + stageTrackerMidFlightOf(p).text).join('; ') : '';
+        out.push({ id: 'decide:delegate-all', label: 'Let hive decide — all ' + nested.length + ' PRs', hint: flying.length && !allFlying ? 'per PR · skips ' + flying.length + ' still running' : 'per PR', enabled: can && !allFlying, why: !can ? STAGE_TRACKER_WHY_WRITE : flightWhy, prs: nested.map(p => p.number) });
       }
       // The row asks the human for something (decision_needed on the item
       // or its one asking nested PR): the server's answers lead the menu,
@@ -478,6 +509,10 @@
       // hold): the ask the row makes has its answer first.
       const triage = stageTrackerTriageNeeded(item);
       if (triage) out.push({ id: 'accept-triage', label: 'Accept triage', hint: stageTrackerTriageHint(item, ctx, ctx.nowMs, ctx.governor), enabled: write, why: write ? '' : STAGE_TRACKER_WHY_WRITE, lead: true });
+      // An untriaged issue with an open contributor PR (hivecommons/hive#19843):
+      // the PR to review sits right under Accept triage.
+      const triagePR = triage && typeof stageTrackerTriagePRAction === 'function' ? stageTrackerTriagePRAction(item) : null;
+      if (triagePR) out.push(triagePR);
       // An advisory issue (hivecommons/hive#15381) asks for one thing:
       // read it, then close it. "Close now" leads; it is the existing
       // decision close path with the verdict `close-read`. A checklist the
@@ -505,6 +540,13 @@
       out.push(has('hold')
         ? { id: 'release', label: 'Release hold', enabled: write, why: write ? '' : STAGE_TRACKER_WHY_WRITE, sep: triage && !target }
         : { id: 'hold', label: 'Hold', enabled: write, why: write ? '' : STAGE_TRACKER_WHY_WRITE, sep: triage && !target });
+      // A SHA-held issue (needs-sha) offers the override next to the hold
+      // actions: Waive SHA requirement, then Restore once it is waived
+      // (hivecommons/hive#18866). Same roles as releasing a hold.
+      const shaHold = typeof stageTrackerSHAHoldOf === 'function' ? stageTrackerSHAHoldOf(item) : null;
+      if (shaHold) out.push(shaHold.state === 'waived'
+        ? { id: 'sha-restore', label: 'Restore SHA requirement', enabled: write, why: write ? '' : STAGE_TRACKER_WHY_WRITE }
+        : { id: 'sha-waive', label: 'Waive SHA requirement', hint: 'hive works it without a SHA', enabled: write, why: write ? '' : STAGE_TRACKER_WHY_WRITE });
       out.push({ id: 'retry', label: 'Re-evaluate now', hint: 'rescan', enabled: true, why: '' });
       // A model-bound row whose state the model hands to an agent profile
       // (cncf/techdocs#395): the owner can send it now.
@@ -547,11 +589,24 @@
         const enabled = !!decide.enabled && !!o.enabled;
         return Object.assign({}, o, { target: decide.target, enabled, why: enabled ? '' : (decide.enabled ? o.why : decide.why) });
       }
+      const fallback = stageTrackerFallbackLead(item, actions);
+      if (fallback) return fallback;
+      if (typeof stageTrackerDevWarn === 'function' && stageTrackerMaintainerMoved(item)) stageTrackerDevWarn('row ' + stageTrackerRefOf(item) + ' waits on the maintainer but offers no lead action');
+      return null;
+    }
+    // Pure: the lead when nothing else leads: Adopt, Adopt now or Let hive
+    // decide — all N PRs, from the row's ⋯ actions. Adopt now never leads on
+    // a person's PR (author_kind 'human', or takeover.person on a linked
+    // sub-row): taking over a person's work is an
+    // explicit operator choice, so it stays in the ⋯ menu only
+    // (hivecommons/hive#19645).
+    function stageTrackerFallbackLead(item, actions) {
+      const human = !!item && (item.author_kind === 'human' || !!(item.takeover && item.takeover.person));
       for (const id of ['decide:adopt', 'decide:adopt-now', 'decide:delegate-all']) {
-        const a = actions.find(x => x.id === id);
+        if (id === 'decide:adopt-now' && human) continue;
+        const a = (actions || []).find(x => x.id === id);
         if (a && (a.enabled || id !== 'decide:adopt-now')) return a;
       }
-      if (typeof stageTrackerDevWarn === 'function' && stageTrackerMaintainerMoved(item)) stageTrackerDevWarn('row ' + stageTrackerRefOf(item) + ' waits on the maintainer but offers no lead action');
       return null;
     }
     // Pure: whether the server says the next move is the maintainer's.
@@ -864,7 +919,14 @@
     function stageTrackerOpenMenu(items, at) {
       stageTrackerCloseMenu(false);
       if (!items.length) return;
-      const actions = items.length === 1 ? stageTrackerRowActions(items[0], stageTrackerActionCtx(items[0].repo)) : stageTrackerSelectionActions(items, stageTrackerActionCtx);
+      let actions = items.length === 1 ? stageTrackerRowActions(items[0], stageTrackerActionCtx(items[0].repo)) : stageTrackerSelectionActions(items, stageTrackerActionCtx);
+      // Phone rows fold the gate verbs into this one kebab menu: every
+      // reason-bound verb stays visible with its reason, and bulk selection
+      // enters through "Select multiple rows" rather than a permanent
+      // checkbox on every card.
+      if (items.length === 1 && typeof stageTrackerPhoneMenuExtras === 'function' && stageTrackerPhoneLayout()) {
+        actions = stageTrackerPhoneMenuExtras(items[0], stageTrackerActionCtx(items[0].repo), actions);
+      }
       if (items.length === 1 && stageTrackerMenuOffersDelegate(actions)) stageTrackerPrefetchDelegatePlan(items[0]);
       const head = items.length === 1 ? stageTrackerRefOf(items[0]) + (items[0].title ? ' · ' + items[0].title : '') : items.length + ' selected';
       const tpl = document.createElement('template');
@@ -914,6 +976,11 @@
           const open = b.getAttribute('aria-expanded') === 'true';
           b.setAttribute('aria-expanded', open ? 'false' : 'true');
           if (!open) stageTrackerMenuFocus(el, 1, b);
+          return;
+        }
+        if (act === 'select-multiple') {
+          stageTrackerCloseMenu(true);
+          if (typeof stageTrackerEnterSelectMode === 'function') stageTrackerEnterSelectMode(m.items[0]);
           return;
         }
         stageTrackerCloseMenu(true);
@@ -1160,7 +1227,14 @@
       if (p.el.parentNode) p.el.parentNode.removeChild(p.el);
       const trig = stageTrackerDecisionTrigger(p.key);
       if (trig) trig.setAttribute('aria-expanded', 'false');
-      if (refocus && trig && typeof trig.focus === 'function') trig.focus();
+      // Focus goes back to the trigger without reopening the popover: its
+      // focusin would pin it open again, so Esc never closed it and a
+      // picked action (Let hive decide) left a stale popover behind the
+      // preview, showing through the phone's full-screen sheet.
+      if (refocus && trig && typeof trig.focus === 'function') {
+        trig._hamDecisionRefocus = true;
+        try { trig.focus(); } finally { trig._hamDecisionRefocus = false; }
+      }
     }
     function stageTrackerDecisionTrigger(key) {
       const el = document.getElementById('activity-monitor-panel');
@@ -1251,7 +1325,15 @@
         stageTrackerCloseDecisionPop(false);
       }, STAGE_TRACKER_DECISION_LEAVE_MS);
     }
+    // A press on the trigger focuses it before its click lands (a tap on a
+    // phone: pointerdown, pointerup, focusin, click). The focusin used to
+    // pin the popover open and the click then read "already pinned" and
+    // closed it, so on a touch screen the popover, and the Let hive decide
+    // it leads with, never stayed up. Focus that a press caused within
+    // this window leaves the opening to the click.
+    const STAGE_TRACKER_DECISION_PRESS_FOCUS_MS = 1500;
     function stageTrackerWireDecisionPop(el) {
+      let pressed = null;
       el.addEventListener('pointerover', e => {
         const b = e.target.closest ? e.target.closest('.ham-decision-trigger') : null;
         if (b && el.contains(b) && e.pointerType !== 'touch') stageTrackerOpenDecisionPop(b, false);
@@ -1260,12 +1342,19 @@
         const b = e.target.closest ? e.target.closest('.ham-decision-trigger') : null;
         if (b) stageTrackerDecisionPopLeave();
       });
+      el.addEventListener('pointerdown', e => {
+        const b = e.target.closest ? e.target.closest('.ham-decision-trigger') : null;
+        pressed = b ? { b, at: Date.now() } : null;
+      });
       el.addEventListener('focusin', e => {
         const b = e.target.closest ? e.target.closest('.ham-decision-trigger') : null;
-        if (b) stageTrackerOpenDecisionPop(b, true);
+        if (!b || b._hamDecisionRefocus) return;
+        if (pressed && pressed.b === b && Date.now() - pressed.at < STAGE_TRACKER_DECISION_PRESS_FOCUS_MS) return;
+        stageTrackerOpenDecisionPop(b, true);
       });
       el.addEventListener('click', e => {
         const b = e.target.closest ? e.target.closest('.ham-decision-trigger') : null;
+        pressed = null;
         if (!b || e.metaKey || e.ctrlKey || e.shiftKey) return;
         e.preventDefault(); e.stopPropagation();
         if (_stageTrackerDecisionPop && _stageTrackerDecisionPop.key === b.dataset.hamDecision && _stageTrackerDecisionPop.pinned) { stageTrackerCloseDecisionPop(false); return; }
@@ -1284,6 +1373,9 @@
       _stageTrackerSelAnchor = next.anchor;
       stageTrackerApplySelection(el, _stageTrackerSel);
       stageTrackerRenderSelBar();
+      // Selecting nothing leaves the phone's bulk-selection mode: the
+      // checkboxes fold away and the row kebab is the only tool again.
+      if (_stageTrackerSel.size === 0 && typeof stageTrackerSelectMode === 'function') stageTrackerSelectMode(false);
     }
     function hamSelectClick(e, btn) {
       const sub = btn && btn.closest ? btn.closest('[data-ham-sub-key]') : null;
@@ -1302,6 +1394,7 @@
       const el = document.getElementById('activity-monitor-panel');
       if (el) stageTrackerApplySelection(el, _stageTrackerSel);
       stageTrackerRenderSelBar();
+      if (typeof stageTrackerSelectMode === 'function') stageTrackerSelectMode(false);
     }
     function hamSelAction(id, btn) {
       if (btn && btn.getAttribute('aria-disabled') === 'true') return;
@@ -1356,7 +1449,9 @@
       const type = item.kind === 'pr' ? 'pr' : 'issue';
       switch (id) {
         case 'hold': return { url: '/api/repos/' + seg + '/items/' + n + '/hold', body: { held: true, type } };
-        case 'release': return { url: '/api/repos/' + seg + '/items/' + n + '/hold', body: { held: false, type } };
+        case 'release': return { url: '/api/repos/' + seg + '/items/' + n + '/hold', body: { held: false, type, head: item.head || '' } };
+        case 'sha-waive': return item.kind === 'pr' ? null : { url: '/api/repos/' + seg + '/items/' + n + '/sha-waiver', body: { waived: true } };
+        case 'sha-restore': return item.kind === 'pr' ? null : { url: '/api/repos/' + seg + '/items/' + n + '/sha-waiver', body: { waived: false } };
         case 'retry': return { url: '/api/repos/rescan', body: {}, once: true };
         case 'wf-dispatch': return { url: '/api/workflows/dispatch', body: { repo: item.repo, number: n } };
         case 'needs-human': return { url: '/api/review/pipeline/' + seg + '/' + n + '/send-to-human', body: { reason: payload.comment || ('flagged from the activity monitor for ' + stageTrackerRefOf(item)) } };
@@ -1550,8 +1645,17 @@
         pending.push(pend);
         stageTrackerClearActionFailure(it);
         try {
-          const r = await fetch(req.url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body) });
+          let r = await fetch(req.url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body) });
           let data = await r.json().catch(() => ({}));
+          // An open change request (hivecommons/hive#20067): the server
+          // names it first; the decision proceeds only with a reason the
+          // operator types, which the hive audits.
+          if (r.status === 409 && data && data.needs_override_reason === true && typeof hivePrompt === 'function') {
+            const reason = await hivePrompt({ title: 'Open change request on ' + stageTrackerRefOf(it), label: data.error || 'This pull request has an open change request.', placeholder: 'Reason for proceeding anyway', confirmLabel: 'Override and continue', validate: v => v ? true : 'A reason is required to override.' });
+            if (!reason) throw new Error(data.error || 'open change request');
+            r = await fetch(req.url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({}, req.body, { override_reason: reason, override_review_ids: (data.change_requests || []).map(c => c.review_id) })) });
+            data = await r.json().catch(() => ({}));
+          }
           if (!r.ok) throw new Error(stageTrackerActionError(r.status, data));
           if (id === 'accept-triage' && data.ok !== true) throw new Error(data.error || 'The server did not confirm the triage handoff');
           if (id === 'decide:close-issue' && data.status !== 'closed' && data.status !== 'refused') throw new Error(data.error || 'The server did not confirm that the issue closed');
@@ -1664,7 +1768,7 @@
     // flagged PR, so the operator reads the security reason before
     // choosing Approve; '' when nothing in items is flagged.
     function stageTrackerSentinelPreface(items) {
-      return (items || []).filter(it => it && it.sentinel_alert && !it.sentinel_notice).map(it => '⚠ ' + stageTrackerRefOf(it) + ' — ' + stageTrackerSentinelTipWithPaths(it)).join('\n');
+      return (items || []).filter(stageTrackerSentinelAlertOpen).map(it => '⚠ ' + stageTrackerRefOf(it) + ' — ' + stageTrackerSentinelTipWithPaths(it)).join('\n');
     }
     // Every confirm a row action raises can be opted out of per browser,
     // per action id (the dialog's "Don't ask again for this action" box;
@@ -1752,13 +1856,17 @@
     }
     // Pure: one view model for every decision the preview can show — a
     // PR or an issue; direction, adopt, close, approve, recommend-only.
-    //   { title, subject, finding, decisions: [{ ref, sentence, why, next[], saw[], rule, rationale }],
+    //   { title, subject, finding, decisions: [{ ref, sentence, why, unchecked, next[], saw[], rule, rationale }],
     //     ruledOut[], rails, mergeable, mergeWhy, mergeAction, mergeLabel, danger }
     // saw is the plan's "What hive saw" facts ({label, value, state}); rule
     // and rationale are the rule that decided and its whole reason. All three
     // sit under Details, so the visible budget is unchanged.
+    // The finding is the row's sentinel preface, or, when the row predates
+    // the alert, the plan's own sentinel_finding: the chip and the danger
+    // primary follow the server's sentinel label either way.
     function stageTrackerDelegatePlanView(plans, sentinel) {
       plans = plans || [];
+      const finding = sentinel || plans.filter(pl => pl && pl.sentinel_alert).map(pl => '⚠ ' + (pl.ref || ('#' + pl.number)) + ' — ' + String(pl.sentinel_finding || STAGE_TRACKER_SENTINEL_TIP)).join('\n');
       // One item: "repo#N · title"; a batch names each item on its own
       // block instead, so no reference is printed twice.
       let subject = plans.length + ' items';
@@ -1770,6 +1878,7 @@
         ref: pl.ref || ('#' + pl.number),
         sentence: stageTrackerPlanSentence(pl),
         why: pl.why ? String(pl.why).trim() : '',
+        unchecked: pl.unchecked ? String(pl.unchecked).trim() : '',
         next: (pl.consequences || []).slice(0, STAGE_TRACKER_PLAN_NEXT_MAX).map(String),
         saw: (pl.saw || []).filter(f => f && f.label).map(f => ({ label: String(f.label), value: String(f.value || ''), state: f.state === 'ok' || f.state === 'blocks' ? f.state : 'info' })),
         rule: pl.rule_plain ? String(pl.rule_plain).trim() : '',
@@ -1785,7 +1894,7 @@
       return {
         title: STAGE_TRACKER_PLAN_TITLE,
         subject,
-        finding: sentinel || '',
+        finding,
         decisions,
         ruledOut,
         rails: STAGE_TRACKER_PLAN_RAILS,
@@ -1794,7 +1903,7 @@
         showMerge: stageTrackerDelegatePlanOffersMerge(plans),
         mergeAction: stageTrackerDelegatePlanMergeAction(plans),
         mergeLabel: stageTrackerDelegatePlanMergeLabel(plans),
-        danger: !!sentinel,
+        danger: !!finding,
       };
     }
     // Pure: the dialog's inner HTML from the view model. The Details
@@ -1809,6 +1918,7 @@
           + '<div class="ham-plan-eyebrow">' + esc(STAGE_TRACKER_PLAN_EYEBROW) + '</div>'
           + '<p class="ham-plan-sentence">' + esc(d.sentence) + '</p>'
           + (d.why ? '<p class="ham-plan-why"><span class="ham-plan-label">Why</span> ' + esc(d.why) + '</p>' : '')
+          + (d.unchecked ? '<p class="ham-plan-why ham-plan-unchecked">' + esc(d.unchecked) + '</p>' : '')
           + (d.next.length ? '<div class="ham-plan-label">Then</div><ol class="ham-plan-next">' + d.next.map(n => '<li>' + esc(n) + '</li>').join('') + '</ol>' : '')
           + '</div>';
       }).join('');
@@ -1832,7 +1942,7 @@
         .concat(view.ruledOut.length ? ['<div class="ham-plan-label">Why not the others</div><ul class="ham-plan-ruled-out">' + view.ruledOut.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul>'] : [])
         .concat(['<p class="ham-plan-rails">' + esc(view.rails) + '</p>']);
       return '<div id="hive-dialog-title" class="hive-dialog-title">' + esc(view.title) + '</div>'
-        + '<div class="ham-plan-subject">' + esc(view.subject) + (view.finding ? ' <span class="ham-plan-chip" title="' + esc(view.finding) + '">⚠ Sentinel</span>' : '') + '</div>'
+        + '<div class="ham-plan-subject">' + esc(view.subject) + (view.finding ? ' ' + stageTrackerSentinelAlertChipHtml(view.finding) : '') + '</div>'
         + '<div class="hive-dialog-body ham-plan-body">' + blocks + '</div>'
         + '<details class="ham-plan-details"><summary>Details</summary>' + details.join('') + '</details>'
         + '<div class="hive-dialog-buttons">'
@@ -1985,7 +2095,7 @@
       const esc = hiveDialogEscape;
       const lines = Array.from({ length: STAGE_TRACKER_PLAN_SKELETON_LINES }, () => '<span class="ham-plan-skeleton-line" aria-hidden="true"></span>').join('');
       return '<div id="hive-dialog-title" class="hive-dialog-title">' + esc(STAGE_TRACKER_PLAN_TITLE) + '</div>'
-        + '<div class="ham-plan-subject">' + esc(subject) + (sentinel ? ' <span class="ham-plan-chip" title="' + esc(sentinel) + '">⚠ Sentinel</span>' : '') + '</div>'
+        + '<div class="ham-plan-subject">' + esc(subject) + (sentinel ? ' ' + stageTrackerSentinelAlertChipHtml(sentinel) : '') + '</div>'
         + '<div class="hive-dialog-body ham-plan-body ham-plan-skeleton" role="status" aria-live="polite">'
         + '<div class="ham-plan-eyebrow">' + esc(STAGE_TRACKER_PLAN_EYEBROW) + '</div>'
         + '<p class="ham-plan-loading"><span class="toast-spinner cue-acting-spin" aria-hidden="true"></span> ' + esc(caption || 'Asking the hive…') + '</p>'
@@ -1994,9 +2104,13 @@
     // Pure: the whole skeleton dialog — the content plus the buttons the
     // filled preview keeps: Cancel (focused, enabled), the merge button
     // (hidden until a plan offers it) and Let hive do that (disabled).
-    function stageTrackerDelegatePlanSkeletonHtml(subject, sentinel, caption) {
+    // sheet (a phone, stageTrackerIsPhoneSheet) makes the content the
+    // dialog's .modal-scroll body, so hiveWireDialog turns the preview into
+    // the dashboard's full-screen sheet: ✕, the body the only scroller, the
+    // buttons pinned to the bottom. Desktop keeps the centred dialog.
+    function stageTrackerDelegatePlanSkeletonHtml(subject, sentinel, caption, sheet) {
       const esc = hiveDialogEscape;
-      return '<div class="ham-plan-content">' + stageTrackerDelegatePlanSkeletonContent(subject, sentinel, caption) + '</div>'
+      return '<div class="ham-plan-content' + (sheet ? ' modal-scroll' : '') + '">' + stageTrackerDelegatePlanSkeletonContent(subject, sentinel, caption) + '</div>'
         + STAGE_TRACKER_PLAN_BUTTONS_OPEN
         + '<button type="button" class="hv-btn btn-secondary hive-dialog-btn cancel" data-initial-focus>Cancel</button>'
         + '<button type="button" class="hv-btn btn-secondary hive-dialog-btn ham-plan-merge" hidden>' + esc(STAGE_TRACKER_PLAN_BUTTON_MERGE) + '</button>'
@@ -2067,6 +2181,25 @@
       if (items.length !== 1) return items.length + ' items';
       return stageTrackerRefOf(items[0]) + (items[0].title ? ' · ' + stageTrackerPlanTruncate(items[0].title, STAGE_TRACKER_PLAN_TITLE_MAX) : '');
     }
+    // Pure: what the preview shows once load() settles, as { html } for the
+    // content (the buttons stay put) plus { view, would } when there is a
+    // plan to act on. Never throws: a failed or missing plan, or a reply
+    // the preview cannot draw, reads as the inline error with Retry, never
+    // a blank panel or a spinner that never ends.
+    function stageTrackerDelegatePlanResult(subject, sentinel, plans) {
+      const list = Array.isArray(plans) ? plans : [];
+      const failed = list.filter(pl => !pl || pl.error);
+      if (failed.length || !list.length) return { html: stageTrackerDelegatePlanErrorContent(subject, failed.length ? failed : [{ ref: subject, error: 'no plan' }]) };
+      try {
+        const view = stageTrackerDelegatePlanView(list, sentinel);
+        const html = stageTrackerDelegatePlanHtml(view);
+        const cut = html.indexOf(STAGE_TRACKER_PLAN_BUTTONS_OPEN);
+        const would = list.map(pl => pl.would || '?').filter((v, i, a) => a.indexOf(v) === i).join('/');
+        return { html: cut >= 0 ? html.slice(0, cut) : html, view, would };
+      } catch (e) {
+        return { html: stageTrackerDelegatePlanErrorContent(subject, [{ ref: subject, error: 'the preview could not be drawn (' + String(e && e.message || e) + ')' }]) };
+      }
+    }
     // The preview: resolves { chosen } for Let hive do that, { chosen,
     // merge: <action id> } for the merge button, null on Cancel. load()
     // resolves the plans (one per item); it runs again on Retry. opts:
@@ -2077,7 +2210,8 @@
         const overlay = document.createElement('div');
         overlay.className = 'hive-dialog-overlay';
         hiveRememberModalOpen(overlay);
-        overlay.innerHTML = '<div class="hive-dialog ham-plan-dialog" role="dialog" aria-modal="true" aria-labelledby="hive-dialog-title" aria-busy="true">' + stageTrackerDelegatePlanSkeletonHtml(opts.subject || '', sentinel, opts.caption) + '</div>';
+        const sheet = typeof stageTrackerIsPhoneSheet === 'function' && stageTrackerIsPhoneSheet();
+        overlay.innerHTML = '<div class="hive-dialog ham-plan-dialog" role="dialog" aria-modal="true" aria-labelledby="hive-dialog-title" aria-busy="true">' + stageTrackerDelegatePlanSkeletonHtml(opts.subject || '', sentinel, opts.caption, sheet) + '</div>';
         document.body.appendChild(overlay);
         const dlg = overlay.querySelector('.ham-plan-dialog');
         const content = overlay.querySelector('.ham-plan-content');
@@ -2101,23 +2235,20 @@
           let plans;
           try { plans = await load(); } catch (e) { plans = [{ ref: opts.subject || '', error: String(e && e.message || e) }]; }
           loading = false;
-          if (typeof opts.onSettled === 'function') opts.onSettled();
+          try { if (typeof opts.onSettled === 'function') opts.onSettled(); } catch (e) { /* the row caption only; the preview still fills */ }
           if (!overlay.parentNode) return;
           dlg.removeAttribute('aria-busy');
-          const failed = (plans || []).filter(pl => !pl || pl.error);
-          if (failed.length || !plans || !plans.length) {
-            content.innerHTML = stageTrackerDelegatePlanErrorContent(opts.subject || '', failed.length ? failed : [{ ref: opts.subject || '', error: 'no plan' }]);
+          const result = stageTrackerDelegatePlanResult(opts.subject || '', sentinel, plans);
+          content.innerHTML = result.html;
+          if (!result.view) {
             // Retry takes focus when it is offered; else Cancel, the one
             // button left that does anything.
             const retry = content.querySelector('.ham-plan-retry') || overlay.querySelector('.cancel');
             if (retry) retry.focus();
             return;
           }
-          view = stageTrackerDelegatePlanView(plans, sentinel);
-          would = plans.map(pl => pl.would || '?').filter((v, i, a) => a.indexOf(v) === i).join('/');
-          const html = stageTrackerDelegatePlanHtml(view);
-          const cut = html.indexOf(STAGE_TRACKER_PLAN_BUTTONS_OPEN);
-          content.innerHTML = cut >= 0 ? html.slice(0, cut) : html;
+          view = result.view;
+          would = result.would;
           if (merge && view.showMerge) {
             merge.hidden = false;
             merge.textContent = view.mergeLabel || STAGE_TRACKER_PLAN_BUTTON_MERGE;
@@ -2360,7 +2491,7 @@
     function stageTrackerMergeBannerMs() { return stageTrackerToastMs('info') * STAGE_TRACKER_MERGE_BANNER_FACTOR; }
     const STAGE_TRACKER_ACTING_MAX_MS = 180000;
     const STAGE_TRACKER_ACTING_CAPTIONS = {
-      'hold': 'Holding…', 'release': 'Releasing hold…', 'retry': 'Re-evaluating…', 'wf-dispatch': 'Sending to the agent…', 'needs-human': 'Marking needs-human…', 'accept-triage': 'Accepting triage…',
+      'hold': 'Holding…', 'release': 'Releasing hold…', 'sha-waive': 'Waiving SHA requirement…', 'sha-restore': 'Restoring SHA requirement…', 'retry': 'Re-evaluating…', 'wf-dispatch': 'Sending to the agent…', 'needs-human': 'Marking needs-human…', 'accept-triage': 'Accepting triage…',
       'blocker:handoff': 'Handing to workflows lane…', 'blocker:recheck': 'Checking App permissions…', 'blocker:close-partial': 'Closing as partial…',
       'decide:delegate': 'Hive deciding…', 'decide:delegate:preview': 'Asking the hive…', 'decide:delegate-all': 'Hive deciding each PR…', 'decide:delegate:rerun': 'Hive deciding again…', 'decide:approve': 'Approving…', 'decide:direction': 'Recording direction…', 'decide:close-superseded': 'Closing…', 'decide:close-wontfix': 'Closing…', 'decide:close-read': 'Closing…', 'decide:close-deferred': 'Closing…', 'decide:close-issue': 'Closing…',
       'decide:merge-now': 'Merging…', 'decide:queue-merge': 'Recording approval…',
@@ -2370,7 +2501,7 @@
     const STAGE_TRACKER_ACTION_WORDS = {
       adopted: 'adopted', approved: 'approved', dispatched: 'sent to its agent', recommended: 'recommendation only', closed: 'closed', directed: 'direction recorded', refused: 'refused', 'decided-each': 'decided per PR',
       merged: 'merged', 'queued-for-merge': 'queued for merge — hive merges it on its next pass once CI is green', [STAGE_TRACKER_ACTION_REBASE_QUEUED]: 'rebase queued, merge to follow',
-      held: 'held', released: 'hold released', 'sentinel-confirmed': 'sentinel confirmed safe', rescanned: 'rescanned', 'triage-accepted': 'triage accepted', 'needs-human': 'marked needs-human', rerouted: 'rerouted', [STAGE_TRACKER_ACTION_NOOP]: 'no change',
+      held: 'held', released: 'hold released', 'sha-waived': 'SHA requirement waived', 'sha-restored': 'SHA requirement restored', 'sentinel-confirmed': 'sentinel confirmed safe', rescanned: 'rescanned', 'triage-accepted': 'triage accepted', 'needs-human': 'marked needs-human', rerouted: 'rerouted', [STAGE_TRACKER_ACTION_NOOP]: 'no change',
       [STAGE_TRACKER_ACTION_NO_EFFECT]: 'no effect yet',
     };
     // Once the server has answered, a terminal action's caption says so
@@ -2728,6 +2859,11 @@
         for (const it of items) if (it.url) window.open(it.url, '_blank', 'noopener');
         return { toasts: [], pending: [] };
       }
+      if (id === 'open:triage-pr') {
+        // The contributor PR on an untriaged issue (hivecommons/hive#19843).
+        for (const it of items) { const a = stageTrackerTriagePRAction(it); if (a && a.url) window.open(a.url, '_blank', 'noopener'); }
+        return { toasts: [], pending: [] };
+      }
       if (id === 'open:app-settings') {
         // The App settings page: the link the server put on the option.
         const url = stageTrackerBlockerOptionUrl(items[0], id);
@@ -2762,6 +2898,11 @@
       } else if (id === 'decide:delegate-all') {
         // The issue row itself is the request; the server fans out per PR.
         items = items.filter(it => stageTrackerNestedOpenPRs(it).length >= STAGE_TRACKER_DELEGATE_ALL_MIN);
+        // Every PR still mid-flight: nothing to send (the menu disables it).
+        if (typeof stageTrackerMidFlightOf === 'function' && items.length && items.every(it => stageTrackerNestedOpenPRs(it).every(stageTrackerMidFlightOf))) {
+          showToast('Let hive decide — all PRs: not yet, CI or review is still running on each', 'info');
+          return { toasts: [], pending: [] };
+        }
       } else if (id === 'decide:adopt-now' || stageTrackerActionBase(id) === 'decide:reroute') {
         // Adopt now / Reroute act on the PR waiting on its contributor (072 / 071).
         items = items.map(stageTrackerTakeoverTarget).filter(Boolean);
@@ -2809,6 +2950,18 @@
         items = [].concat(...items.map(it => stageTrackerGateTargets(it, id)))
           .filter(t => t && !seen[stageTrackerItemKey(t)] && (seen[stageTrackerItemKey(t)] = true));
         if (!items.length) { stageTrackerNothingToActOn(id, rows); return { toasts: [], pending: [] }; }
+        // A decision on a head whose CI or review is still running is not
+        // sent (hivecommons/hive#18889): the menu draws it disabled, and a
+        // click that beat the repaint is answered with the reason.
+        if (typeof stageTrackerMidFlightApply === 'function' && STAGE_TRACKER_MIDFLIGHT_VERBS.indexOf(id) >= 0) {
+          const ready = items.filter(t => !stageTrackerMidFlightOf(t));
+          if (ready.length < items.length) {
+            const held = items.filter(t => stageTrackerMidFlightOf(t));
+            showToast(stageTrackerActionLabel(id) + ': not yet — ' + held.map(t => stageTrackerRefOf(t) + ' ' + stageTrackerMidFlightWhy(t)).join('; '), 'info');
+            if (!ready.length) return { toasts: [], pending: [] };
+            items = ready;
+          }
+        }
       }
       const payload = await stageTrackerActionPayload(items, id, rows);
       if (payload == null) return { toasts: [], pending: [], cancelled: true };

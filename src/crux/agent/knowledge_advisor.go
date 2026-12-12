@@ -2,6 +2,7 @@ package agent
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -356,7 +357,12 @@ func (ka *knowledgeAdvisor) dispatch(name string, st *knowledgeKickState, scroll
 // made (kickAt, from agent.LastKick) is no longer the current one.
 func (ka *knowledgeAdvisor) advise(name string, kickAt time.Time, scope crux.KnowledgeScope, done chan struct{}) {
 	defer close(done)
-	found := ka.adviser.Advise(name, scope)
+	var found []crux.KnowledgeAdvice
+	if bound, ok := ka.adviser.(crux.KickBoundKnowledgeAdviser); ok {
+		found = bound.AdviseForKick(name, kickAt, scope)
+	} else {
+		found = ka.adviser.Advise(name, scope)
+	}
 
 	ka.mu.Lock()
 	defer ka.mu.Unlock()
@@ -457,7 +463,7 @@ func observeKnowledge(pane string) []knowledgeObservation {
 		} else if sc.Action == crux.KnowledgeActionEdit {
 			out[i].scope.Action = crux.KnowledgeActionEdit
 		}
-		if command != "" && !containsString(out[i].commands, command) {
+		if command != "" && !slices.Contains(out[i].commands, command) {
 			out[i].commands = append(out[i].commands, command)
 		}
 	}
@@ -494,15 +500,6 @@ func knowledgeLineAction(line string) string {
 	default:
 		return crux.KnowledgeActionRead
 	}
-}
-
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 // knowledgePathScope turns one observed relative path into its scope, or a
