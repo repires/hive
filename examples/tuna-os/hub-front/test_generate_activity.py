@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for generate-activity.py (pure transforms, no network)."""
+"""Unit tests for generate_activity.py (pure transforms, no network)."""
 
 import unittest
 
