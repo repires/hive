@@ -1,0 +1,1 @@
+- Fixed dashboard Sessions poll overwriting fresh data with a stale response: `loadSessions()` now stamps each request with a generation counter and drops results, errors, and role updates from superseded polls, so a slow earlier `GET /api/sessions` can no longer repaint older session state over a newer one (#23432).

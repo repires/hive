@@ -70,6 +70,10 @@
     let _sessionsSelected = '';
     let _sessionsCollapsed = {};
     let _sessionsLoaded = false;
+    // Generation guard for overlapping loadSessions() polls: only the latest
+    // request may apply its response; an older one finishing later must not
+    // overwrite newer state.
+    let _sessionsRequestCount = 0;
     let _sessionsNewOpen = false;
     let _sessionsLogTimerOn = false;
     let _sessionsAssertionTimerOn = false;
@@ -465,11 +469,14 @@
       } catch (e) { _sessionsRole = ''; _sessionsUser = ''; }
     }
     async function loadSessions() {
+      const currentGen = ++_sessionsRequestCount;
       let prevSelected = null;
       try {
         const resp = await fetch(SESSIONS_API, { headers: sessionsHeaders(false), credentials: 'same-origin', cache: 'no-store' });
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const data = await resp.json();
+        // Guard: ignore this response if a newer request has started.
+        if (currentGen !== _sessionsRequestCount) return;
         prevSelected = sessionsSelectedSession();
         _sessionsData = {
           enabled: data.enabled === true,
@@ -480,15 +487,18 @@
           publish: data.publish === true,
         };
       } catch (e) {
+        if (currentGen !== _sessionsRequestCount) return;
         if (!_sessionsLoaded) _sessionsData = { enabled: false, sessions: [], vendors: [], limits: {}, workspace: {}, publish: false };
         else return;
       }
+      if (currentGen !== _sessionsRequestCount) return;
       const wasEnabled = sessionsIsEnabled();
       window._sessionsEnabled = _sessionsData.enabled;
       _sessionsLoaded = true;
       if (wasEnabled !== _sessionsData.enabled) sessionsApplyVisibility();
       if (!_sessionsData.enabled) { dashboardClearInterval('sessions-poll'); return; }
       if (!_sessionsRole) await sessionsLoadRole();
+      if (currentGen !== _sessionsRequestCount) return;
       sessionsSettleDeletes(_sessionsData.sessions);
       _sessionsSelected = sessionsPickSelected(_sessionsData.sessions, sessionsClaimFocus(_sessionsData.sessions) || _sessionsSelected || sessionsStoreGet(SESSIONS_SELECTED_KEY));
       const goneText = sessionsSelectionGoneText(prevSelected, _sessionsData.sessions, _sessionsSelected);
