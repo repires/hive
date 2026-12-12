@@ -40,6 +40,7 @@ github.com/hivecommons/hive/crux/kubejob
 github.com/hivecommons/hive/crux/logread
 github.com/hivecommons/hive/crux/logscrub
 github.com/hivecommons/hive/crux/paneclass
+github.com/hivecommons/hive/crux/proxy
 github.com/hivecommons/hive/crux/sandbox
 github.com/hivecommons/hive/crux/skillreg
 github.com/hivecommons/hive/crux/taskmcp
@@ -164,4 +165,3 @@ github.com/hivecommons/hive/pkg/webassets
 github.com/hivecommons/hive/pkg/workflowmodel
 github.com/hivecommons/hive/pkg/worksource
 github.com/hivecommons/hive/pkg/writeback
-github.com/hivecommons/hive/crux/proxy

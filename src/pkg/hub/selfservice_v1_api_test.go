@@ -344,12 +344,13 @@ func TestHubV1PatchKeepsKey(t *testing.T) {
 
 func TestHubV1PatchRefusals(t *testing.T) {
 	cases := []struct {
-		name    string
-		user    string
-		ifMatch string // "current" = read it first, "stale" = from before a change
-		body    string
-		status  int
-		wantErr string // exact error message, when set
+		name      string
+		user      string
+		ifMatch   string // "current" = read it first, "stale" = from before a change
+		body      string
+		status    int
+		wantErr   string // exact error message, when set
+		wantAudit string // audit refusal reason for a 403, when not selfServiceRefusedNotAdmin
 	}{
 		{name: "stale etag", user: selfServiceTestUser, ifMatch: "stale", body: `{"repos":{"add":["alice/docs"]}}`, status: http.StatusPreconditionFailed},
 		{name: "made-up etag", user: selfServiceTestUser, ifMatch: `"nope"`, body: `{"repos":{"add":["alice/docs"]}}`, status: http.StatusPreconditionFailed},
@@ -358,9 +359,9 @@ func TestHubV1PatchRefusals(t *testing.T) {
 		{name: "someone else's registration", user: selfServiceTestOther, ifMatch: "current", body: `{"repos":{"add":["alice/docs"]}}`, status: http.StatusNotFound},
 		{name: "hub admin cannot edit", user: selfServiceTestAdmin, ifMatch: "current", body: `{"dashboard_url":"https://x.example.org/"}`, status: http.StatusNotFound},
 		{name: "not admin of added repo", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":{"add":["alice/readonly"]}}`, status: http.StatusForbidden},
-		{name: "added repo invisible to token", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":["alice/lab","alice/secret"]}`, status: http.StatusForbidden},
-		{name: "org is not editable", user: selfServiceTestUser, ifMatch: "current", body: `{"org":"evil"}`, status: http.StatusBadRequest, wantErr: "org is not editable; delete and re-register"},
-		{name: "org with other fields", user: selfServiceTestUser, ifMatch: "current", body: `{"org":"evil","dashboard_url":"https://x.example.org/"}`, status: http.StatusBadRequest, wantErr: "org is not editable; delete and re-register"},
+		{name: "added repo invisible to token", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":["alice/lab","alice/secret"]}`, status: http.StatusForbidden, wantAudit: selfServiceRefusedUnverifiable},
+		{name: "org is not editable", user: selfServiceTestUser, ifMatch: "current", body: `{"org":"evil"}`, status: http.StatusBadRequest, wantErr: "org cannot be changed on a registration: changing it would mean proving every repo again; delete the registration and register it again"},
+		{name: "org with other fields", user: selfServiceTestUser, ifMatch: "current", body: `{"org":"evil","dashboard_url":"https://x.example.org/"}`, status: http.StatusBadRequest, wantErr: "org cannot be changed on a registration: changing it would mean proving every repo again; delete the registration and register it again"},
 		{name: "key is not editable", user: selfServiceTestUser, ifMatch: "current", body: `{"key_hash":"00"}`, status: http.StatusBadRequest},
 		{name: "empty patch", user: selfServiceTestUser, ifMatch: "current", body: `{}`, status: http.StatusBadRequest},
 		{name: "remove every repo", user: selfServiceTestUser, ifMatch: "current", body: `{"repos":{"remove":["alice/lab","alice/tools"]}}`, status: http.StatusBadRequest},
@@ -403,8 +404,12 @@ func TestHubV1PatchRefusals(t *testing.T) {
 			if _, ok := env.s.verifyHeartbeatBearerGeneration(key, id); !ok {
 				t.Fatal("refused PATCH disturbed the key")
 			}
-			if tc.status == http.StatusForbidden && !strings.Contains(env.logs.String(), "reason="+selfServiceRefusedNotAdmin) {
-				t.Fatal("no not_repo_admin audit line")
+			wantAudit := tc.wantAudit
+			if wantAudit == "" {
+				wantAudit = selfServiceRefusedNotAdmin
+			}
+			if tc.status == http.StatusForbidden && !strings.Contains(env.logs.String(), "reason="+wantAudit) {
+				t.Fatalf("no %s audit line", wantAudit)
 			}
 			if tc.status == http.StatusPreconditionFailed && rec.Header().Get("ETag") != selfServiceETag(after) {
 				t.Fatal("412 does not carry the current ETag")
