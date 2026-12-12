@@ -56,6 +56,13 @@ func TestInvocationMetadata(t *testing.T) {
 			wantEffort:  "",
 		},
 		{
+			name:        "copilot agent reports its own per-model effort (#23087)",
+			agent:       &AgentProcess{Name: "a", Config: config.AgentConfig{Backend: "copilot", Model: "gpt-5.6-sol", ReasoningEffort: "xhigh"}},
+			wantBackend: "copilot",
+			wantModel:   "gpt-5.6-sol",
+			wantEffort:  "xhigh",
+		},
+		{
 			name:        "agy with model resolves default effort",
 			agent:       &AgentProcess{Name: "a", Config: config.AgentConfig{Backend: "agy", Model: "gemini-3.7-flash"}},
 			wantBackend: "agy",
@@ -144,6 +151,10 @@ func TestResolveReasoningEffort(t *testing.T) {
 		// the configured value is the launch-time truth.
 		{"omp", "anthropic/claude-fable-5", "max", "max"},
 		{"omp", "anthropic/claude-fable-5", "", ""},
+		// litellm sends a configured effort as reasoning_effort on every
+		// gateway request (hivecommons/hive#21416).
+		{"litellm", "gpt-6.2-sol", "high", "high"},
+		{"litellm", "gpt-6.2-sol", "", ""},
 		// Every other backend takes effort from its own config, which the hive
 		// does not resolve — "" is the honest answer, and an omitted field.
 		{"bob", "", "", ""},

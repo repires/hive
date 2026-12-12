@@ -557,6 +557,8 @@ func delegatedItemWord(it delegatedDecisionItem) string {
 		return "failed — " + it.Error
 	case it.Result != nil && it.Result.Action == rowActionNoop:
 		return "no change (already decided)"
+	case it.Result != nil && it.Result.Action == rowActionNoEffect && it.Result.Rule == delegatedecision.RuleMidFlight:
+		return "skipped (" + strings.TrimSuffix(strings.TrimPrefix(it.Result.Outcome, "Not decided: "), ".") + ")"
 	case it.Result != nil:
 		word := it.Result.Action
 		if it.Result.Rule != "" {
@@ -572,12 +574,14 @@ func delegatedItemWord(it delegatedDecisionItem) string {
 // untrusted)". Each PR's own result carries its outcome and next step.
 func delegatedPerPRResult(repoFull string, number int, items []delegatedDecisionItem) RowActionResult {
 	parts := make([]string, 0, len(items))
-	decided, noop, failed := 0, 0, 0
+	decided, noop, failed, waiting := 0, 0, 0, 0
 	for _, it := range items {
 		parts = append(parts, "#"+strconv.Itoa(it.Number)+" "+delegatedItemWord(it))
 		switch {
 		case it.Error != "":
 			failed++
+		case it.Result != nil && it.Result.Action == rowActionNoEffect && it.Result.Rule == delegatedecision.RuleMidFlight:
+			waiting++
 		case it.Result != nil && it.Result.Action == rowActionNoop:
 			noop++
 		default:
@@ -587,6 +591,9 @@ func delegatedPerPRResult(repoFull string, number int, items []delegatedDecision
 	out := RowActionResult{Action: rowActionDecidedEach, Target: rowActionTarget(repoFull, rowActionTargetIssue, number)}
 	out.Outcome = fmt.Sprintf("Decided each of the %d nested pull requests: %s.", len(items), strings.Join(parts, "; "))
 	out.Next = fmt.Sprintf("%d sent · %d decided · %d no-op", len(items), decided, noop)
+	if waiting > 0 {
+		out.Next += fmt.Sprintf(" · %d skipped (CI or review still running)", waiting)
+	}
 	if failed > 0 {
 		out.Next += fmt.Sprintf(" · %d failed", failed)
 	}
@@ -600,6 +607,13 @@ func (s *Server) decideDelegatedOne(ctx context.Context, repoFull string, number
 	if err != nil {
 		s.audit.LogRecord(user, auditRepoItemDecisionDelegated+"_failed", auditDetail("repo", repoFull, "number", strconv.Itoa(number), "error", err.Error()), "", repoFull, number)
 		return delegatedOutcome{Err: err}
+	}
+	// A head whose CI is still running or whose review is unfinished is not
+	// decided on (hivecommons/hive#18889): an approval here would be an
+	// approval of a head nobody has finished checking. Force does not lift
+	// it — "re-run" repeats a decision, it does not make a head ready.
+	if mf := s.delegatedMidFlight(repoFull, number, in); mf != nil {
+		return s.delegatedMidFlightOutcome(repoFull, number, itemType, user, mf)
 	}
 	// Consult the applied native decision BEFORE invoking any paid decider.
 	// A posted AI verdict alone is not proof of durable application.
@@ -698,8 +712,35 @@ func (s *Server) decideDelegatedOne(ctx context.Context, repoFull string, number
 		now := delegatedDecisionNow()
 		timeout := s.delegatedEffectTimeout()
 		why := s.delegatedStuckWhy(in, d, req, prior)
-		options := delegatedStuckOptions(in, d, mergerRole, why)
-		res := delegatedDecisionEffectResult(rowActionTarget(repoFull, kind, number), in, d, prior.At, now, timeout, why, options)
+		// A recorded decision whose park label never came off is the one state
+		// the operator cannot leave from the row: every label-derived
+		// derivation reads stage/045 as the reason the issue is parked, so the
+		// item re-parks and the sweep strips the stage the decision added
+		// (hivecommons/hive#22827, seen on hivecommons/crux#180). The un-park
+		// is idempotent, so the repeat click runs it again through the audited
+		// path instead of reporting that nothing changed.
+		if why == delegatedecision.GlossaryParkLabelStuck {
+			if _, err := s.deps.GHClient.RecordOperatorIssueDecision(ctx, repoFull, number, user, d.Text); err == nil {
+				at := prior.At.UTC().Truncate(time.Second)
+				res := RowActionResult{
+					Action:  rowActionReleased,
+					Target:  rowActionTarget(repoFull, rowActionTargetIssue, number),
+					Rule:    delegatedecision.GlossaryParkLabelStuck,
+					Outcome: "Lifted the `" + stagelabels.IssueNeedsDecision.Label() + "` park that outlived the decision recorded at " + at.Format(time.RFC3339) + "; an agent may now claim the issue.",
+					Next:    "Nothing further to do: `" + ghpkg.HumanAckLabel + "` is applied and the recorded decision stands.",
+				}
+				res.AppliedAt = &at
+				s.audit.LogRecord(user, auditRepoItemDecisionDelegated, auditDetail("repo", repoFull, "number", strconv.Itoa(number), "type", itemType,
+					"verdict", string(d.Verdict), "rule", d.Rule, "actions", "unpark", "noop", "park-lifted", "policy", delegatedecision.PolicyName, "decision", d.Text), "", repoFull, number)
+				return delegatedOutcome{Decision: &d, Notes: append(deciderNotes, "lifted the park label that outlived the recorded decision"), Result: &res}
+			}
+		}
+		var authorLabels config.AuthorLabelsConfig
+		if s.deps.Config != nil {
+			authorLabels = s.deps.Config.Governor.Labels.Author
+		}
+		options := delegatedStuckOptions(in, d, mergerRole, why, authorLabels)
+		res := delegatedDecisionEffectResult(rowActionTarget(repoFull, kind, number), in, d, s.delegatedHumanMerges(in), prior.At, now, timeout, why, options)
 		notes := append(deciderNotes, "already applied; nothing written")
 		noop := "already-applied"
 		if res.Action == rowActionNoEffect {
@@ -713,7 +754,7 @@ func (s *Server) decideDelegatedOne(ctx context.Context, repoFull string, number
 	s.logDelegatedLadder(repoFull, number, d)
 	notes, execErr := s.executeDelegatedDecision(ctx, in, d, user, mergerRole)
 	notes = append(deciderNotes, notes...)
-	result := delegatedRowActionResult(in, d, notes)
+	result := delegatedRowActionResultWith(in, d, notes, s.delegatedHumanMerges(in))
 	if orphan.Dead > 0 && !orphan.Looped && execErr == nil {
 		result.Outcome = delegatedOrphanOutcome(orphan.Dead)
 	}
@@ -765,6 +806,9 @@ func (s *Server) gatherDelegatedInput(ctx context.Context, repoFull string, numb
 	in.Author = author
 	in.HiveAuthored = client.IsHiveAuthorLogin(author)
 	in.TrustedAuthor = in.HiveAuthored
+	if !issue.IsPullRequest() && itemType != "pr" {
+		in.HumanOnly = issueHumanOnlyAsk(s.deps.Config, repoFull, in.Labels, in.Body)
+	}
 	if issue.IsPullRequest() || itemType == "pr" {
 		in.Kind = delegatedecision.KindPR
 		pr, _, err := api.PullRequests.Get(ctx, owner, repoName, number)
@@ -798,11 +842,12 @@ func (s *Server) gatherDelegatedInput(ctx context.Context, repoFull string, numb
 		if err != nil {
 			return in, fmt.Errorf("reading checks for %s#%d: %w", repoFull, number, err)
 		}
-		in.CIGreen, in.CIPending = ci.green, ci.pending
+		in.CIGreen, in.CIPending, in.RedChecks = ci.green, ci.pending, ci.red
 		if in.ChangesRequestedBy, err = s.delegatedChangesRequestedBy(ctx, api, owner, repoName, number); err != nil {
 			return in, fmt.Errorf("reading reviews for %s#%d: %w", repoFull, number, err)
 		}
 		s.gatherDelegatedRecordedPark(repoFull, number, pr.GetHead().GetSHA(), &in)
+		in.ForkGuardChecks = s.delegatedForkGuard(repoFull, number, in.HeadSHA, push.Fork, ci.red)
 		in.SentinelReason = s.delegatedSentinelReason(repoFull, number, pr.GetHead().GetSHA(), req.SentinelReason)
 		var questionFiles []review.DecisionQuestionFile
 		opt := &gh.ListOptions{PerPage: delegatedDecisionGatherLimit}
@@ -883,7 +928,7 @@ func (s *Server) gatherDelegatedInput(ctx context.Context, repoFull string, numb
 	if in.Kind == delegatedecision.KindPR && in.AdoptedByHive {
 		push.WorkflowPath = in.WorkflowPath
 		recordedAdoptedPush(s.stageStoreOrShared(), repoFull, number, in.HeadSHA, &push)
-		in.AdoptedPushRefused = push.refusal()
+		in.AdoptedPushRefused = push.Refusal()
 	}
 	return in, nil
 }
@@ -968,9 +1013,11 @@ func delegatedIssueComments(ctx context.Context, api *gh.Client, owner, repoName
 
 // delegatedHeadCIState is what the head's checks say: green (every
 // gating check passed), pending (some still running, none failed), or
-// neither (a check failed, or none ever reported).
+// neither (a check failed, or none ever reported). red names the failed
+// checks, read only when mergeable_state did not already say green.
 type delegatedHeadCIState struct {
 	green, pending bool
+	red            []string
 }
 
 // delegatedHeadCI decides Input.CIGreen / CIPending for the PR under
@@ -999,7 +1046,7 @@ func delegatedHeadCI(ctx context.Context, api *gh.Client, owner, repoName string
 		return delegatedHeadCIState{}, err
 	}
 	if len(summary.Red) > 0 {
-		return delegatedHeadCIState{}, nil
+		return delegatedHeadCIState{red: append([]string(nil), summary.Red...)}, nil
 	}
 	return delegatedHeadCIState{green: summary.Pending == 0 && summary.Green > 0, pending: summary.Pending > 0}, nil
 }
@@ -1064,6 +1111,12 @@ func (s *Server) gatherDelegatedRecordedPark(repoFull string, number int, head s
 			in.Reasons = append(in.Reasons, recorded)
 		}
 		in.AdoptedByHive = rec.AdoptionLive(head)
+		// The idle clock's abandoned flag (governor.labels.stage.abandon_after)
+		// feeds the recommend-only abandoned-stale rule.
+		if !in.HiveAuthored && rec.Abandoned() {
+			in.Abandoned = true
+			in.AbandonedReason = abandonedRowReason(rec, time.Now())
+		}
 	}
 	for _, r := range in.Reasons {
 		lower := strings.ToLower(r)
@@ -1073,6 +1126,11 @@ func (s *Server) gatherDelegatedRecordedPark(repoFull string, number int, head s
 		if stagelabels.ReasonClass(lower) == stageengine.StageReasonVerdictRequiresHuman || strings.Contains(lower, "requires_human") {
 			in.ReviewerRequiresHuman = true
 		}
+	}
+	if rec, ok := s.stageStoreOrShared().Get(stagelabels.Key(repoFull, number)); ok && !in.AdoptedByHive {
+		// A fork head the adoption engine declined (and the hive has not
+		// adopted): the ladder must not decide an adoption it cannot take.
+		in.ForkRehomeRefused = rec.ForkRehomeRefused(head)
 	}
 	art, err := review.LoadArtifact("")
 	if err != nil {
@@ -1106,6 +1164,7 @@ func (s *Server) gatherDelegatedRecordedPark(repoFull string, number int, head s
 	}
 	in.ReviewerFinding = strings.TrimSpace(agg.DecisionFinding)
 	in.SecurityFinding = delegatedSecurityFinding(agg)
+	in.SecurityRequiresPerson = agg.SecurityRequiresPerson()
 }
 
 // delegatedSecurityFinding: the reviewer's finding is the security
@@ -1148,6 +1207,10 @@ func delegatedLowRiskPath(path string) bool {
 
 const delegatedApprovalReportingTimeout = 15 * time.Second
 
+// delegatedParkLiftTimeout bounds the park-label lift, which runs on a
+// context detached from the decision's own (hivecommons/hive#19256).
+const delegatedParkLiftTimeout = 15 * time.Second
+
 // executeDelegatedDecision runs the allowed actions through the existing
 // GitHub helpers. It stops at the first failure and reports what landed.
 func (s *Server) executeDelegatedDecision(ctx context.Context, in delegatedecision.Input, d delegatedecision.Decision, user string, mergerRole bool) (notes []string, execErr error) {
@@ -1155,7 +1218,14 @@ func (s *Server) executeDelegatedDecision(ctx context.Context, in delegatedecisi
 	repoFull, number := in.Repo, in.Number
 	hiveID := s.delegateHiveID()
 	marker := delegatedecision.Marker(hiveID)
-	comment := delegatedecision.CommentBodyWith(d, hiveID, user, delegatedecision.CommentOptions{Kind: in.Kind, EffectTimeout: s.delegatedEffectTimeout()})
+	commentOpts := s.delegatedCommentOptions(in)
+	if in.Kind == delegatedecision.KindPR && d.Verdict == delegatedecision.VerdictDirection && d.Rule == delegatedecision.RuleAdoptedFixer {
+		// The relay routes by its own ownership check, stricter than
+		// in.AdoptedByHive: the comment promises the hive's fixer only when
+		// the relay will carry the direction to it.
+		commentOpts.HiveFixerConfirmed = client.PullRequestDirectionReachesHiveFixer(ctx, repoFull, number)
+	}
+	comment := delegatedecision.CommentBodyWith(d, hiveID, user, commentOpts)
 	if d.Verdict == delegatedecision.VerdictRefused {
 		return append(notes, "refused: "+d.Rationale), nil
 	}
@@ -1178,7 +1248,7 @@ func (s *Server) executeDelegatedDecision(ctx context.Context, in delegatedecisi
 			event, err := client.RecordOperatorPullRequestApprovalWith(ctx, repoFull, number, user, ghpkg.PullRequestApprovalOptions{
 				HumanChangeRequests: repoItemDecisionChangeRequests(), LiftNeedsHuman: true,
 				ExpectedHead: in.HeadSHA, ExpectedBodyDigest: review.PullRequestBodyDigest(in.Title, in.Body), ExpectedAuthor: in.Author,
-				GuardSentinelLabel: s.sentinelLabel(), VerifyActorWrite: true,
+				GuardSentinelLabel: s.sentinelLabel(), VerifyActorWrite: true, Delegated: true,
 				Recorded: func(event ghpkg.PullRequestApprovalEvent) {
 					approvalApplied = event.Recorded
 					now := time.Now()
@@ -1228,10 +1298,22 @@ func (s *Server) executeDelegatedDecision(ctx context.Context, in delegatedecisi
 					s.noteDelegatedUnpark(repoFull, number)
 				}
 			} else if d.Verdict == delegatedecision.VerdictDirection && (in.HiveAuthored || in.AdoptedByHive) {
-				if _, err := client.RecordOperatorPullRequestDecision(ctx, repoFull, number, user, d.Text, repoItemDecisionChangeRequests()); err != nil && !errors.Is(err, ghpkg.ErrPullRequestNotHiveAuthored) {
+				// The relay reads the adoption from the stage store itself: it
+				// routes to the hive's fixer only while the hive owns and can
+				// push the branch, else to the contributor's hive. The record is
+				// marked as the delegate's, so a trusted approval of the head
+				// after it supersedes it on every lane (foldRecordedDecision).
+				if event, err := client.RecordOperatorPullRequestDecisionWith(ctx, repoFull, number, user, d.Text, repoItemDecisionChangeRequests(), ghpkg.PullRequestDecisionOptions{Delegated: true}); err != nil && !errors.Is(err, ghpkg.ErrPullRequestNotHiveAuthored) {
 					return notes, fmt.Errorf("recording PR direction: %w", err)
 				} else if err == nil {
-					notes = append(notes, "direction recorded for the author agent")
+					switch {
+					case event.ToContributor != "":
+						notes = append(notes, "direction recorded for the contributor's hive")
+					case event.AdoptedInPlace:
+						notes = append(notes, "direction recorded for the hive's fixer")
+					default:
+						notes = append(notes, "direction recorded for the author agent")
+					}
 				}
 			}
 		case delegatedecision.ActionApproveReview:
@@ -1251,16 +1333,23 @@ func (s *Server) executeDelegatedDecision(ctx context.Context, in delegatedecisi
 					notes = append(notes, "native approval recorded; Prow bridge incomplete: "+queued.ReportingError)
 					s.audit.LogRecord(user, auditRepoItemDecisionDelegated+"_reporting_failed", auditDetail("repo", repoFull, "number", strconv.Itoa(number), "head", in.HeadSHA, "error", queued.ReportingError), "", repoFull, number)
 				}
-				if queued.ReviewSubmitted {
+				switch {
+				case queued.ReviewSubmitted && commentOpts.HumanMerges:
+					notes = append(notes, "Approve review submitted on the head; auto-merge is off for this repo, so a person merges it once CI is green")
+				case queued.ReviewSubmitted:
 					notes = append(notes, "Approve review submitted on the head and queued for auto-merge (the engine merges per repo settings)")
-				} else {
+				default:
 					notes = append(notes, "queue attribution recorded on the hive's own head (the App cannot review its own pull request; native approval and all other gates are evaluated separately)")
 				}
 			} else {
 				if _, err := client.RecordOperatorPullRequestApproval(ctx, repoFull, number, user); err != nil {
 					return notes, fmt.Errorf("approving PR: %w", err)
 				}
-				notes = append(notes, "`/lgtm` + `/approve` recorded; hive merges it on its next merge pass once CI is green and the head has soaked")
+				if commentOpts.HumanMerges {
+					notes = append(notes, "`/lgtm` + `/approve` recorded; auto-merge is off for this repo, so a person merges it once CI is green")
+				} else {
+					notes = append(notes, "`/lgtm` + `/approve` recorded; hive merges it on its next merge pass once CI is green and the head has soaked")
+				}
 			}
 		case delegatedecision.ActionLabelsAdd:
 			for _, l := range a.Labels {
@@ -1411,10 +1500,18 @@ func delegatedDecisionResolves(v delegatedecision.Verdict) bool {
 // the row in 085 and the popover re-asked). Returns the labels removed; a
 // failed removal is logged, not returned — the decision record stands and
 // the tracker projection ranks it above the stale label.
+//
+// The lift runs last, after the decision's own writes, so the caller's
+// context (the request, or the bounded post-approval reporting window) is
+// often spent by then; hivecommons/hive#19256 saw every lift fail with
+// `context deadline exceeded` and the row re-park in 085. It therefore runs
+// on its own bounded context detached from the caller's cancellation.
 func (s *Server) liftDelegatedParkLabels(ctx context.Context, in delegatedecision.Input, d delegatedecision.Decision) []string {
 	if in.Kind != delegatedecision.KindPR || !delegatedDecisionResolves(d.Verdict) {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), delegatedParkLiftTimeout)
+	defer cancel()
 	var lifted []string
 	for _, label := range delegatedParkLabels {
 		if !slices.ContainsFunc(in.Labels, func(l string) bool { return strings.EqualFold(l, label) }) {

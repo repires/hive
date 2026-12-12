@@ -23,6 +23,11 @@ type VolumeMount struct {
 	Claim     string `json:"claim"`
 	MountPath string `json:"mount_path"`
 	ReadOnly  bool   `json:"read_only,omitempty"`
+	// SubPath mounts only a subtree of the claim. Added for the shared venv
+	// cache (hivecommons/hive#21499), which lives beside the sandbox tree on
+	// the same data PVC and must be visible at the same absolute path inside
+	// the Job without exposing the rest of /data.
+	SubPath string `json:"sub_path,omitempty"`
 }
 
 // Network modes, Options.Network.
@@ -40,10 +45,11 @@ const (
 	NetworkHost = "host"
 )
 
-// deletePolicy removes the per-Job NetworkPolicy when one was created.
-func (l *Launcher) deletePolicy(ctx context.Context, policyPath string) {
-	if policyPath != "" {
-		_ = l.delete(ctx, policyPath)
+// deleteQuiet deletes the object at path (the claim transport's per-Job
+// NetworkPolicy), ignoring errors; an empty path means none was created.
+func (l *Launcher) deleteQuiet(ctx context.Context, path string) {
+	if path != "" {
+		_ = l.delete(ctx, path)
 	}
 }
 

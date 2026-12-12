@@ -338,6 +338,7 @@ func stageTrackerResolveLinkedPRs(items []StageTrackerItem, open func(repo strin
 				lp.AdmittedBy, lp.DCOUnsigned, lp.DCOTotal = pr.AdmittedBy, pr.DCOUnsigned, pr.DCOTotal
 				lp.BaseRef = pr.BaseRef
 				lp.Finisher, lp.FinisherVerb, lp.FinisherReason = pr.Finisher, pr.FinisherVerb, pr.FinisherReason
+				lp.ReviewConversationBlocker = pr.ReviewConversationBlocker
 				lp.DecisionNeeded = pr.DecisionNeeded
 				lp.UnauthorizedStep = pr.UnauthorizedStep
 				lp.SoakRemainingSeconds, lp.MergeGate = pr.SoakRemainingSeconds, pr.MergeGate
@@ -440,6 +441,9 @@ func stageTrackerLinkedPRProgress(it *StageTrackerItem) {
 	if it.Kind != "issue" || len(it.LinkedPRs) == 0 || (it.Stage > trackerNumberCoveredByPR && !it.Mirrored) ||
 		it.Hold != nil || len(it.BlockedOn) > 0 || it.BlockedOnPR != nil {
 		return
+	}
+	if stageTrackerWaitsOnTriage(it) {
+		it.triageWaiting = true
 	}
 	it.New = nil
 	if it.StageSlug == StageTrackerNewSlug {

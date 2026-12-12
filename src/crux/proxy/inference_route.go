@@ -27,8 +27,10 @@ type InferenceRoute struct {
 	// entitlement rewrite can fall back to it when Model is one the gateway's
 	// team is NOT entitled to (hivecommons/hive#9945). Empty when the backend
 	// has no default.
-	DefaultModel  string
-	MaxContextLen int    // from vLLM /v1/models max_model_len; 0 = unknown
+	DefaultModel string
+	// MaxContextLen is the model's context window in tokens, discovered from
+	// the endpoint's /v1/models (see queryMaxModelLen); 0 = unknown.
+	MaxContextLen int
 	Preamble      string // prepended to the system prompt for inference backends; empty = use DefaultInferencePreamble
 	APIKey        string // optional bearer token for the upstream (litellm requires auth); never logged
 	CABundle      string // optional PEM path for a private CA; verification is never disabled
@@ -43,6 +45,18 @@ type InferenceRoute struct {
 	// retry (hive#18532). nil keeps APIKey fixed (vllm/llm-d, watsonx tokens).
 	// Shared by every copy of the route.
 	KeyResolver *InferenceKeyResolver
+	// ReasoningEffort is the agent's chosen reasoning effort, sent as the
+	// OpenAI `reasoning_effort` field on every upstream request. Empty (the
+	// default) omits the field so the gateway applies its own default
+	// (hivecommons/hive#21416).
+	ReasoningEffort string
+	// ToolResultMaxBytes caps one tool_result block on a request the proxy
+	// builds for this route, measured on the serialized content
+	// (hivecommons/hive#22342). 0 uses the hive-wide
+	// governor.inference_resilience.tool_result_max_bytes, then
+	// DefaultToolResultMaxBytes. Set from a named gateway's
+	// tool_result_max_bytes, so a backend can be tuned on its own.
+	ToolResultMaxBytes int
 }
 
 // DefaultInferencePreamble is injected at the top of the system prompt when
@@ -137,13 +151,33 @@ type inferenceRouter struct {
 	// cleared remembers agents whose route was removed, so a later "no route"
 	// can be told apart from an agent that never had one.
 	cleared map[string]struct{}
+	// windows caches each discovered context window by endpoint and model,
+	// so a route set again for the same model (a relaunch, another agent on
+	// it) carries the window from the start instead of waiting for a new
+	// background probe. The agent's CLI reads its window only at launch
+	// (hivecommons/hive#19913).
+	windows map[string]int
 }
 
 func newInferenceRouter() *inferenceRouter {
 	return &inferenceRouter{
 		routes:  make(map[string]*InferenceRoute),
 		cleared: make(map[string]struct{}),
+		windows: make(map[string]int),
 	}
+}
+
+// contextWindowKey is the windows cache key for one model on one endpoint.
+func contextWindowKey(endpoint, model string) string {
+	return endpoint + "\x00" + model
+}
+
+// cachedContextWindow returns the last discovered window for model on
+// endpoint, or 0 when none was discovered.
+func (ir *inferenceRouter) cachedContextWindow(endpoint, model string) int {
+	ir.mu.RLock()
+	defer ir.mu.RUnlock()
+	return ir.windows[contextWindowKey(endpoint, model)]
 }
 
 func (ir *inferenceRouter) Set(agentName string, route *InferenceRoute) {
@@ -195,6 +229,9 @@ func (ir *inferenceRouter) UpdateMaxContextLen(agentName, endpoint, model string
 	route, ok := ir.routes[agentName]
 	if !ok || route.Endpoint != endpoint || route.Model != model {
 		return false
+	}
+	if maxLen > 0 {
+		ir.windows[contextWindowKey(endpoint, model)] = maxLen
 	}
 	updated := *route // shallow copy; InferenceRoute has no reference-type fields that alias mutably
 	updated.MaxContextLen = maxLen
@@ -303,20 +340,33 @@ func inferenceTransport(caBundle string) (http.RoundTripper, error) {
 // inferenceHTTPClient returns the client for forwarding translated requests
 // to the route's endpoint. Like http.DefaultClient it has no overall
 // timeout — streaming completions can legitimately run for minutes.
+// Redirects follow egressCheckRedirect (at most egressMaxRedirects hops,
+// credentials and route headers stripped off-host).
+// The connect and response-header timeouts are opt-in
+// (governor.inference_resilience) and the idle-stream timeout wraps the
+// response body, not the client.
 func inferenceHTTPClient(route *InferenceRoute) (*http.Client, error) {
 	rt, err := inferenceTransport(route.CABundle)
 	if err != nil {
 		return nil, err
 	}
-	if rt == http.DefaultTransport {
-		return http.DefaultClient, nil
+	// Opt-in connect and response-header timeouts (hivecommons/hive#19057).
+	// Off by default: the branch below is skipped and the client is exactly
+	// the one returned before.
+	if res := currentInferenceResilience(); res.ConnectTimeout > 0 || res.ResponseHeaderTimeout > 0 {
+		if tuned := tunedInferenceTransport(route.CABundle, rt, res); tuned != nil {
+			return &http.Client{Transport: tuned, CheckRedirect: egressCheckRedirect(routeSensitiveHeaders(route)...)}, nil
+		}
 	}
-	return &http.Client{Transport: rt}, nil
+	// Never http.DefaultClient: its redirect policy follows 10 hops and keeps
+	// the route's credentials on a same-domain or downgraded hop
+	// (hivecommons/hive#19222). The transport is unchanged.
+	return &http.Client{Transport: rt, CheckRedirect: egressCheckRedirect(routeSensitiveHeaders(route)...)}, nil
 }
 
 // newModelsRequest builds an authenticated GET {endpoint}/v1/models request.
 func newModelsRequest(endpoint, apiKey string) (*http.Request, error) {
-	req, err := http.NewRequest("GET", strings.TrimRight(endpoint, "/")+"/v1/models", nil)
+	req, err := http.NewRequest("GET", config.OpenAIURL(endpoint, "/models"), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +385,7 @@ func FindEndpointForModel(endpoints []string, model, apiKey, caBundle string) st
 	if err != nil {
 		return ""
 	}
-	client := &http.Client{Timeout: endpointQueryTimeout, Transport: rt}
+	client := &http.Client{Timeout: endpointQueryTimeout, Transport: rt, CheckRedirect: egressCheckRedirect()}
 	for _, ep := range endpoints {
 		req, err := newModelsRequest(ep, apiKey)
 		if err != nil {
@@ -371,15 +421,34 @@ const endpointQueryTimeout = 3 * time.Second
 
 const maxModelLenQueryTimeout = 3 * time.Second
 
-// queryMaxModelLen queries the /v1/models endpoint and returns the
-// max_model_len for the given model. Returns 0 if the query fails.
+// queryMaxModelLen queries the /v1/models endpoint and returns the context
+// window, in tokens, of the given model. Returns 0 if the query fails or the
+// listing names no window for it.
+//
+// Servers spell the window differently: vLLM sends max_model_len, gufo and
+// OpenRouter send context_length, some gateways send max_input_tokens. The first
+// positive one, in that order, wins (hivecommons/hive#19913). When no entry
+// has the model's id, the first entry is used only if it is the ONLY entry:
+// on a multi-model gateway another model's window would be wrong.
+// When the listing names no window, a LiteLLM gateway's /model/info is asked
+// next (see queryLiteLLMModelInfoWindow): LiteLLM's own /v1/models carries no
+// window, so without it every route behind such a gateway stayed at 0.
 // apiKey and caBundle are optional (see FindEndpointForModel).
 func queryMaxModelLen(endpoint, model, apiKey, caBundle string) int {
 	rt, rtErr := inferenceTransport(caBundle)
 	if rtErr != nil {
 		return 0
 	}
-	client := &http.Client{Timeout: maxModelLenQueryTimeout, Transport: rt}
+	client := &http.Client{Timeout: maxModelLenQueryTimeout, Transport: rt, CheckRedirect: egressCheckRedirect()}
+	if n := queryModelsListingWindow(client, endpoint, model, apiKey); n > 0 {
+		return n
+	}
+	return queryLiteLLMModelInfoWindow(client, endpoint, model, apiKey)
+}
+
+// queryModelsListingWindow reads the model's window from /v1/models; 0 when
+// the request fails or the listing names none.
+func queryModelsListingWindow(client *http.Client, endpoint, model, apiKey string) int {
 	req, err := newModelsRequest(endpoint, apiKey)
 	if err != nil {
 		return 0
@@ -397,24 +466,100 @@ func queryMaxModelLen(endpoint, model, apiKey, caBundle string) int {
 		return 0
 	}
 	var result struct {
-		Data []struct {
-			ID          string `json:"id"`
-			MaxModelLen int    `json:"max_model_len"`
-		} `json:"data"`
+		Data []modelWindowEntry `json:"data"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return 0
 	}
 	for _, m := range result.Data {
 		if m.ID == model {
-			return m.MaxModelLen
+			return m.window()
 		}
 	}
-	if len(result.Data) > 0 {
-		return result.Data[0].MaxModelLen
+	if len(result.Data) == 1 {
+		return result.Data[0].window()
 	}
 	return 0
 }
+
+// liteLLMModelInfoPath is LiteLLM's per-deployment metadata endpoint, served
+// at the proxy root rather than under /v1.
+const liteLLMModelInfoPath = "/model/info"
+
+// maxLiteLLMModelInfoBody caps the /model/info body read; a gateway with many
+// deployments lists each with its full parameters.
+const maxLiteLLMModelInfoBody = 8 << 20
+
+// queryLiteLLMModelInfoWindow reads the model's window from a LiteLLM
+// gateway's /model/info: {data:[{model_name, model_info:{max_input_tokens}}]}
+// (hivecommons/hive#19913). Only an entry whose model_name is the route's
+// model counts, because a gateway lists many models; model_info.max_tokens is
+// not used, since LiteLLM fills it with the output limit for many models. A
+// server that is not LiteLLM answers 404 or a body without such entries, and
+// the result is 0.
+func queryLiteLLMModelInfoWindow(client *http.Client, endpoint, model, apiKey string) int {
+	base := strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(endpoint), "/"), "/v1")
+	req, err := http.NewRequest(http.MethodGet, base+liteLLMModelInfoPath, nil)
+	if err != nil {
+		return 0
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	var result struct {
+		Data []struct {
+			ModelName string `json:"model_name"`
+			ModelInfo struct {
+				MaxInputTokens float64 `json:"max_input_tokens"`
+			} `json:"model_info"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxLiteLLMModelInfoBody)).Decode(&result); err != nil {
+		return 0
+	}
+	for _, d := range result.Data {
+		if d.ModelName != model {
+			continue
+		}
+		if n := (modelWindowEntry{MaxInputTokens: d.ModelInfo.MaxInputTokens}).window(); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// modelWindowEntry is one /v1/models entry, reduced to the fields that can
+// carry a context window. The windows decode as float64 so a server that
+// writes them as 262144.0 still parses; null leaves a field at 0.
+type modelWindowEntry struct {
+	ID             string  `json:"id"`
+	MaxModelLen    float64 `json:"max_model_len"`
+	ContextLength  float64 `json:"context_length"`
+	MaxInputTokens float64 `json:"max_input_tokens"`
+}
+
+// window returns the entry's first window field of at least one token, or 0.
+func (e modelWindowEntry) window() int {
+	for _, v := range []float64{e.MaxModelLen, e.ContextLength, e.MaxInputTokens} {
+		if v >= 1 && v <= maxDiscoveredContextWindow {
+			return int(v)
+		}
+	}
+	return 0
+}
+
+// maxDiscoveredContextWindow bounds a discovered window, so a garbage value
+// in a /v1/models listing cannot overflow int conversion. It is far above any
+// real model's window.
+const maxDiscoveredContextWindow = 1 << 40
 
 // charsPerToken is a conservative estimate for tokenization overhead.
 // Tokenizers average ~3-4 chars/token, but system prompts, tool schemas,

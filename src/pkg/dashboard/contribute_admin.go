@@ -73,13 +73,17 @@ func (s *Server) handleContributorsList(w http.ResponseWriter, r *http.Request) 
 	}
 	var liveStates map[string]ContributorLiveState
 	var heartbeats map[string]time.Time
+	var pushHolds map[string][]ContributorRepoPushHoldView
+	var quotaHolds map[string][]ContributorQuotaHoldView
 	window := config.DefaultPresenceWindow
+	now := time.Now()
 	if s.contributeHub != nil {
 		liveStates = s.contributeHub.LiveStates()
 		heartbeats = s.contributeHub.LastHeartbeats()
 		window = s.contributeHub.presenceWindow()
+		pushHolds = s.contributeHub.RepoPushHolds(now)
+		quotaHolds = s.contributeHub.QuotaHolds(now)
 	}
-	now := time.Now()
 	for i := range profiles {
 		profiles[i].Online = countOnlineContributors(profiles[i:i+1], heartbeats, window, now) == 1
 		policy := s.contributorTokenPolicy()
@@ -97,11 +101,36 @@ func (s *Server) handleContributorsList(w http.ResponseWriter, r *http.Request) 
 			profiles[i].ActiveTasks = ls.Tasks
 			profiles[i].Sessions = ls.Sessions
 		}
+		profiles[i].RepoPushHolds = pushHolds[profiles[i].ContributorID]
+		profiles[i].QuotaHolds = quotaHolds[profiles[i].ContributorID]
 	}
 	jsonResponse(w, map[string]any{
 		"contributors":    profiles,
 		"contributorPool": s.contributorPoolStatus(profiles, window),
+		// Per-clanker MTTR / rework with each clanker's recent PRs, keyed
+		// by lowercased username (hivecommons/hive#20604).
+		"clanker_stats": s.clankerStatsEntries(profiles, now),
 	})
+}
+
+// clankerStatsEntries is the contributors API's clanker_stats block: every
+// listed contributor with a resolved PR, its stats and its recent PRs.
+func (s *Server) clankerStatsEntries(profiles []ContributorProfile, now time.Time) map[string]ClankerStatsEntry {
+	out := map[string]ClankerStatsEntry{}
+	all := s.clankerStatsByUser(now)
+	if len(all) == 0 {
+		return out
+	}
+	rows := s.clankerLedger().RowsByUser(clankerPRRowsMax)
+	for _, p := range profiles {
+		st := clankerStatsFor(all, p.GitHubUsername)
+		if st == nil {
+			continue
+		}
+		login := strings.ToLower(p.GitHubUsername)
+		out[login] = ClankerStatsEntry{ClankerStats: *st, PRs: rows[login]}
+	}
+	return out
 }
 
 func (s *Server) handleContributorGet(w http.ResponseWriter, r *http.Request) {

@@ -34,27 +34,30 @@ case "$1:$2" in
   api:repos/upstream/widgets/commits/main/check-runs\?*)
     cat "$MOCK_UPSTREAM_RUNS"
     ;;
-  api:repos/acme/widgets/commits/trunk/check-runs?per_page=100)
+  api:repos/acme/widgets/commits/*/check-runs?per_page=100)
     cat "$MOCK_BASE_RUNS"
     ;;
-  api:repos/acme/widgets/compare/trunk...*)
+  api:repos/acme/widgets/compare/*)
     # MOCK_COMPARE maps head oid → behind_by; an unmapped oid fails the call.
     oid="${2##*...}"
-    behind="$(jq -r --arg oid "$oid" '.[$oid] // empty' <<<"${MOCK_COMPARE:-{}}")"
+    # Not ${MOCK_COMPARE:-{}}: bash ends that expansion at the first "}", so a
+    # set value comes back with a stray trailing brace.
+    compare_map="${MOCK_COMPARE:-}"; [[ -n "$compare_map" ]] || compare_map='{}'
+    behind="$(jq -r --arg oid "$oid" '.[$oid] // empty' <<<"$compare_map")"
     [[ -n "$behind" ]] || exit 1
     printf '{"behind_by":%s,"ahead_by":1}\n' "$behind"
     ;;
   api:repos/acme/widgets/pulls\?state=open\&per_page=100)
     # MOCK_PRS keeps the GraphQL rollup shape; serve it as REST pulls. A PR
     # with no headRefOid gets a synthetic head no compare mapping knows.
-    jq -c '[.[] | {number, head: {sha: (.headRefOid // "sha-\(.number)")}}]' "$MOCK_PRS"
+    jq -c '[.[] | {number, head: {sha: (.headRefOid // "sha-\(.number)")}, base: {ref: (.baseRefName // null)}}]' "$MOCK_PRS"
     ;;
   api:repos/acme/widgets/commits/*/check-runs\?*)
     [[ -z "${MOCK_CHECKS_FAIL:-}" ]] || exit 1
     sha="${2#repos/acme/widgets/commits/}"; sha="${sha%%/*}"
     jq -c --arg sha "$sha" '
       [.[] | select((.headRefOid // "sha-\(.number)") == $sha) | .statusCheckRollup[]? | select(.name != null)
-       | {id: (.id // null), name, status: ((.status // "") | ascii_downcase), conclusion: ((.conclusion // "") | ascii_downcase | if . == "" then null else . end), completed_at: (.completedAt // null)}]
+       | {id: (.id // null), name, status: ((.status // "") | ascii_downcase), conclusion: ((.conclusion // "") | ascii_downcase | if . == "" then null else . end), completed_at: (.completedAt // null), details_url: (.detailsUrl // null)}]
       | {total_count: length, check_runs: .}' "$MOCK_PRS"
     ;;
   api:repos/acme/widgets/commits/*/status\?*)
@@ -63,6 +66,12 @@ case "$1:$2" in
       [.[] | select((.headRefOid // "sha-\(.number)") == $sha) | .statusCheckRollup[]? | select(.context != null)
        | {context, state: ((.state // "") | ascii_downcase)}]
       | {statuses: .}' "$MOCK_PRS"
+    ;;
+  api:repos/acme/widgets/check-runs/*/annotations)
+    # MOCK_ANNOTATIONS maps check-run id → annotations array; unmapped is [].
+    id="${2#repos/acme/widgets/check-runs/}"; id="${id%/annotations}"
+    annotations_map="${MOCK_ANNOTATIONS:-}"; [[ -n "$annotations_map" ]] || annotations_map='{}'
+    jq -c --arg id "$id" '.[$id] // []' <<<"$annotations_map"
     ;;
   pr:list)
     # The agent gh wrapper refuses this for staff agents (#11608).
@@ -266,6 +275,50 @@ MOCK_COMPARE='{"eee":0}' run_helper acme/widgets pytest 41 --json
 check_status 1 "current PR is PR-local"
 check_output '"action":"FIX_DIFF"' "current same-repo PR is a real diff to fix"
 
+# A dependency bot's branch is never merged into: the bot rebases it itself
+# and stops for good once anyone else commits to it (projectbluefin/utah#1471).
+# Behind, it is BOT_REBASE, never MERGE_BASE, whether the bot is named by its
+# author (gh's app/<slug> or the REST <slug>[bot]) or by a renovate/ head ref.
+printf '%s\n' '{"number":42,"headRefOid":"fff","isCrossRepository":false,"headRefName":"renovate/actions","author":{"login":"app/renovate","is_bot":true}}' >"$MOCK_PR_VIEW"
+MOCK_COMPARE='{"fff":4}' run_helper acme/widgets pytest 42 --json
+check_status 1 "behind dependency-bot PR is PR-local"
+check_output '"action":"BOT_REBASE"' "behind dependency-bot PR is left to the bot"
+check_output '"pr_dependency_bot":true' "JSON flags the dependency-bot branch"
+MOCK_COMPARE='{"fff":4}' run_helper acme/widgets pytest 42
+check_output 'ISOLATED (BOT_REBASE)' "human output carries the bot action"
+check_output 'do not merge "trunk" into it or push to it' "human output says not to merge base"
+if [[ "$OUTPUT" == *'Merge "trunk" first.'* ]]; then
+  echo "  FAIL: human output never tells the agent to merge base into a bot branch (output: $OUTPUT)"; FAIL=$((FAIL + 1))
+else
+  echo "  PASS: human output never tells the agent to merge base into a bot branch"; PASS=$((PASS + 1))
+fi
+
+printf '%s\n' '{"number":43,"headRefOid":"ggg","isCrossRepository":false,"headRefName":"renovate/go-deps","author":{"login":"ci-runner","is_bot":false}}' >"$MOCK_PR_VIEW"
+MOCK_COMPARE='{"ggg":2}' run_helper acme/widgets pytest 43 --json
+check_output '"action":"BOT_REBASE"' "a renovate/ head ref under a non-bot account is a bot branch"
+
+printf '%s\n' '{"number":44,"headRefOid":"hhh","isCrossRepository":false,"headRefName":"bump-go","author":{"login":"mergeraptor[bot]","is_bot":true}}' >"$MOCK_PR_VIEW"
+MOCK_COMPARE='{"hhh":2}' run_helper acme/widgets pytest 44 --json
+check_output '"action":"BOT_REBASE"' "a dependency-bot author makes any head ref a bot branch"
+MOCK_COMPARE='{"hhh":0}' run_helper acme/widgets pytest 44 --json
+check_output '"action":"FIX_DIFF"' "a current dependency-bot PR is still a diff to diagnose"
+
+printf '%s\n' '{"number":45,"headRefOid":"iii","isCrossRepository":true,"headRefName":"renovate/x","author":{"login":"app/renovate","is_bot":true}}' >"$MOCK_PR_VIEW"
+MOCK_COMPARE='{"iii":2}' run_helper acme/widgets pytest 45 --json
+check_output '"action":"NOT_REACHABLE_FORK"' "a fork head stays NOT_REACHABLE_FORK"
+
+printf '%s\n' '{"number":46,"headRefOid":"jjj","isCrossRepository":false,"headRefName":"fix/thing","author":{"login":"alice","is_bot":false}}' >"$MOCK_PR_VIEW"
+MOCK_COMPARE='{"jjj":4}' run_helper acme/widgets pytest 46 --json
+check_output '"action":"MERGE_BASE"' "an ordinary behind PR still merges base"
+check_output '"pr_dependency_bot":false' "JSON does not flag an ordinary branch"
+
+# A plain user login that only shares a bot's name is not a dependency bot,
+# matching the hive's IsDependencyBotAuthor (it needs app/<slug> or <slug>[bot]).
+printf '%s\n' '{"number":47,"headRefOid":"kkk","isCrossRepository":false,"headRefName":"bump","author":{"login":"renovate","is_bot":false}}' >"$MOCK_PR_VIEW"
+MOCK_COMPARE='{"kkk":4}' run_helper acme/widgets pytest 47 --json
+check_output '"action":"MERGE_BASE"' "a user named like a bot on an ordinary branch still merges base"
+check_output '"pr_dependency_bot":false' "a user named like a bot is not flagged"
+
 # The PR argument does not override a shared verdict.
 write_base '{"check_runs":[{"name":"pytest","status":"completed","conclusion":"failure","completed_at":"2026-08-30T01:00:00Z"}]}'
 MOCK_COMPARE='{"ddd":3}' run_helper acme/widgets pytest 40 --json
@@ -276,6 +329,68 @@ run_helper acme/widgets pytest 40 41
 check_status 2 "a second positional is rejected"
 run_helper acme/widgets pytest --max-baseline-age-hours x
 check_status 2 "a non-numeric max age is rejected"
+
+# #19191 case d: a sibling whose failure annotation calls it a per-PR verdict
+# is not evidence of a shared incident.
+write_base '{"check_runs":[{"name":"queue","status":"completed","conclusion":"success","completed_at":"2026-08-30T01:00:00Z"}]}'
+write_prs '[
+  {"number":71,"headRefOid":"q71","statusCheckRollup":[{"name":"queue","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/widgets/actions/runs/9/job/701"}]},
+  {"number":72,"headRefOid":"q72","statusCheckRollup":[{"name":"queue","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/widgets/actions/runs/9/job/702"}]},
+  {"number":73,"headRefOid":"q73","statusCheckRollup":[{"name":"queue","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/widgets/actions/runs/9/job/703"}]}
+]'
+VERDICT='[{"message":"sign-off: failure on q71 (per-PR provider verdict, not a shared CI incident: fix it on this PR)"}]'
+MOCK_ANNOTATIONS="{\"701\":$VERDICT,\"702\":$VERDICT}" MOCK_COMPARE='{"q71":0,"q72":0,"q73":0}' run_helper acme/widgets queue --json
+check_status 1 "per-PR verdict siblings drop below the threshold"
+check_output '"per_pr_verdict_prs":[71,72]' "per-PR verdict siblings are named"
+check_output '"sibling_prs":[73]' "only the remaining red sibling is counted"
+MOCK_ANNOTATIONS='{"701":[{"message":"Process completed with exit code 1."}]}' MOCK_COMPARE='{"q71":0,"q72":0,"q73":0}' run_helper acme/widgets queue --json
+check_status 0 "an ordinary failure annotation still counts"
+check_output '"per_pr_verdict_prs":[]' "no sibling is excused without the marker"
+
+# #19191 case e: no result on the default branch (a PR-only check) and
+# siblings that are behind or unreadable is drift, not an incident.
+write_base '{"check_runs":[]}'
+write_prs '[
+  {"number":81,"headRefOid":"s81","statusCheckRollup":[{"name":"signoff","conclusion":"FAILURE"}]},
+  {"number":82,"headRefOid":"s82","statusCheckRollup":[{"name":"signoff","conclusion":"FAILURE"}]},
+  {"number":83,"headRefOid":"s83","statusCheckRollup":[{"name":"signoff","conclusion":"FAILURE"}]},
+  {"number":84,"headRefOid":"s84","statusCheckRollup":[{"name":"signoff","conclusion":"FAILURE"}]}
+]'
+MOCK_COMPARE='{"s81":6,"s82":0,"s84":22}' run_helper acme/widgets signoff --json
+check_status 1 "missing base with mostly-behind siblings is not shared"
+check_output '"reason":"no-baseline"' "missing base is named as the reason"
+check_output '"action":"MERGE_BASE"' "missing base sends the agent to merge base first"
+MOCK_COMPARE='{"s81":6,"s82":0,"s84":22}' run_helper acme/widgets signoff
+check_output 'has no result on acme/widgets default branch "trunk"' "human output says the base has no result"
+printf '{"number":82,"headRefOid":"s82","isCrossRepository":false}\n' >"$MOCK_PR_VIEW"
+MOCK_COMPARE='{"s81":6,"s82":0,"s84":22}' run_helper acme/widgets signoff 82 --json
+check_status 1 "an up-to-date PR under a missing base is PR-local"
+check_output '"action":"FIX_DIFF"' "an up-to-date PR fixes its own diff"
+MOCK_COMPARE='{"s81":0,"s82":0,"s83":0,"s84":5}' run_helper acme/widgets signoff --json
+check_status 0 "missing base with THRESHOLD up-to-date red siblings is shared"
+
+# #20654: a PR targeting another release line is measured against its own
+# base, and siblings on a different base are not evidence.
+write_base '{"check_runs":[{"name":"lint","status":"completed","conclusion":"success","completed_at":"2026-08-30T01:00:00Z"}]}'
+write_prs '[
+  {"number":91,"headRefOid":"r91","baseRefName":"trunk","statusCheckRollup":[{"name":"lint","conclusion":"FAILURE"}]},
+  {"number":92,"headRefOid":"r92","baseRefName":"v6","statusCheckRollup":[{"name":"lint","conclusion":"FAILURE"}]}
+]'
+printf '{"number":90,"headRefOid":"fff","isCrossRepository":false,"baseRefName":"v6"}\n' >"$MOCK_PR_VIEW"
+: >"$MOCK_GH_LOG"
+MOCK_COMPARE='{"fff":0}' run_helper acme/widgets lint 90 --json --threshold 1
+check_output '"base_branch":"v6"' "JSON reports the PR base, not the default branch"
+check_output '"sibling_prs":[92]' "a sibling on another base is not counted"
+check_output '"pr_behind_by":0' "behind_by is computed against the PR base"
+check_file_contains "$MOCK_GH_LOG" 'compare/v6...fff' "the PR head is compared with its own base"
+check_file_contains "$MOCK_GH_LOG" 'commits/v6/check-runs' "the baseline run is read from the PR base"
+if grep -Fq 'trunk' "$MOCK_GH_LOG"; then
+  echo "  FAIL: nothing is looked up on the default branch for a PR on another base"
+  FAIL=$((FAIL + 1))
+else
+  echo "  PASS: nothing is looked up on the default branch for a PR on another base"
+  PASS=$((PASS + 1))
+fi
 
 MOCK_GH_FAIL=1 run_helper acme/widgets build
 check_status 2 "GitHub lookup failures are unknown, never isolated"

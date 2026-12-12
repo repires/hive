@@ -162,6 +162,15 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 		}
 		return adminmcp.CapResult(data, adminmcp.LimitFromArgs(args)), nil
 	}
+	if tool == adminmcp.ToolMergedPRsRead {
+		// The Activity monitor's Merged list endpoint, as the caller. The
+		// arguments are checked first; the endpoint filters and pages.
+		path, err := adminmcp.MergedPRsReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		return p.get(tool, path)
+	}
 	if tool == adminmcp.ToolGitHubAPIUsage {
 		// The GitHub API card's own endpoint, as the caller, with the
 		// per-caller view. It makes one free GET /rate_limit and no other
@@ -185,6 +194,30 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 		}
 		return adminmcp.ModelEffectivenessResult(tool, data, args)
 	}
+	if tool == adminmcp.ToolAuditLog {
+		// GET /api/audit as the caller (read-write role); with filters the
+		// endpoint searches every retained audit file and filters before
+		// its own cap (audit_query.go), then the tool's limit applies.
+		path, err := adminmcp.AuditLogReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		data, err := p.get(tool, path)
+		if err != nil {
+			return nil, err
+		}
+		return adminmcp.CapResult(data, adminmcp.LimitFromArgs(args)), nil
+	}
+	if tool == adminmcp.ToolItemHistoryRead {
+		// GET /api/audit/item as the caller: one item's audit rows, ledger
+		// entry and Activity monitor row. Not a list to page; the text cap
+		// still bounds the answer.
+		path, err := adminmcp.ItemHistoryReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		return p.get(tool, path)
+	}
 	if tool == adminmcp.ToolStageTrackerRead {
 		data, err := p.get(tool, adminmcp.StageTrackerReadPath())
 		if err != nil {
@@ -198,6 +231,28 @@ func (p dashboardAdminMCPProvider) Read(_ context.Context, tool string, args map
 			return nil, err
 		}
 		return p.get(tool, path)
+	}
+	if tool == adminmcp.ToolSkinsList {
+		// The public catalogue, as the caller: built-in and installed skins
+		// with the default look and the viewer-choice policy.
+		path, err := adminmcp.SkinsListReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		data, err := p.get(tool, path)
+		if err != nil {
+			return nil, err
+		}
+		return adminmcp.SkinsListReadResult(data, args)
+	}
+	if tool == adminmcp.ToolSkinsGet {
+		// The full document: no spoke endpoint serves one, so this reads the
+		// built-ins and the local library directly. Stdio cannot serve it.
+		return p.readSkinsGet(args)
+	}
+	if tool == adminmcp.ToolSkinsValidate {
+		// Pure validation with no hive state; shared with the stdio binary.
+		return adminmcp.SkinsValidateDocument(args)
 	}
 	if tool == adminmcp.ToolSettingsRead {
 		// An unknown section or a missing agent is refused with its reason.
@@ -460,7 +515,7 @@ func (r *discardingWriteRecorder) bytesWritten() int { return r.bytes }
 // Settings → Channels tab next to the admin_mcp.writes_enabled switch.
 const (
 	adminMCPEndpointPath  = "/api/admin/mcp"
-	adminMCPWritesEnvName = "HIVE_ADMIN_MCP_ENABLE_WRITES"
+	adminMCPWritesEnvName = "HIVE_ADMIN_MCP_ENABLE_WRITES" // #nosec G101 -- env var name of an on/off switch, not a secret
 )
 
 // Where the HTTP endpoint's writes setting comes from, as reported in the

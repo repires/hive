@@ -104,7 +104,7 @@ func (h *ContributeWSHub) DispatchStandby(lane, key string) (*WSMessage, error) 
 	itemTiers := standbyItemTiersFromConfig(cfg.Hub.StandbyItemTiers)
 	standbyItem := standbypkg.Item{Repo: item.Repo, Labels: item.Labels}
 	itemMatch := itemTiers.Match(standbyItem, standbyProposeItemTier(standbyItem))
-	cand, err := h.pickStandbyCandidate(cfg, lane, itemMatch)
+	cand, err := h.pickStandbyCandidate(cfg, lane, item.Repo, itemMatch)
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +172,10 @@ func (h *ContributeWSHub) AutoDispatchStandby(lanes []string) {
 		if standby == nil || !standby.Enabled || !standby.AutoDispatch {
 			continue
 		}
+		if h.ciPressureStandbyAutoPaused(lane) {
+			h.logger.Info("[contribute-ws] standby auto dispatch skipped", "lane", lane, "reason", filterCIPressure)
+			continue
+		}
 		if _, err := h.DispatchStandby(lane, ""); err != nil {
 			h.logger.Info("[contribute-ws] standby auto dispatch skipped", "lane", lane, "reason", err.Error())
 		}
@@ -217,7 +221,7 @@ func (h *ContributeWSHub) standbyDispatchItem(lane, key string) (ReadyQueueItem,
 	return ReadyQueueItem{}, fmt.Errorf("no dispatchable standby item")
 }
 
-func (h *ContributeWSHub) pickStandbyCandidate(cfg *config.Config, lane string, itemMatch standbypkg.ItemMatch) (standbyDispatchCandidate, error) {
+func (h *ContributeWSHub) pickStandbyCandidate(cfg *config.Config, lane, repo string, itemMatch standbypkg.ItemMatch) (standbyDispatchCandidate, error) {
 	agentCfg := cfg.Agents[lane]
 	policy := standbypkg.LanePolicy{
 		Floor:    standbypkg.NormalizeTier(agentCfg.Standby.StandbyFloor()),
@@ -242,6 +246,13 @@ func (h *ContributeWSHub) pickStandbyCandidate(cfg *config.Config, lane string, 
 		}
 		conn.mu.Unlock()
 		if !ok {
+			continue
+		}
+		// A relay the hub is holding (provider quota exhausted, or its
+		// fork of this repository not pushable) would fail the item the
+		// same way ordinary work fails, so it is not a candidate either.
+		if reason := h.contributorHoldReason(conn, repo, now); reason != "" {
+			h.logger.Info("[contribute-ws] standby candidate did not qualify", "lane", lane, "username", conn.profile.GitHubUsername, "reason", reason)
 			continue
 		}
 		candidateConfig := standbyConfigFromState(state)
@@ -298,6 +309,7 @@ func (h *ContributeWSHub) assignStandbyTask(c *ContributorConnection, item Ready
 	}
 	c.currentTask = assignment
 	c.currentTaskGen = gen
+	h.noteConsoleTask(c, assignment.TaskID, gen)
 	c.lastLeaseRenew = assignedAt
 	c.taskAssignedAt = assignedAt
 	c.clearResumeAnchorLocked()
@@ -319,8 +331,10 @@ func (h *ContributeWSHub) assignStandbyTask(c *ContributorConnection, item Ready
 		return nil, fmt.Errorf("standby token mint failed: %w", err)
 	}
 	canPush := h.contributorCanPush(item.Repo, c.profile.GitHubUsername)
-	prompt := buildTaskPromptForContributor(ref, item.Title, canPush, h.writingGuideSection())
-	task := ghpkg.Issue{Repo: item.Repo, Number: item.Number, Title: item.Title, Labels: item.Labels}
+	hints := h.taskPromptRepoHints(item.Repo)
+	hints.UnparkDecision = item.UnparkDecision
+	prompt := buildTaskPromptForContributorWithHints(ref, item.Title, canPush, h.writingGuideSection(), hints)
+	task := ghpkg.Issue{Repo: item.Repo, Number: item.Number, Title: item.Title, Labels: item.Labels, UnparkDecision: item.UnparkDecision}
 	if policy := strings.TrimSpace(h.roleKickPrompt(lane, task)); policy != "" {
 		prompt = buildStandbyTaskPrompt(prompt, lane, policy)
 	} else {
@@ -368,7 +382,7 @@ func (h *ContributeWSHub) assignStandbyTask(c *ContributorConnection, item Ready
 		return nil, err
 	}
 	h.recordStandbyDispatch(c.profile.GitHubUsername, lane, assignedAt)
-	h.addActivity(c.profile.GitHubUsername, "standby dispatched", c.role, state.CLIBackend, state.Model, state.ReasoningEffort, taskDescOf(assignment), c.advisor())
+	h.addActivity(c.profile.GitHubUsername, "standby dispatched", c.role, state.CLIBackend, state.Model, state.ReasoningEffort, "", taskDescOf(assignment), c.advisor())
 	return msg, nil
 }
 

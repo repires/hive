@@ -97,10 +97,11 @@ entry can override for one repository:
 | Forge (`project.forge`) | Instance setting | Token | Status |
 | --- | --- | --- | --- |
 | `github` (default) | `github.base_url` / `github.api_url` | GitHub App | Supported |
-| `gitlab` | `gitlab.gitlab_url` (default `https://gitlab.com`) | env var named by `gitlab.token_env` (default `GITLAB_TOKEN`) | Adapter only |
-| `gitea` (Gitea and Forgejo) | `gitea.gitea_url` (required) | env var named by `gitea.token_env` (default `GITEA_TOKEN`) | Adapter only |
+| `gitlab` | `gitlab.gitlab_url` (default `https://gitlab.com`) | env var named by `gitlab.token_env` (default `GITLAB_TOKEN`), or the file `gitlab.token_file` | Adapter only |
+| `gitea` | `gitea.gitea_url` (required) | env var named by `gitea.token_env` (default `GITEA_TOKEN`), or the file `gitea.token_file` | Adapter only |
+| `forgejo` | `forgejo.forgejo_url` (required) | env var named by `forgejo.token_env` (default `FORGEJO_TOKEN`), or the file `forgejo.token_file` | Adapter only |
 
-The GitLab and Gitea/Forgejo adapters read repos, issues and change requests,
+The GitLab, Gitea and Forgejo adapters read repos, issues and change requests,
 and can comment, label and set the `hold` gate; GitLab can also merge. A hive
 still cannot run on them, because enumeration, the merge gate and the agents'
 `gh` path are GitHub-only. Every work source above therefore still targets a
@@ -251,7 +252,10 @@ umbrella; the adapter's `Receipts()` and `Ready()` are the seams they read.
 
 No config needed. Enumerates open issues on `project.repos` via the existing
 GitHub client (`pkg/worksource/factory.go:17-18`). This is the only source
-type most hives ever need.
+type most hives ever need. GitHub issues carry no native priority; their
+labels resolve to the same normalized scale
+(`urgent`/`high`/`medium`/`low`/`none`) as Jira and Projects through
+`governor.labels.priority` (`docs/labels-and-control-signals.md`, #22215).
 
 ## `type: github_projects` — GitHub Projects (Projects v2)
 

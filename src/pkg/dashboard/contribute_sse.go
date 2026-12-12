@@ -104,6 +104,10 @@ type ReadyQueueItem struct {
 	Key        string `json:"key,omitempty"`
 	SourceType string `json:"source_type,omitempty"`
 	ExternalID string `json:"external_id,omitempty"`
+	// UnparkDecision carries the standing accepted un-park decision from
+	// github.Issue.UnparkDecision (hivecommons/hive#23238) so standby
+	// dispatch passes it into the contributor prompt too.
+	UnparkDecision string `json:"unpark_decision,omitempty"`
 	// MatchesInterest is set true, per VIEWER, when at least one of the issue's
 	// labels exactly matches (case-insensitive) a label the viewing contributor
 	// declared interest in (issue #2637). It is a SOFT signal the Operations tab
@@ -309,9 +313,18 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 		snap.withheld = withheld.items
 		return snap
 	}
+	// candidateRawTotal is the scanner's raw population (the pre-#19078
+	// candidate_items). candidateTotal drops the umbrella and owner-only issues
+	// so it counts only contributor-workable candidates; those two are counted
+	// on their own, from the snapshot, so a disabled repository's umbrellas are
+	// still accounted for even though the per-issue ladder never reaches them.
 	for _, repo := range status.Repos {
-		snap.candidateTotal += len(repo.ActionableIssues)
+		snap.candidateRawTotal += len(repo.ActionableIssues)
+		u, ho := h.excludedCounts(repo.Full, repo.ActionableIssues)
+		snap.umbrellaTotal += u
+		snap.humanOnlyTotal += ho
 	}
+	snap.candidateTotal = snap.candidateRawTotal - snap.umbrellaTotal - snap.humanOnlyTotal
 
 	// Which issues are already being worked right now — exclude them from "ready"
 	// exactly as selectTask does (an in-flight issue is not waiting to be picked).
@@ -320,7 +333,9 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 	var disabledRepos []string
 	var held map[string]struct{}
 	var holdReasons map[string]string
+	var cfg *config.Config
 	if h.server.deps != nil && h.server.deps.Config != nil {
+		cfg = h.server.deps.Config
 		disabledRepos = h.server.deps.Config.Hub.DisabledRepos
 		held = queueHoldSet(h.server.deps.Config.Hub.ContributeQueueHold)
 		holdReasons = h.server.deps.Config.Hub.ContributeQueueHoldReasons
@@ -357,6 +372,17 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 						continue
 					}
 					withheld.addReason(withheldCandidateFrom(repo.Full, ref, issue), withheldReasonDisabledRepo)
+				}
+			}
+			continue
+		}
+		if _, _, _, eligible := contributorRepoIdentity(cfg, repo.Full); !eligible {
+			if scope.collects() {
+				for _, raw := range repo.ActionableIssues {
+					issue, ref, ok := decodeActionableIssue(repo.Full, raw)
+					if ok {
+						withheld.addReason(withheldCandidateFrom(repo.Full, ref, issue), contributorRepoRefusal(cfg, repo.Full))
+					}
 				}
 			}
 			continue
@@ -423,6 +449,14 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 			// explanation is visible in review as a bare `continue` among
 			// annotated ones, and the shared ladder test fails it.
 			cand := withheldCandidateFrom(repo.Full, ref, issue)
+			// #19078: the same classifier selectTask uses, so a prose or marker
+			// umbrella and an owner-only issue are refused here too; the reason
+			// names which rule class excluded it. A tracker goes through the
+			// tracker rule below, which also holds a parent with open sub-issues.
+			if reason, _ := h.contributorExclusion(repo.Full, issue); reason != "" && reason != withheldReasonTracker {
+				withheld.addReason(cand, reason)
+				return
+			}
 			if hold := contributeTrackerHoldFor(issue); hold.held {
 				withheld.add(withheldTrackerItem(cand, hold))
 				return
@@ -457,6 +491,8 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 			}
 			labels := stringSliceFromAny(issue["labels"])
 			issueClaim, claimed := h.claimFromIssueMap(issue, time.Now())
+			reporter, reporterHuman, reporterAssociation := reporterFieldsFromIssueMap(issue)
+			closesOnNextRun, authorCommentedAt, waitForRunDecidedAt := closesOnNextRunFromIssueMap(issue)
 			decision := h.evaluateContributorNeutralAdmission(sweep, contributorAdmissionCandidate{
 				repoFull:   repo.Full,
 				repoName:   repo.Name,
@@ -466,6 +502,17 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 				dependsOn:  dependenciesFromIssueMap(issue),
 				issueClaim: issueClaim,
 				claimed:    claimed,
+				createdAt:  issueCreatedAtFromMap(issue),
+				// author_trusted rides on the enumerated envelope
+				// (github.Issue.AuthorTrusted); absent reads as untrusted.
+				authorTrusted: issueAuthorTrustedFromMap(issue),
+
+				author:              reporter,
+				authorIsHuman:       reporterHuman,
+				authorAssociation:   reporterAssociation,
+				closesOnNextRun:     closesOnNextRun,
+				authorCommentedAt:   authorCommentedAt,
+				waitForRunDecidedAt: waitForRunDecidedAt,
 			})
 			if !decision.admitted {
 				// #4246 retained the convergence Decision behind this refusal
@@ -494,7 +541,7 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 				// the refusal can name WHICH filter matched (#6902). The
 				// short-circuit order and the outcome are identical to the
 				// single expression this replaces.
-				if decision := rejectingContributorFilter(hub, repo.Full, title, author, labels); !decision.Admitted() {
+				if decision := rejectingContributorFilter(hub, repo.Full, title, author, labels, issueAuthorTrustedFromMap(issue)); !decision.Admitted() {
 					withheld.add(withheldFilterItem(cand, decision))
 					return
 				}
@@ -508,15 +555,16 @@ func (h *ContributeWSHub) admissionQueueSnapshot(limit int, scope withheldScope)
 			}
 
 			out = append(out, ReadyQueueItem{
-				Repo:       repo.Full,
-				Number:     number,
-				Key:        itemKey,
-				SourceType: ref.SourceType,
-				ExternalID: ref.ExternalID,
-				Title:      title,
-				URL:        url,
-				Labels:     labels,
-				Lane:       lane,
+				Repo:           repo.Full,
+				Number:         number,
+				Key:            itemKey,
+				SourceType:     ref.SourceType,
+				ExternalID:     ref.ExternalID,
+				Title:          title,
+				URL:            url,
+				Labels:         labels,
+				Lane:           lane,
+				UnparkDecision: stringFromAny(issue["unpark_decision"]),
 			})
 		})
 	}

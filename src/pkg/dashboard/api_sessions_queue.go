@@ -102,7 +102,8 @@ type sessionIdleHeuristic struct {
 }
 
 // sessionSpinnerGlyphs are the braille spinner frames the CLIs animate while a
-// run is in progress; any of them in the window means busy.
+// run is in progress; any of them in the window means busy, except on a line
+// of braille art (sessionIsBrailleArt).
 const sessionSpinnerGlyphs = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠂⠐"
 
 // sessionIdleHeuristics is the per-vendor table (documented in
@@ -130,27 +131,9 @@ func sessionIdleHeuristicFor(vendor string) sessionIdleHeuristic {
 // is not idle.
 func sessionPaneIdle(vendor, capture string) bool {
 	h := sessionIdleHeuristicFor(vendor)
-	var lines []string
-	for _, raw := range strings.Split(capture, "\n") {
-		line := strings.TrimFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || sessionIsBoxDrawing(r) })
-		if line == "" {
-			continue
-		}
-		lines = append(lines, line)
-	}
-	if len(lines) == 0 {
+	lines := sessionPaneLines(capture)
+	if len(lines) == 0 || sessionPaneBusy(h, lines) {
 		return false
-	}
-	for _, line := range lines {
-		lower := strings.ToLower(line)
-		if strings.ContainsAny(line, sessionSpinnerGlyphs) {
-			return false
-		}
-		for _, m := range h.busyMarkers {
-			if strings.Contains(lower, m) {
-				return false
-			}
-		}
 	}
 	tail := lines
 	if len(tail) > sessionIdlePromptTail {
@@ -166,9 +149,56 @@ func sessionPaneIdle(vendor, capture string) bool {
 	return false
 }
 
+// sessionPaneLines is the capture's non-empty lines without their frames.
+func sessionPaneLines(capture string) []string {
+	var lines []string
+	for _, raw := range strings.Split(capture, "\n") {
+		line := strings.TrimFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || sessionIsBoxDrawing(r) })
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// sessionPaneBusy reports a spinner or one of the vendor's busy markers.
+func sessionPaneBusy(h sessionIdleHeuristic, lines []string) bool {
+	for _, line := range lines {
+		lower := strings.ToLower(line)
+		if strings.ContainsAny(line, sessionSpinnerGlyphs) && !sessionIsBrailleArt(line) {
+			return true
+		}
+		for _, m := range h.busyMarkers {
+			if strings.Contains(lower, m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // sessionIsBoxDrawing reports the box-drawing and block runes the CLIs frame
 // their prompt with (U+2500..U+259F).
 func sessionIsBoxDrawing(r rune) bool { return r >= 0x2500 && r <= 0x259F }
+
+// sessionIsBrailleArt reports a line drawn only in braille cells (U+2800..
+// U+28FF), at least two of them: a picture, not a spinner, which is one cell
+// beside its label. Codex 0.174 waits at its prompt under a braille logo
+// holding several spinner frames, so the pane read as busy and the spek
+// guidance Send was dropped (#21513).
+func sessionIsBrailleArt(line string) bool {
+	cells := 0
+	for _, r := range line {
+		switch {
+		case r >= 0x2800 && r <= 0x28FF:
+			cells++
+		case !unicode.IsSpace(r):
+			return false
+		}
+	}
+	return cells >= 2
+}
 
 // sessionQueueItem is one queued Send.
 type sessionQueueItem struct {
@@ -178,6 +208,18 @@ type sessionQueueItem struct {
 	Submit     bool
 	QueuedAt   time.Time
 	Delivering bool
+	// IdleOnly drops the item at the deadline instead of failing open; besides
+	// an idle prompt it accepts sessionStartupReadyNow. It is for
+	// Sends nobody asked for: typed into a trust or sign-in screen, their
+	// Enter would answer it unattended.
+	IdleOnly bool
+	// StartupReady accepts sessionStartupReadyNow besides an idle prompt, like
+	// IdleOnly, while still failing open at the deadline. It is for
+	// person-requested Sends that arrive unattended (an Inbox seed): on a
+	// vendor whose ready prompt the idle heuristic cannot read (Codex's
+	// placeholder text) they would otherwise burn the whole deadline and be
+	// typed mid-run.
+	StartupReady bool
 }
 
 // sessionQueueItemView is the item as listed to the browser: never the text.
@@ -349,9 +391,16 @@ func (s *Server) runSessionQueue(rt SessionRuntime, st *sessionStore, id string)
 			s.popSessionQueueHead(id, item.ID)
 			continue
 		}
-		waited := s.waitSessionIdle(rt, rec.ID, rec.Vendor, item.ID)
+		waited, idle := s.waitSessionIdle(rt, rec.ID, rec.Vendor, item.ID, item.IdleOnly || item.StartupReady)
 		// The session may have ended, or the queue been dropped, while waiting.
 		if rec, found = st.get(id); !found || rec.Status != sessionStatusRunning || !s.sessionQueueHeadIs(id, item.ID) {
+			s.popSessionQueueHead(id, item.ID)
+			continue
+		}
+		if item.IdleOnly && !idle {
+			if s.logger != nil {
+				s.logger.Warn("sessions: dropping queued input, no idle prompt before the deadline", "id", rec.ID, "user", item.User)
+			}
 			s.popSessionQueueHead(id, item.ID)
 			continue
 		}
@@ -382,7 +431,9 @@ func (s *Server) sessionQueueHeadIs(id, itemID string) bool {
 
 // waitSessionIdle blocks until the pane looks idle, the fail-open deadline
 // passes or the item is gone from the queue, and returns how long it waited.
-func (s *Server) waitSessionIdle(rt SessionRuntime, id, vendor, itemID string) time.Duration {
+// acceptReady widens the idle check with sessionStartupReadyNow (the
+// vendor-aware startup detector) for IdleOnly and StartupReady items.
+func (s *Server) waitSessionIdle(rt SessionRuntime, id, vendor, itemID string, acceptReady bool) (time.Duration, bool) {
 	start := s.sessionQueueNow()
 	// The fail-open deadline only starts once the startup auto-answer lets go:
 	// while the CLI is on a startup, login or permission screen a delivery
@@ -390,11 +441,12 @@ func (s *Server) waitSessionIdle(rt SessionRuntime, id, vendor, itemID string) t
 	s.waitSessionStartup(id, itemID)
 	deadline := s.sessionQueueNow().Add(s.sessionQueueDeadline())
 	for {
-		if text, err := rt.Capture(id, sessionIdleCaptureLines); err == nil && sessionPaneIdle(vendor, text) {
-			return s.sessionQueueNow().Sub(start)
+		text, err := rt.Capture(id, sessionIdleCaptureLines)
+		if err == nil && (sessionPaneIdle(vendor, text) || acceptReady && s.sessionStartupReadyNow(rt, id, vendor, text)) {
+			return s.sessionQueueNow().Sub(start), true
 		}
 		if !s.sessionQueueNow().Before(deadline) || !s.sessionQueueHeadIs(id, itemID) {
-			return s.sessionQueueNow().Sub(start)
+			return s.sessionQueueNow().Sub(start), false
 		}
 		time.Sleep(s.sessionQueuePoll())
 	}

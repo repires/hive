@@ -15,7 +15,7 @@ const names = ['sessionsRoleCanWrite', 'sessionsGroupSessions', 'sessionsExistin
   'sessionsNextTab', 'sessionsViewMode', 'sessionsCheckInput', 'sessionsCheckUpload', 'sessionsCanCreate', 'sessionsTerminalPath',
   'sessionsFormatBytes', 'sessionsIsEnabled', 'sessionsWorkspaceLabel', 'sessionsSessionWorkspace', 'sessionsIsLive', 'sessionsHasPreparing',
   'sessionsStatusText', 'sessionsCanSend', 'sessionsKeyboardAction', 'sessionsPresenceText', 'sessionsQueueLabel', 'sessionsQueuedToast',
-  'sessionsStartupBadge', 'sessionsHasStartupPreparing'];
+  'sessionsStartupBadge', 'sessionsHasStartupPreparing', 'sessionsSelectionGoneText', 'sessionsRestartText'];
 const h = new Function('window', html.slice(start, end) + '\nreturn {' + names.join(',') + '};')({});
 
 const S = (id, group, status) => ({ id, name: id, group, status: status || 'running' });
@@ -36,6 +36,31 @@ test('selected tab falls back to the first session, then to none', () => {
   assert.strictEqual(h.sessionsPickSelected(list, 'campaigns'), 'a');
   assert.strictEqual(h.sessionsPickSelected([], 'gone'), '');
   assert.strictEqual(h.sessionsPickSelected(null, ''), '');
+});
+
+test('a vanished tab falls back to a live session, never silently to an ended one', () => {
+  const mixed = [S('old', '', 'ended'), S('live', '', 'running')];
+  assert.strictEqual(h.sessionsPickSelected(mixed, 'gone'), 'live', 'a live session wins over an older ended one');
+  assert.strictEqual(h.sessionsPickSelected([S('old', '', 'ended'), S('prep', '', 'preparing')], 'gone'), 'prep');
+  assert.strictEqual(h.sessionsPickSelected([S('old', '', 'ended')], 'gone'), '', 'only ended sessions left: select none');
+  assert.strictEqual(h.sessionsPickSelected([S('old', '', 'ended')], 'old'), 'old', 'an ended session stays selected while it exists');
+  assert.strictEqual(h.sessionsPickSelected([S('old', '', 'ended')], ''), 'old', 'with nothing wanted the first session is fine');
+  // The switch is announced, unless the user deleted the tab here.
+  assert.strictEqual(h.sessionsSelectionGoneText({ id: 'x', name: 'mine' }, mixed, 'live'), 'Session mine is no longer listed; now showing live.');
+  assert.match(h.sessionsSelectionGoneText({ id: 'x', name: 'mine' }, [S('old', '', 'ended')], ''), /mine is no longer listed\. Pick a tab or start a new session/);
+  assert.strictEqual(h.sessionsSelectionGoneText({ id: 'x', status: 'deleting' }, mixed, 'live'), '');
+  assert.strictEqual(h.sessionsSelectionGoneText({ id: 'live' }, mixed, 'live'), '');
+  assert.strictEqual(h.sessionsSelectionGoneText(null, mixed, 'live'), '');
+  const render = html.slice(html.indexOf('function renderSessions('), html.indexOf('function sessionsSyncPreparingPoll('));
+  assert.match(render, /!sessionsSelectedSession\(\)\) \{ empty\.hidden = false; empty\.textContent = 'No session selected/, 'no selection shows a notice, not a blank pane');
+  assert.match(html, /const goneText = sessionsSelectionGoneText\(prevSelected[^]*showToast\(goneText/);
+});
+
+test('+ New session always opens the form and the created session is selected', () => {
+  const toolbar = html.slice(html.indexOf('function sessionsToolbarHtml('), html.indexOf('function sessionsKeyboardHtml('));
+  assert.match(toolbar, /sessions-new-btn" data-action="sessionsOpenNew" aria-controls="sessions-new" aria-expanded=/, 'the toolbar button opens, it does not toggle');
+  assert.match(html, /function sessionsOpenNew\(\) \{\s*_sessionsNewOpen = true;/);
+  assert.match(html, /async function sessionsSubmitCreate\(body\)[^]*_sessionsSelected = data\.session\.id;/);
 });
 
 test('arrow keys walk the visible tabs and wrap; collapsed groups keep only the selected tab', () => {
@@ -107,6 +132,54 @@ test('Send shows the queue depth, the toast says queued or sent, and the queue l
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, 'presence and queue CSS must not add hex literals');
 });
 
+test('a successful send clears its draft only if it has not been edited', async () => {
+  const js = html.slice(html.indexOf('// ── Input bar ──'), html.indexOf('async function sessionsCancelQueued('));
+  const counter = { textContent: '', classList: { toggle() {} } };
+  const bar = { querySelector: () => counter };
+  const box = { value: 'first prompt', closest: () => bar };
+  const requests = [];
+  let finishSend;
+  const { sessionsSend, sessionsInputChanged } = new Function(
+    'sessionsSelectedSession', 'document', 'sessionsCheckInput', '_sessionsData', 'sessionsApi',
+    'sessionsByteLength', 'sessionsFormatBytes', 'showToast', 'sessionsQueuedToast',
+    js + '\nreturn { sessionsSend, sessionsInputChanged };')(
+    () => S('a', ''), { getElementById: () => box }, h.sessionsCheckInput,
+    { limits: { max_input_bytes: 100 }, sessions: [] },
+    (route, method, body) => {
+      requests.push({ route, method, ...body });
+      return new Promise(resolve => { finishSend = resolve; });
+    }, value => Buffer.byteLength(value), h.sessionsFormatBytes, () => {}, h.sessionsQueuedToast);
+  const edit = value => {
+    box.value = value;
+    sessionsInputChanged(box);
+  };
+
+  const first = sessionsSend(true);
+  edit('follow-up draft');
+  finishSend({ queued: { position: 1 } });
+  await first;
+  assert.strictEqual(box.value, 'follow-up draft');
+
+  const second = sessionsSend(false);
+  edit('temporary edit');
+  edit('follow-up draft');
+  finishSend({ queued: { position: 2 } });
+  await second;
+  assert.strictEqual(box.value, 'follow-up draft');
+  assert.strictEqual(counter.textContent, '15 bytes / 100 bytes');
+
+  const third = sessionsSend(false);
+  finishSend({ queued: { position: 3 } });
+  await third;
+  assert.strictEqual(box.value, '');
+  assert.strictEqual(counter.textContent, '0 bytes / 100 bytes');
+  assert.deepStrictEqual(requests, [
+    { route: '/a/input', method: 'POST', text: 'first prompt', submit: true },
+    { route: '/a/input', method: 'POST', text: 'follow-up draft', submit: false },
+    { route: '/a/input', method: 'POST', text: 'follow-up draft', submit: false },
+  ]);
+});
+
 test('a keyboard hand-over re-attaches the iframe with a fresh handoff', () => {
   const js = html.slice(html.indexOf('function sessionsSyncKeyboardFrame('), html.indexOf('async function sessionsHandoff('));
   assert.match(js, /_sessionsFrameKeyboard\[s\.id\] === mine\) return/);
@@ -171,6 +244,34 @@ test('Settings → Dashboard stages dashboard.sessions.* as one nested block', (
     assert.match(html, new RegExp("limit\\('" + key + "', "), 'limit field for dashboard.sessions.' + key);
   }
   assert.match(html, /HIVE_SESSIONS_ENABLED environment variable, when set, overrides this switch/);
+});
+
+test('Settings → Dashboard publish switch shows the saved value and states the effective one (#23355)', () => {
+  const src = html.slice(html.indexOf('function renderGovDashboardSessionsPublish'), html.indexOf('// dashboard.effective_models.*'));
+  const render = new Function('yamlHint', 'settingHelpMark', src + '\nreturn renderGovDashboardSessionsPublish;')(k => '[' + k + ']', () => '');
+  const isOn = out => /config-toggle-switch on"/.test(out);
+
+  const byDefault = render({ publish: false, publish_effective: false, publish_source: 'default' });
+  assert.ok(!isOn(byDefault), 'off by default');
+  assert.match(byDefault, /data-section="dashboard-sessions" data-key="publish"/);
+  assert.match(byDefault, /Effective: <strong>off<\/strong> \(default\)/);
+
+  const saved = render({ publish: true, publish_effective: true, publish_source: 'config' });
+  assert.ok(isOn(saved));
+  assert.match(saved, /Effective: <strong>on<\/strong> \(saved setting\)/);
+
+  // HIVE_SESSIONS_PUBLISH=false over a saved true: the switch is on, but the
+  // note must not let the saved value pass for the one in effect.
+  const env = render({ publish: true, publish_effective: false, publish_source: 'env' });
+  assert.ok(isOn(env), 'the switch shows the saved value');
+  assert.match(env, /Effective: <strong>off<\/strong>, set by <code>HIVE_SESSIONS_PUBLISH<\/code>/);
+  assert.match(env, /takes effect only once that variable is unset/);
+
+  const dirty = {};
+  const markSrc = html.slice(html.indexOf('function markDashboardSessions'), html.indexOf('function markBackendsPolicy'));
+  const mark = new Function('_configState', 'markDirty', markSrc + '\nreturn markDashboardSessions;')({ data: { dashboard: { sessions: { enabled: true } } } }, (section, key, value) => { dirty[section + '.' + key] = value; });
+  mark('publish', true);
+  assert.deepStrictEqual(dirty['dashboard.sessions'], { enabled: true, publish: true });
 });
 
 test('layout gate shows Inception (spek) only when sessions are enabled; the wizard section is gone', () => {
@@ -256,10 +357,16 @@ test('preparing and failed tabs and panes are rendered with a spinner, the messa
 test('an ended pane offers Resume only when resumable, and Start again either way', () => {
   const js = html.slice(html.indexOf('function sessionsPaneBodyHtml('), html.indexOf('function sessionsEnsurePane('));
   assert.match(js, /if \(s\.resumable\)[^]*data-action="sessionsResume"[^]*\} else \{[^]*cannot be resumed[^]*\}/, 'Resume sits only in the resumable branch');
-  assert.match(js, /data-action="sessionsRestart"[^]*>Start again</);
-  assert.match(js, /restartBtn\('btn-secondary'\)/, 'resumable panes get a secondary Start again');
-  assert.match(js, /restartBtn\('btn-primary'\)/, 'non-resumable panes get a primary Start again');
-  assert.match(html, /async function sessionsRestart\(id\)[^]*sessionsSubmitCreate\(body\)/);
+  assert.match(js, /data-action="sessionsRestart"[^]*>Start again…</);
+  assert.doesNotMatch(js, /restartBtn\('btn-primary'\)/, 'Start again is never styled like the primary + New session');
+  assert.match(js, /if \(s\.resumable\)[^]*restartBtn\('btn-secondary'\)[^]*\} else \{[^]*restartBtn\('btn-secondary'\)/);
+  // A confirm naming the copied settings comes before the create.
+  assert.match(html, /async function sessionsRestart\(id\)[^]*await hiveConfirm\(\{[^}]*sessionsRestartText\(s\)[^]*\)\) return;[^]*sessionsSubmitCreate\(body\)/);
+  const shared = h.sessionsRestartText({ id: 'a', name: 'Dashboard Consolidation', group: 'ui', vendor: 'claude', shared: true });
+  assert.match(shared, /new claude session/);
+  assert.match(shared, /name Dashboard Consolidation, group ui, shared with the team/);
+  assert.match(shared, /ended session and its scrollback stay/);
+  assert.match(h.sessionsRestartText({ id: 'a', vendor: 'codex' }), /name a, no group, private to you and the hive owners/);
 });
 
 test('startup badge: getting the CLI ready, started, and which screen needs a person', () => {

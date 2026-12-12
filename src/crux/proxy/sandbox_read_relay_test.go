@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -168,7 +170,11 @@ func newRelayHarnessWithLogger(t *testing.T, token SandboxReadTokenFunc, logger 
 				h.mu.Lock()
 				h.upstream = append(h.upstream, req)
 				h.mu.Unlock()
-				_, _ = fmt.Fprint(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				resp := &http.Response{StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok")), ContentLength: 2, Request: req}
+				setRelayTestResponseHeaders(resp.Header)
+				if err := resp.Write(server); err != nil {
+					return
+				}
 			}
 		}()
 		return client, nil
@@ -237,6 +243,15 @@ func roundTrip(t *testing.T, tc *tls.Conn, method, host, path string, headers ma
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Drain the body so a keep-alive tunnel is positioned at the next
+	// response; callers that reuse the connection would otherwise parse the
+	// leftover body bytes as a status line.
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return resp
 }
 
@@ -260,14 +275,30 @@ func TestSandboxReadRelayInjectsOnReadAndRefusesWrites(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("CONNECT status = %d", status)
 	}
-	resp := roundTrip(t, tc, "GET", "api.github.com", "/repos/o/r/tags", map[string]string{"Authorization": "token AGENT_SUPPLIED"})
+	headers := relayTestRequestHeaders()
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/o/r/tags", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = headers.Clone()
+	req.Header.Set("Authorization", "token AGENT_SUPPLIED")
+	if err := req.Write(tc); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tc), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("GET status = %d", resp.StatusCode)
 	}
+	assertRelayResponseHeaderHygiene(t, resp)
 	seen := h.seen()
 	if len(seen) != 1 {
 		t.Fatalf("upstream saw %d requests, want 1", len(seen))
 	}
+	assertRelayHeaderHygiene(t, seen[0].Header, headers)
 	if got := seen[0].Header.Get("Authorization"); got != "token "+testReadToken {
 		t.Fatalf("upstream Authorization = %q, want the relay's read token (the agent's own header must be replaced)", got)
 	}
@@ -335,6 +366,29 @@ func TestSandboxReadRelayRequiresLiveKey(t *testing.T) {
 	}
 	if h.dials.Load() != 0 {
 		t.Fatal("no request was made, so no upstream dial was expected")
+	}
+}
+
+// TestSandboxReadRelayReleasedKeyStopsEstablishedTunnel pins #18895: the key
+// is authenticated at CONNECT, but a tunnel that is already open must stop
+// serving once the kick's key is released.
+func TestSandboxReadRelayReleasedKeyStopsEstablishedTunnel(t *testing.T) {
+	h := newRelayHarness(t, func() (string, error) { return testReadToken, nil })
+	user, release := enrollKey(t, h.relay, "deps")
+	tc, status := h.connect(t, user, "api.github.com:443")
+	if status != 200 {
+		t.Fatalf("CONNECT status = %d", status)
+	}
+	if resp := roundTrip(t, tc, "GET", "api.github.com", "/repos/o/r/tags", nil); resp.StatusCode != 200 {
+		t.Fatalf("GET with live key: status = %d, want 200", resp.StatusCode)
+	}
+	release()
+	resp := roundTrip(t, tc, "GET", "api.github.com", "/repos/o/r/tags", nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET after release: status = %d, want 403", resp.StatusCode)
+	}
+	if n := len(h.seen()); n != 1 {
+		t.Fatalf("upstream saw %d requests, want 1 (the post-release request must not reach GitHub)", n)
 	}
 }
 

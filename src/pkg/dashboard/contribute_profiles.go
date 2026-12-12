@@ -154,8 +154,17 @@ type ContributorProfile struct {
 	CLIBackend      string                  `json:"cli_backend,omitempty"`
 	Model           string                  `json:"model,omitempty"`
 	ReasoningEffort string                  `json:"reasoning_effort,omitempty"`
-	KnowledgeLoaded *bool                   `json:"knowledge_loaded,omitempty"`
-	KnowledgeError  string                  `json:"knowledge_error,omitempty"`
+	// ReasoningEffortSource is the provenance of the last-reported effort
+	// (hivecommons/hive#22397): explicit_override, observed, inferred_default
+	// or unknown. Absent or unrecognized relay values are stored as unknown;
+	// the hub never infers provenance. Display only.
+	ReasoningEffortSource string `json:"reasoning_effort_source,omitempty"`
+	// ModelSource / ResolvedModel: provenance of the last-reported model and a
+	// router alias's upstream model (hivecommons/hive#23359). Display only.
+	ModelSource     string `json:"model_source,omitempty"`
+	ResolvedModel   string `json:"resolved_model,omitempty"`
+	KnowledgeLoaded *bool  `json:"knowledge_loaded,omitempty"`
+	KnowledgeError  string `json:"knowledge_error,omitempty"`
 	// AdvisorModel / AdvisorEffort: the last-reported second model that
 	// reviewed this contributor's work (hivecommons/hive#7760). Display only.
 	AdvisorModel  string `json:"advisor_model,omitempty"`
@@ -243,6 +252,16 @@ type ContributorProfile struct {
 	CurrentTask *WSTaskAssign  `json:"current_task,omitempty"`
 	ActiveTasks []WSTaskAssign `json:"active_tasks,omitempty"`
 	Sessions    int            `json:"sessions,omitempty"`
+	// RepoPushHolds lists the repositories this contributor is not offered
+	// tasks from right now because their agent could not push to their fork
+	// (contribute_repo_push_hold.go); filled on the list response only,
+	// never persisted.
+	RepoPushHolds []ContributorRepoPushHoldView `json:"repo_push_holds,omitempty"`
+	// QuotaHolds lists the holds that keep this contributor from being
+	// offered any task right now because their provider account is out of
+	// quota (contribute_quota_hold.go), one per relay session; filled on the
+	// list response only, never persisted.
+	QuotaHolds []ContributorQuotaHoldView `json:"quota_holds,omitempty"`
 	// Version is the profile's optimistic-concurrency token (hivecommons/hive H2,
 	// CWE-613/639). It is bumped on every persisted change. A caller that loaded the
 	// profile at version N may only persist its edit if the on-disk version is still

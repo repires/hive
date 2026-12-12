@@ -86,7 +86,10 @@
     }
     // Uploaded documents have no audio; uploaded audio/video does. Mailed-in
     // audio (source email) is opened as a file, not streamed.
-    function inboxItemHasAudio(it) { return !it || (it.source !== 'upload' && it.source !== 'email') || (it.source === 'upload' && (it.upload_kind === 'audio' || it.upload_kind === 'video')); }
+    // Meetings hive attended (source meeting) never keep audio: the bot only
+    // transcribes (docs/meetings.md, "No audio is stored"), so there is nothing
+    // to play and no player, play button or error toast is offered.
+    function inboxItemHasAudio(it) { return !it || (it.source !== 'upload' && it.source !== 'email' && it.source !== 'meeting') || (it.source === 'upload' && (it.upload_kind === 'audio' || it.upload_kind === 'video')); }
     // Mailed-in files (source email) are opened from the hive itself: GET /api/inbox/email/{id}/file.
     function inboxEmailFileUrl(it) { return '/api/inbox/email/' + encodeURIComponent(it.id) + '/file'; }
     // The role is known once /api/role settled (answered, or retries gave up:
@@ -430,7 +433,8 @@
       const href = inboxShareTargetHref(rec, canOpen);
       if (href) return '<a' + attrs + ' href="' + escapeHtml(href) + '"' + (/^https?:/.test(href) ? ' target="_blank" rel="noopener noreferrer"' : '') + '>' + inner + '</a>';
       if (canOpen && rec.destination === 'knowledge' && (rec.ref || {}).id && it && it.fact_slug) {
-        return '<a' + attrs + ' href="#" data-action="inboxOpenFact" data-prevent="1" data-arg0="' + escapeHtml(it.fact_slug) + '" data-arg1="' + escapeHtml(it.layer || '') + '">' + inner + '</a>';
+        const layer = inboxFactLayer(it);
+        if (layer) return '<a' + attrs + ' href="#" data-action="inboxOpenFact" data-prevent="1" data-arg0="' + escapeHtml(it.fact_slug) + '" data-arg1="' + escapeHtml(layer) + '">' + inner + '</a>';
       }
       return '<span' + attrs + '>' + inner + '</span>';
     }
@@ -461,7 +465,8 @@
       const dur = inboxFmtDuration(it.duration_ms);
       // The backing Knowledge fact is a plain link in the metadata line, not
       // an action: it only opens the fact.
-      const factLink = it.fact_slug ? '<a href="#" class="inbox-fact-link" data-action="inboxOpenFact" data-prevent="1" data-arg0="' + escapeHtml(it.fact_slug) + '" data-arg1="' + escapeHtml(it.layer || '') + '" title="Open this item\'s Knowledge fact">open in Knowledge</a>' : '';
+      const factLayer = it.fact_slug && inboxFactLayer(it);
+      const factLink = factLayer ? '<a href="#" class="inbox-fact-link" data-action="inboxOpenFact" data-prevent="1" data-arg0="' + escapeHtml(it.fact_slug) + '" data-arg1="' + escapeHtml(factLayer) + '" title="Open this item\'s Knowledge fact">open in Knowledge</a>' : '';
       // The title is shown without its trailing recording id; the id and the
       // Knowledge state join the meta line, and the full title is the tooltip.
       const tp = inboxTitleParts(it.title || it.id);
@@ -516,6 +521,7 @@
         '<div class="muted-xs inbox-meta">' + meta + '</div>' +
         inboxSummaryHtml(it, key) +
         '<div class="inbox-media" data-inbox-media="' + escapeHtml(key) + '"></div>' +
+        (it.source === 'meeting' ? '<div class="muted-xs inbox-audio-none">Audio is not kept for live meetings</div>' : '') +
         (it.source === 'email' && it.upload_kind === 'image' && inboxViewerCanPlay() ? '<img class="inbox-email-image" loading="lazy" src="' + escapeHtml(inboxEmailFileUrl(it)) + '" alt="' + escapeHtml(it.title || 'mailed-in image') + '">' : '') +
         (pills ? '<div class="inbox-pills">' + pills + '</div>' : '') +
         inboxTranscriptionHtml(it, key) +
@@ -586,6 +592,7 @@
       return 'Streaming through this hive; the recording is not stored.' + restart;
     }
     function inboxPlay(src, id) {
+      if (src === 'meeting') return;
       const key = src + '/' + id;
       const target = document.querySelector('[data-inbox-media="' + CSS.escape(key) + '"]');
       if (!target) return;
@@ -646,6 +653,11 @@
       // seed API live with the session code below). An audio-only item is
       // transcribed first and seeds the session when its transcript is ready.
       { id: 'spek', dest: 'spek', label: 'spek…', enabled: (it, role) => !inboxCanShare(role) ? false : inboxShareGate(it, 'spek') || true, run: it => inboxOpenSessionDialog([inboxItemKey(it)]), bulkLabel: 'spek…', bulk: keys => inboxOpenSessionDialog(keys) },
+      // Mark complete and link issue: the item already became an issue
+      // outside the hive (a spek run on someone's own machine), so record
+      // that it is handled and where it went instead of kicking an agent
+      // to draft a duplicate.
+      { id: 'complete-link', label: 'Mark complete and link issue…', enabled: (it, role) => !inboxCanShare(role) ? false : true, run: it => inboxOpenCompleteLink(it.source, it.id) },
       { id: 'knowledge', dest: 'dismiss', label: it => it.dismissed ? 'Back to inbox' : 'Knowledge', enabled: (it, role) => !inboxCanShare(role) ? false : (it.dismissed ? true : inboxShareGate(it, 'dismiss') || true), run: it => it.dismissed ? inboxUndismiss(it.source, it.id) : inboxDismiss(it.source, it.id), bulkLabel: 'Knowledge', bulk: () => inboxDismissSelected() },
       { id: 'dibs', dest: 'dibs', label: 'DIBS', enabled: (it, role) => !inboxCanShare(role) ? false : inboxDibsReady() ? true : 'Not configured: set the dibs URL in Settings → Inbox → dibs URL', run: it => inboxOpenRoute(it.source, it.id, 'dibs') },
       { id: 'tx-settings', label: '⚙ Transcription settings…', enabled: (it, role) => role === 'owner' && inboxTxBlocked(it) ? true : false, run: () => inboxOpenSettings() },
@@ -822,7 +834,12 @@
       const settings = data.settings || {};
       const rules = Array.isArray(settings.rules) ? settings.rules.length : 0;
       if (_inboxFocusKey && items.some(it => it.processed && inboxItemKey(it) === _inboxFocusKey)) _inboxShowProcessed = true;
-      const shown = items.filter(it => _inboxShowProcessed || !it.processed);
+      const shown = inboxShownItems();
+      const selectedBeforeRender = _inboxSelected.size;
+      inboxPruneSelection(shown);
+      const closeBulkMenu = _inboxSelected.size !== selectedBeforeRender && _inboxShareMenu?.btn.dataset.action === 'inboxBulkMenu';
+      const restoreBulkFocus = closeBulkMenu && (_inboxShareMenu.btn === document.activeElement || _inboxShareMenu.el.contains(document.activeElement));
+      if (closeBulkMenu) inboxShareMenuClose(false);
       // Sources line: only configured sources are chips (with the account
       // hint); the rest sit behind a "+N more" disclosure next to Connect
       // sources, so the header is one quiet line instead of a wall of
@@ -854,6 +871,10 @@
       else html += '<div class="kb-fact-list inbox-list">' + shown.map(inboxItemHtml).join('') + '</div>';
       const paint = () => { panel.innerHTML = html; };
       inboxPreserveAudio(panel, typeof inboxNoteKeepFocus === 'function' ? () => inboxNoteKeepFocus(paint) : paint);
+      if (restoreBulkFocus) {
+        const control = panel.querySelector('[data-action="inboxBulkMenu"]') || panel.querySelector('[data-action="inboxToggleProcessed"]');
+        control?.focus();
+      }
       inboxApplyFocus(panel);
     }
 
@@ -876,6 +897,16 @@
     }
     function inboxToggleSources() { _inboxSourcesOpen = !_inboxSourcesOpen; renderInbox(); }
 
+    function inboxShownItems() {
+      return ((_inboxCache || {}).items || []).filter(it => _inboxShowProcessed || !it.processed);
+    }
+    function inboxPruneSelection(shown) {
+      if (!_inboxSelected.size) return;
+      const shownKeys = new Set(shown.map(inboxItemKey));
+      for (const key of _inboxSelected) {
+        if (!shownKeys.has(key)) _inboxSelected.delete(key);
+      }
+    }
     function inboxToggleProcessed() { _inboxShowProcessed = !_inboxShowProcessed; renderInbox(); }
     function inboxToggleSelect(src, id) {
       const key = src + '/' + id;
@@ -883,12 +914,15 @@
       renderInbox();
     }
     function inboxSelectAll() {
-      const shown = ((_inboxCache || {}).items || []).filter(it => _inboxShowProcessed || !it.processed);
+      const shown = inboxShownItems();
       if (_inboxSelected.size === shown.length) _inboxSelected.clear();
       else _inboxSelected = new Set(shown.map(inboxItemKey));
       renderInbox();
     }
     function inboxFind(src, id) { return ((_inboxCache || {}).items || []).find(it => it.source === src && it.id === id); }
+    function inboxFactLayer(it) {
+      return it.fact_source_layer || (it.fact_path ? '' : it.layer || 'all');
+    }
     function inboxOpenFact(slug, layer) {
       ocNavigate('knowledge-section');
       kbReadFact(slug, layer || undefined);
@@ -965,6 +999,41 @@
         await fetchInbox();
       } catch (e) {
         if (errEl) errEl.textContent = e.message; else showToast('Route failed: ' + e.message, 'error');
+      }
+    }
+
+    // Share → Hive → Mark complete and link issue…: the item already became
+    // an issue outside the hive, so POST /api/inbox/complete marks it
+    // processed and records the link. Nothing is created and no agent runs;
+    // the row then shows the filed route with the issue link.
+    function inboxOpenCompleteLink(src, id) {
+      const it = inboxFind(src, id);
+      if (!it) return;
+      const body = '<p class="muted-note m-0"><strong>' + escapeHtml(it.title || it.id) + '</strong></p>' +
+        '<p class="muted-note">Marks this item complete and links the issue that was created for it outside the hive (for example a spek RFC published by hand). The Inbox then shows the item as handled, pointing at that issue. No agent is kicked and no issue is created.</p>' +
+        '<label class="muted-note inbox-field">Issue URL<input class="field-input field-input-block mt-2" id="inbox-complete-url" type="url" placeholder="https://github.com/owner/repo/issues/50" autocomplete="off"></label>' +
+        '<label class="muted-note inbox-field">Child issue URLs, one per line (optional)<textarea class="field-input field-input-block mt-2" id="inbox-complete-children" rows="3" placeholder="https://github.com/owner/repo/issues/51"></textarea></label>' +
+        '<div class="hive-dialog-error" role="alert" id="inbox-complete-error"></div>' +
+        '<div class="hive-dialog-buttons"><button type="button" class="hv-btn btn-secondary hive-dialog-btn" data-action="kbCloseModal">Cancel</button>' +
+        '<button type="button" class="hv-btn btn-primary hive-dialog-btn primary" data-action="inboxConfirmCompleteLink" data-arg0="' + escapeHtml(src) + '" data-arg1="' + escapeHtml(id) + '">Mark complete</button></div>';
+      kbShowModal('Mark complete and link issue', body, { width: '520px' });
+    }
+    async function inboxConfirmCompleteLink(src, id) {
+      const urlEl = document.getElementById('inbox-complete-url');
+      const chEl = document.getElementById('inbox-complete-children');
+      const errEl = document.getElementById('inbox-complete-error');
+      const url = urlEl ? urlEl.value.trim() : '';
+      const children = (chEl ? chEl.value : '').split('\n').map(s => s.trim()).filter(Boolean);
+      if (!url) { if (errEl) errEl.textContent = 'Paste the issue URL this item became.'; return; }
+      try {
+        const r = await fetch('/api/inbox/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: src, item_id: id, url, children }) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+        kbCloseModal();
+        showToast(data.linked ? 'Marked complete and linked to the issue' : 'That issue was already linked', 'success');
+        await fetchInbox();
+      } catch (e) {
+        if (errEl) errEl.textContent = e.message; else showToast('Could not link the issue: ' + e.message, 'error');
       }
     }
 

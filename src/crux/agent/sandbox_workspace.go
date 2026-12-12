@@ -39,8 +39,11 @@ func (e *SandboxExecutor) prepareWorkspace(ctx context.Context, spec *SandboxKic
 		return e.prepareRunStageWorkspace(ctx, spec)
 	}
 	workspace := sandbox.WorkspaceDir(spec.WorkspaceDir, spec.Agent, e.now().UnixNano())
-	repoURL := fmt.Sprintf("https://github.com/%s/%s.git", spec.Org, spec.Repo)
-	authArgs, cleanupAuth, err := e.cloneAuthArgs(ctx, spec.Org+"/"+spec.Repo, spec.WorkspaceDir)
+	repoURL, err := sandboxRepoURL(*spec)
+	if err != nil {
+		return "", "", err
+	}
+	authArgs, cleanupAuth, err := e.cloneAuthArgs(ctx, spec.ForgeBaseURL, spec.Org+"/"+spec.Repo, spec.WorkspaceDir)
 	if err != nil {
 		return "", "", err
 	}
@@ -48,6 +51,18 @@ func (e *SandboxExecutor) prepareWorkspace(ctx context.Context, spec *SandboxKic
 	cloneArgs := append(append([]string{}, authArgs...), "clone", "--no-checkout", repoURL, workspace)
 	if out, err := e.runner().Run(ctx, "", pushbroker.PushEnv(os.Environ()), "git", cloneArgs...); err != nil {
 		return "", "", fmt.Errorf("git clone: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	// The sparse patterns (opt-in per repo, hivecommons/hive#22197) are
+	// applied while the clone still has no working tree, so the first
+	// checkout below (a work branch or a target PR head) writes only the
+	// paths they keep and the ignore paths never reach the disk the agent
+	// sees. A review kick keeps the full tree (hivecommons/hive#22388): a
+	// changed file under an ignored path is still part of the PR and must
+	// be reviewed (#22244), so it has to be on disk.
+	if len(spec.SparseCheckout) > 0 && !spec.reviewOnly() {
+		if err := e.applySparseCheckout(ctx, workspace, spec.SparseCheckout); err != nil {
+			return "", "", err
+		}
 	}
 	if strings.TrimSpace(spec.BaseRef) == "" {
 		ref, err := e.resolveBaseRef(ctx, workspace)
@@ -94,9 +109,12 @@ func (e *SandboxExecutor) prepareRunStageWorkspace(ctx context.Context, spec *Sa
 	if strings.TrimSpace(spec.RunKey) == "" || spec.Generation == 0 {
 		return "", "", errors.New("sandbox run-stage workspace prep requires run key and generation")
 	}
-	repoURL := fmt.Sprintf("https://github.com/%s/%s.git", spec.Org, spec.Repo)
+	repoURL, err := sandboxRepoURL(*spec)
+	if err != nil {
+		return "", "", err
+	}
 	source := runStageSourceRepo(*spec)
-	authArgs, cleanupAuth, err := e.cloneAuthArgs(ctx, spec.Org+"/"+spec.Repo, spec.WorkspaceDir)
+	authArgs, cleanupAuth, err := e.cloneAuthArgs(ctx, spec.ForgeBaseURL, spec.Org+"/"+spec.Repo, spec.WorkspaceDir)
 	if err != nil {
 		return "", "", err
 	}
@@ -129,13 +147,14 @@ func (e *SandboxExecutor) prepareRunStageWorkspace(ctx context.Context, spec *Sa
 		return e.runner().Run(ctx, dir, pushbroker.PushEnv(os.Environ()), name, args...)
 	}}
 	wt, err := mgr.Add(ctx, sandbox.WorktreeSpec{
-		SourceRepo:   source,
-		WorkspaceDir: spec.WorkspaceDir,
-		RunKey:       spec.RunKey,
-		Stage:        spec.Stage,
-		Generation:   spec.Generation,
-		TargetRef:    "FETCH_HEAD",
-		MaxWorktrees: spec.MaxWorktrees,
+		SourceRepo:     source,
+		WorkspaceDir:   spec.WorkspaceDir,
+		RunKey:         spec.RunKey,
+		Stage:          spec.Stage,
+		Generation:     spec.Generation,
+		TargetRef:      "FETCH_HEAD",
+		MaxWorktrees:   spec.MaxWorktrees,
+		SparseCheckout: spec.SparseCheckout,
 	})
 	if err != nil {
 		return "", "", err
@@ -145,6 +164,21 @@ func (e *SandboxExecutor) prepareRunStageWorkspace(ctx context.Context, spec *Sa
 
 func runStageSourceRepo(spec SandboxKickSpec) string {
 	return filepath.Join(spec.WorkspaceDir, "_repos", sanitizeBranchPart(spec.Org), sanitizeBranchPart(spec.Repo))
+}
+
+// applySparseCheckout turns a --no-checkout clone at dir into a sparse one
+// before the first checkout populates the working tree, so the repo's ignore
+// paths (hivecommons/hive#22190) are never written to disk. Each pattern is
+// one argv entry behind a "--" separator, so a pattern containing spaces
+// cannot bleed into another and a leading "-" cannot read as a flag. A
+// failure fails the kick: silently falling back would hand the agent the
+// full tree the operator asked to keep out of scope.
+func (e *SandboxExecutor) applySparseCheckout(ctx context.Context, dir string, patterns []string) error {
+	args := append([]string{"sparse-checkout", "set", "--no-cone", "--"}, patterns...)
+	if out, err := e.runner().Run(ctx, dir, pushbroker.PushEnv(os.Environ()), "git", args...); err != nil {
+		return fmt.Errorf("git sparse-checkout set: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // FallbackSandboxBaseRef names the branch resolveBaseRef would have used had
@@ -175,7 +209,24 @@ func (e *SandboxExecutor) resolveBaseRef(ctx context.Context, workspace string) 
 	return ref, nil
 }
 
-func (e *SandboxExecutor) cloneAuthArgs(ctx context.Context, repo, dir string) ([]string, func(), error) {
+// sandboxRepoURL is the clone URL of the kick's repo on its forge
+// (spec.ForgeBaseURL, github.com when empty). The push broker pins the push
+// to the same URL.
+func sandboxRepoURL(spec SandboxKickSpec) (string, error) {
+	if _, err := pushbroker.NormalizeForgeBaseURL(spec.ForgeBaseURL); err != nil {
+		return "", fmt.Errorf("sandbox workspace prep: %w", err)
+	}
+	url := pushbroker.ForgeRepoURL(spec.ForgeBaseURL, spec.Org+"/"+spec.Repo)
+	if url == "" {
+		return "", fmt.Errorf("sandbox workspace prep: %q is not an owner/name repo", spec.Org+"/"+spec.Repo)
+	}
+	return url, nil
+}
+
+// cloneAuthArgs mints a clone token for repo and writes it to a one-shot
+// credential-store file that answers only for the forge at base, so the
+// token never reaches another host.
+func (e *SandboxExecutor) cloneAuthArgs(ctx context.Context, base, repo, dir string) ([]string, func(), error) {
 	minter := e.CloneMinter
 	if minter == nil {
 		minter = e.Minter
@@ -191,12 +242,56 @@ func (e *SandboxExecutor) cloneAuthArgs(ctx context.Context, repo, dir string) (
 		return nil, func() {}, errors.New("sandbox workspace prep: minter returned empty clone token")
 	}
 	path := filepath.Join(dir, ".hive-git-credentials-"+sanitizeBranchPart(repo)+"-"+fmt.Sprint(e.now().UnixNano()))
-	line := "https://x-access-token:" + token + "@github.com\n"
+	line, err := pushbroker.CredentialStoreLine(base, token)
+	if err != nil {
+		return nil, func() {}, fmt.Errorf("sandbox workspace prep: %w", err)
+	}
 	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
 		return nil, func() {}, fmt.Errorf("writing sandbox clone credential helper: %w", err)
 	}
 	cleanup := func() { _ = os.Remove(path) }
 	return []string{"-c", "credential.helper=store --file=" + path}, cleanup, nil
+}
+
+// prepareVenvForKick links the workspace's .venv to its shared,
+// content-addressed cache entry (#21499). Failure is logged and ignored: a
+// cache miss must never fail the kick, it only costs the per-kick build.
+func (e *SandboxExecutor) prepareVenvForKick(spec *SandboxKickSpec, workspace string) {
+	if strings.TrimSpace(spec.VenvCacheDir) == "" {
+		return
+	}
+	dir, linked, err := sandbox.PrepareVenv(workspace, spec.VenvCacheDir, spec.Org+"/"+spec.Repo, e.now(), spec.VenvExtraKeyFiles...)
+	if err != nil {
+		if e.Logger != nil {
+			e.Logger.Warn("sandbox venv cache unavailable; the kick will build its own .venv",
+				"agent", spec.Agent, "workspace", workspace, "error", err)
+		}
+		return
+	}
+	if linked {
+		spec.venvDir = dir
+	}
+}
+
+// teardownWorkspace removes a successful kick's workspace once its artifacts
+// have been collected. The transcript is moved to the retained-transcript
+// directory first so the dashboard's job-terminal pane can still show it.
+func (e *SandboxExecutor) teardownWorkspace(spec SandboxKickSpec, res SandboxKickResult) {
+	if strings.TrimSpace(res.Workspace) == "" {
+		return
+	}
+	if _, err := sandbox.RetainTranscript(spec.WorkspaceDir, spec.Agent, res.Workspace, 0); err != nil && e.Logger != nil {
+		e.Logger.Warn("sandbox workspace teardown: could not retain transcript",
+			"agent", spec.Agent, "workspace", res.Workspace, "error", err)
+	}
+	if err := sandbox.RemoveWorkspaceTree(res.Workspace); err != nil {
+		// Leave it to the liveness-aware workspace sweep, which knows how to
+		// remove a tree owned by another UID.
+		if e.Logger != nil {
+			e.Logger.Warn("sandbox workspace teardown failed; the sweep will retry",
+				"agent", spec.Agent, "workspace", res.Workspace, "error", err)
+		}
+	}
 }
 
 func (e *SandboxExecutor) commitsSince(ctx context.Context, workspace, baseSHA string) (string, int, error) {

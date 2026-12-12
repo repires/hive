@@ -19,6 +19,7 @@ import (
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/github"
+	"github.com/hivecommons/hive/pkg/netguard"
 )
 
 const (
@@ -283,6 +284,15 @@ func (s *Server) registerContributeRoutes() {
 	// aggregate model/CLI counts only, no contributor usernames, tokens, reasons,
 	// or per-contributor rows.
 	s.mux.HandleFunc("GET /api/contribute/effective-models", s.handleContributeEffectiveModels)
+	// Eval family (hivecommons/hive#22316, children #22336/#22351/#22354/
+	// #22357/#22358/#22359): the scored results, the Bradley-Terry
+	// head-to-head, and the (off-by-default) blinded judge. The operator's
+	// eval queue itself is registered below at /api/contribute/eval/tasks
+	// (#22369). All clearly source:"eval"; none feed a production score.
+	s.mux.HandleFunc("GET /api/contribute/eval-results", s.handleContributeEvalResults)
+	s.mux.HandleFunc("GET /api/contribute/eval/ratings", s.handleContributeEvalRatings)
+	s.mux.HandleFunc("GET /api/contribute/eval-head-to-head", s.handleContributeEvalHeadToHead)
+	s.mux.HandleFunc("POST /api/contribute/eval-judge", s.handleContributeEvalJudgeRun)
 	// Read-only SELF stats (#6543): the signed-in contributor's own issues-worked
 	// (24h + all-time), PRs produced, and failures. Self-service like interests /
 	// dossier above — the identity is resolved SERVER-SIDE and there is no
@@ -309,12 +319,16 @@ func (s *Server) registerContributeRoutes() {
 	s.mux.HandleFunc("POST /api/contribute/wall/{id}/hide", s.handleContributeWallHide)
 	s.mux.HandleFunc("POST /api/contribute/wall/{id}/flag", s.handleContributeWallFlag)
 	// Read-only TRIAGE ladder (#2612 part b): the contribute issues grouped into a
-	// Warp-style lifecycle (Triaging → Ready → Implementing → Reviewing → Closed),
+	// Warp-style lifecycle (Held back → Ready → Implementing → Reviewing → Closed),
 	// DERIVED LIVE from the ready queue + fleet snapshot + the PR→issue link (part
 	// c) — no new persistent store. Public like the other /api/contribute* reads
 	// (only public issue metadata + public PR numbers; no tokens, no PII). Fetched
 	// after page load so a slow GitHub PR-link lookup never delays the page render.
 	s.mux.HandleFunc("GET /api/contribute/triage", s.handleContributeTriage)
+	// Operator eval queue (hivecommons/hive#22339). Owner/read-write only,
+	// enforced IN-HANDLER via requireContributorWrite (the prefix is public).
+	s.mux.HandleFunc("GET /api/contribute/eval/tasks", s.handleContributeEvalTasks)
+	s.mux.HandleFunc("POST /api/contribute/eval/tasks", s.handleContributeEvalTasks)
 	// Operator priority override for the ready-work queue. Owner/read-write only —
 	// enforced IN-HANDLER via requireContributorWrite because the /api/contribute
 	// prefix is exempt from roleEnforcement's read-only block (see that helper).
@@ -571,6 +585,11 @@ func (s *Server) handleContributeRegister(w http.ResponseWriter, r *http.Request
 // page signed out. Same rule handleAuthToken already applies.
 func (s *Server) resolveViewerUsername(r *http.Request) string {
 	if sess := s.sessionFromRequest(r); sess != nil {
+		// A proven GitHub login link (#19992) is who this person is for
+		// contributor features, which are keyed by GitHub login.
+		if login := sess.activeGitHubLogin(time.Now()); login != "" {
+			return login
+		}
 		return sess.Username
 	}
 	if hubUser := r.Header.Get("X-Hive-User"); hubUser != "" {
@@ -717,6 +736,11 @@ func (s *Server) handleContributeStatus(w http.ResponseWriter, r *http.Request) 
 	profiles := listContributorProfiles()
 	active := 0
 	actionable, candidates := 0, 0
+	// #19078: candidates is the contributor-workable candidate count;
+	// candidatesRaw is the old raw scanner population, kept under an explicit
+	// name for callers that read it. Umbrella and owner-only issues are
+	// counted separately and are never offered to a contributor.
+	candidatesRaw, umbrella, humanOnly := 0, 0, 0
 	if s.contributeHub != nil {
 		active = s.contributeHub.ActiveCount()
 		// "Actionable" is the work a contributor can actually be offered, not the
@@ -727,6 +751,9 @@ func (s *Server) handleContributeStatus(w http.ResponseWriter, r *http.Request) 
 		snap := s.contributeHub.admissionQueueSnapshot(readyQueueDefaultLimit, withheldNone)
 		actionable = snap.offerableTotal
 		candidates = snap.candidateTotal
+		candidatesRaw = snap.candidateRawTotal
+		umbrella = snap.umbrellaTotal
+		humanOnly = snap.humanOnlyTotal
 	} else {
 		// Defensive fallback for partially constructed test/embedding servers. A
 		// production route always has a contribute hub after registration.
@@ -735,6 +762,7 @@ func (s *Server) handleContributeStatus(w http.ResponseWriter, r *http.Request) 
 			for _, repo := range s.status.Repos {
 				candidates += len(repo.ActionableIssues)
 			}
+			candidatesRaw = candidates
 		}
 		s.statusMu.RUnlock()
 	}
@@ -756,11 +784,18 @@ func (s *Server) handleContributeStatus(w http.ResponseWriter, r *http.Request) 
 		// to explain why admission reduced the raw population. This is deliberately
 		// not named actionable: candidates may still be disabled or filtered out.
 		"candidate_items": candidates,
-		"surface":         s.contributeSurface(),
-		"api_version":     contributorProtocolVersion,
-		"served_sha":      versionShort,
-		"announcement":    s.activeContributeAnnouncement(),
-		"help_links":      s.contributeHelpLinks(),
+		// #19078: umbrella / tracker issues and owner-only issues are not
+		// contributor work. They stay actionable for the owner and the hive and
+		// are counted here, outside actionable_items and candidate_items.
+		// candidate_items_raw is the pre-exclusion scanner population.
+		"umbrella_items":      umbrella,
+		"human_only_items":    humanOnly,
+		"candidate_items_raw": candidatesRaw,
+		"surface":             s.contributeSurface(),
+		"api_version":         contributorProtocolVersion,
+		"served_sha":          versionShort,
+		"announcement":        s.activeContributeAnnouncement(),
+		"help_links":          s.contributeHelpLinks(),
 		// #13458: the relay audit level this hive asks contributors to share,
 		// shown on /contribute before setup. "" requests nothing.
 		"audit_share_requested": s.contributeAuditShareRequest(),
@@ -777,18 +812,19 @@ type contributeRepository struct {
 	FullName string `json:"full_name"`
 }
 
-// contributeEligibleRepositories lists the repositories contributors may be
-// offered work from: the hub's monitored repositories minus hub.disabled_repos,
-// matched with the same RepoMatchesAny rule selectTask applies. The monitored set
-// is the status snapshot selection reads; before the first snapshot it is the
-// configured project repos, qualified with the org exactly as buildRepos does.
-func (s *Server) contributeEligibleRepositories() []contributeRepository {
-	type monitored struct{ name, full string }
-	var repos []monitored
+// contributeMonitoredRepo is one repository the hub monitors, as the
+// contribute catalog reads it.
+type contributeMonitoredRepo struct{ name, full string }
+
+// contributeMonitoredRepos returns the hub's monitored repositories: the
+// status snapshot selection reads, or before the first snapshot the configured
+// project repos, qualified with the org exactly as buildRepos does.
+func (s *Server) contributeMonitoredRepos() ([]contributeMonitoredRepo, *config.Config) {
+	var repos []contributeMonitoredRepo
 	s.statusMu.RLock()
 	if s.status != nil {
 		for _, r := range s.status.Repos {
-			repos = append(repos, monitored{name: r.Name, full: r.Full})
+			repos = append(repos, contributeMonitoredRepo{name: r.Name, full: r.Full})
 		}
 	}
 	s.statusMu.RUnlock()
@@ -803,14 +839,71 @@ func (s *Server) contributeEligibleRepositories() []contributeRepository {
 			if !strings.Contains(name, "/") {
 				full = cfg.Project.Org + "/" + name
 			}
-			repos = append(repos, monitored{name: name, full: full})
+			repos = append(repos, contributeMonitoredRepo{name: name, full: full})
 		}
 	}
+	return repos, cfg
+}
 
-	host := repoScopeDefaultHost
+// contributeRefusedRepository is one monitored repository the contribute
+// catalog does not offer, with the reason (hivecommons/hive#20414). Without
+// it a refused repository left no trace in GET /api/contribute/repositories,
+// so a Forgejo-only hive showed an empty catalog and no reason for it.
+type contributeRefusedRepository struct {
+	Forge    string `json:"forge"`
+	Host     string `json:"host,omitempty"`
+	FullName string `json:"full_name"`
+	// Reason is the same filter name a relay's no_task reports:
+	// unsupported_forge or disabled_repo.
+	Reason string `json:"reason"`
+}
+
+// contributeRefusedRepositories lists the monitored repositories
+// contributeEligibleRepositories leaves out, each with its reason.
+func (s *Server) contributeRefusedRepositories() []contributeRefusedRepository {
+	repos, cfg := s.contributeMonitoredRepos()
+	out := make([]contributeRefusedRepository, 0)
+	if cfg == nil {
+		return out
+	}
+	disabled := cfg.Hub.DisabledRepos
+	seen := make(map[string]bool, len(repos))
+	for _, r := range repos {
+		full := strings.Trim(strings.TrimSpace(r.full), "/")
+		if full == "" || !strings.Contains(full, "/") || seen[strings.ToLower(full)] {
+			continue
+		}
+		forge := cfg.ForgeKindForRepo(full)
+		host := ""
+		if u, err := url.Parse(cfg.ForgeURLForRepo(full)); err == nil {
+			host = strings.ToLower(u.Host)
+		}
+		_, _, _, eligible := contributorRepoIdentity(cfg, full)
+		reason := ""
+		switch {
+		case !eligible:
+			reason = contributorRepoRefusal(cfg, full)
+		case config.RepoMatchesAny(r.full, r.name, disabled):
+			reason = filterDisabledRepo
+		default:
+			continue
+		}
+		seen[strings.ToLower(full)] = true
+		out = append(out, contributeRefusedRepository{Forge: forge, Host: host, FullName: full, Reason: reason})
+	}
+	return out
+}
+
+// contributeEligibleRepositories lists the repositories contributors may be
+// offered work from: the hub's monitored repositories minus hub.disabled_repos,
+// matched with the same RepoMatchesAny rule selectTask applies. The monitored set
+// is the status snapshot selection reads; before the first snapshot it is the
+// configured project repos, qualified with the org exactly as buildRepos does.
+func (s *Server) contributeEligibleRepositories() []contributeRepository {
+	repos, cfg := s.contributeMonitoredRepos()
+
 	var disabled []string
 	if cfg != nil {
-		host = cfg.GitHub.Forge()
 		disabled = cfg.Hub.DisabledRepos
 	}
 	out := make([]contributeRepository, 0, len(repos))
@@ -820,22 +913,60 @@ func (s *Server) contributeEligibleRepositories() []contributeRepository {
 		if full == "" || !strings.Contains(full, "/") {
 			continue
 		}
+		forge, host, _, eligible := contributorRepoIdentity(cfg, full)
+		if !eligible {
+			continue
+		}
 		if config.RepoMatchesAny(r.full, r.name, disabled) {
 			continue
 		}
-		id := repoScopeID(repoScopeDefaultForge, host, full)
+		id := repoScopeID(forge, host, full)
 		if seen[id] {
 			continue
 		}
 		seen[id] = true
 		out = append(out, contributeRepository{
 			ID:       id,
-			Forge:    repoScopeDefaultForge,
+			Forge:    forge,
 			Host:     strings.ToLower(host),
 			FullName: full,
 		})
 	}
 	return out
+}
+
+// contributorRepoIdentity is shared by the catalog, queue and selector. A
+// Forgejo integration must be scoped to this exact repository; a general forge
+// credential or an integration for another repository is never sufficient.
+func contributorRepoIdentity(cfg *config.Config, repo string) (forge, host, forgeURL string, eligible bool) {
+	if cfg == nil || cfg.RepoOnGitHub(repo) {
+		host = repoScopeDefaultHost
+		if cfg != nil {
+			host = cfg.GitHub.Forge()
+		}
+		return repoScopeDefaultForge, host, "", true
+	}
+	if cfg.ForgeKindForRepo(repo) != config.ForgeForgejo {
+		return "", "", "", false
+	}
+	if err := forgejoTaskRepoEligible(cfg, repo); err != nil {
+		return "", "", "", false
+	}
+	forgeURL = cfg.ForgeURLForRepo(repo)
+	u, err := url.Parse(forgeURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || cfg.CheckForgeTokenHost(repo) != nil {
+		return "", "", "", false
+	}
+	return config.ForgeForgejo, strings.ToLower(u.Host), forgeURL, true
+}
+
+// contributorRepoRefusal distinguishes unsupported forges from a Forgejo
+// repository that cannot be scoped to a configured integration credential.
+func contributorRepoRefusal(cfg *config.Config, repo string) string {
+	if cfg != nil && cfg.ForgeKindForRepo(repo) == config.ForgeForgejo {
+		return filterMissingForgejoCredential
+	}
+	return filterUnsupportedForge
 }
 
 // handleContributeRepositories serves GET /api/contribute/repositories
@@ -844,6 +975,7 @@ func (s *Server) contributeEligibleRepositories() []contributeRepository {
 func (s *Server) handleContributeRepositories(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, map[string]any{
 		"repositories": s.contributeEligibleRepositories(),
+		"refused":      s.contributeRefusedRepositories(),
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 	})
 }
@@ -1062,10 +1194,12 @@ func (s *Server) handleContributeFleet(w http.ResponseWriter, r *http.Request) {
 	// heldCount = operator-held issues still in the actionable universe (would be
 	// offerable but for the manual hold); the queue header surfaces it as "H on hold".
 	cooldownCount, inFlightCount, heldCount := 0, 0, 0
+	umbrellaCount, humanOnlyCount := 0, 0
 	if s.contributeHub != nil {
 		snap = s.contributeHub.FleetSnapshot()
 		cooldownCount, inFlightCount = s.contributeHub.CooldownCounts()
 		heldCount = s.contributeHub.HeldCount()
+		umbrellaCount, humanOnlyCount = s.contributeHub.ExcludedCounts()
 	}
 	// #7317 item 3: the live pane tail is gated exactly like the stored one on
 	// /api/contribute/runs — see paneTailViewer. The snapshot builds it for
@@ -1091,6 +1225,8 @@ func (s *Server) handleContributeFleet(w http.ResponseWriter, r *http.Request) {
 		"cooldown_count":    cooldownCount,
 		"in_flight_count":   inFlightCount,
 		"held_count":        heldCount,
+		"umbrella_count":    umbrellaCount,
+		"human_only_count":  humanOnlyCount,
 		"pane_tail_visible": paneVisible,
 	})
 }
@@ -1112,6 +1248,9 @@ func (s *Server) handleContributeQueue(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"queue_total": 0,
 		"held_total":  0,
+		// #19078: the umbrella and owner-only issues withheld from the queue.
+		"umbrella_total":   0,
+		"human_only_total": 0,
 	}
 	if s.contributeHub != nil {
 		// One snapshot serves the queue and — only when the convergence toggle
@@ -1129,6 +1268,8 @@ func (s *Server) handleContributeQueue(w http.ResponseWriter, r *http.Request) {
 		queue = snap.queue
 		resp["queue_total"] = snap.offerableTotal
 		resp["held_total"] = snap.heldTotal
+		resp["umbrella_total"] = snap.umbrellaTotal
+		resp["human_only_total"] = snap.humanOnlyTotal
 		if scope.collects() {
 			resp["withheld"] = snap.withheld
 			resp["admission_coverage"] = snap.coverage
@@ -1235,6 +1376,19 @@ func (s *Server) handleContributeMe(w http.ResponseWriter, r *http.Request) {
 	store := s.contributeMetricsStore()
 	recent, covered, known := store.userRecent(seriesKey, recentWindowBuckets)
 	prRecent, prCovered, prKnown := store.userRecentPR(seriesKey, recentWindowBuckets)
+	// The rings can only lose work (a restart before #22187 dropped the
+	// unsampled delta), never invent it, so when the durable run log covers the
+	// whole window and holds more, it is the truer count: it reconstructs the
+	// lost buckets instead of waiting for the wrong window to age out.
+	if done, prs, covers := readRecentRunCredits(s.taskRunLogPathOrDefault(), seriesKey,
+		time.Now().Add(-recentWindowBuckets*time.Hour)); covers {
+		if done > recent {
+			recent, covered, known = done, recentWindowBuckets, true
+		}
+		if prs > prRecent {
+			prRecent, prCovered, prKnown = prs, recentWindowBuckets, true
+		}
+	}
 
 	resp := map[string]any{
 		"github_username":      profile.GitHubUsername,
@@ -1681,15 +1835,20 @@ func defaultHostResolver(ctx context.Context, host string) ([]string, error) {
 // so an exemption cannot widen to all of loopback.
 var privateURLTestExemptHostPorts map[string]struct{}
 
+// isPrivateURL reports whether rawURL targets a destination that is not
+// globally routable. It delegates to netguard, the one address classifier
+// shared by every isPrivateURL site (#18991): literals in any spelling are
+// classified with net/netip, names are resolved through privateURLResolver,
+// and a resolver failure fails closed.
 func isPrivateURL(ctx context.Context, rawURL string) bool {
-	for _, scheme := range []string{"https://", "http://", "wss://", "ws://"} {
-		if strings.HasPrefix(rawURL, scheme) {
-			rawURL = strings.TrimPrefix(rawURL, scheme)
-			break
-		}
-	}
 	if len(privateURLTestExemptHostPorts) > 0 {
 		hostPort := rawURL
+		for _, scheme := range []string{"https://", "http://", "wss://", "ws://"} {
+			if strings.HasPrefix(hostPort, scheme) {
+				hostPort = strings.TrimPrefix(hostPort, scheme)
+				break
+			}
+		}
 		if idx := strings.IndexAny(hostPort, "/"); idx >= 0 {
 			hostPort = hostPort[:idx]
 		}
@@ -1697,34 +1856,7 @@ func isPrivateURL(ctx context.Context, rawURL string) bool {
 			return false
 		}
 	}
-	host := rawURL
-	if idx := strings.IndexAny(host, ":/"); idx >= 0 {
-		host = host[:idx]
-	}
-	host = strings.ToLower(host)
-	blocked := []string{"localhost", "127.", "10.", "172.16.", "172.17.", "172.18.", "172.19.",
-		"172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.",
-		"172.28.", "172.29.", "172.30.", "172.31.", "192.168.", "169.254.", "[::1]", "[::ffff:", "0.0.0.0", "0."}
-	for _, p := range blocked {
-		if strings.HasPrefix(host, p) {
-			return true
-		}
-	}
-
-	addrs, err := privateURLResolver(ctx, host)
-	if err != nil {
-		// If DNS fails, treat as private (fail-closed) to prevent bypass.
-		return true
-	}
-	for _, addr := range addrs {
-		for _, p := range blocked {
-			if strings.HasPrefix(addr, p) {
-				return true
-			}
-		}
-	}
-
-	return false
+	return netguard.IsPrivateURL(ctx, rawURL, netguard.Resolver(privateURLResolver))
 }
 
 // validateGitHubToken checks a GitHub personal access token against the GitHub API
@@ -1755,14 +1887,22 @@ func validateGitHubToken(token, apiURL string) string {
 	}
 	ghTokenCacheMu.RUnlock()
 
-	userEndpoint := "https://api.github.com/user"
-	if apiURL != "" && apiURL != "https://api.github.com" {
+	userEndpoint := config.DefaultGitHubAPIURL + "/user"
+	ctx := context.Background()
+	if apiURL != "" && apiURL != config.DefaultGitHubAPIURL {
 		userEndpoint = apiURL + "/user"
+		// A configured API URL is intentionally chosen and may be private;
+		// githubTokenTransport still pins and checks every dial to it.
+		ctx = context.WithValue(ctx, githubTokenConfiguredTargetKey{}, true)
 	}
 
 	const tokenValidateTimeout = 10 * time.Second
-	client := &http.Client{Timeout: tokenValidateTimeout}
-	req, err := http.NewRequest("GET", userEndpoint, nil)
+	client := &http.Client{
+		Timeout:       tokenValidateTimeout,
+		Transport:     githubTokenRoundTripper(),
+		CheckRedirect: githubTokenCheckRedirect,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userEndpoint, nil)
 	if err != nil {
 		return ""
 	}

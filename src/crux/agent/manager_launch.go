@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hivecommons/hive/crux"
 	"github.com/hivecommons/hive/crux/config"
 	"github.com/hivecommons/hive/crux/taskmcp"
 )
@@ -90,6 +90,9 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 		// Bob's shared-home repair and key/state-dir probes run in Start's
 		// unlocked launch-prep phase before this method reacquires m.mu.
 	}
+	if m.refuseKiroLaunchWithoutKeyLocked(agent, backend) {
+		return nil
+	}
 
 	var launchCmd string
 	model := agent.Config.Model
@@ -141,7 +144,12 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 	}
 	m.installJevForAgent(agent, backend)
 
-	effort := agent.Config.ReasoningEffort
+	effort := configuredLaunchEffort(agent, backend)
+	if isInference {
+		// The effort is in the gateway model's vocabulary and rides on the
+		// inference route as reasoning_effort (#21416), not on the claude CLI.
+		effort = ""
+	}
 	if launchCmdOverride != "" {
 		launchCmd = launchCmdOverride
 	} else if agent.Config.Tools != nil {
@@ -160,16 +168,57 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 	}
 	// Advisor lane (#9722): project the turn-end hook into the backend at
 	// launch — a settings argument for Claude Code — never a config-file edit.
-	if advisorFlag := m.advisorLaunchFlag(agent, backend, isInference); advisorFlag != "" {
-		launchCmd += advisorFlag
+	advisorFlag := m.advisorLaunchFlag(agent, backend, isInference)
+	cavemanHealthy := false
+	cavemanMissing := false
+	if backend == "claude" && !isInference {
+		var cavemanRepaired bool
+		cavemanMissing, cavemanHealthy, cavemanRepaired = probeAndRepairCaveman(
+			func() (bool, bool) { return m.cavemanHooksMissing(agent) },
+			func() { m.repairCavemanForAgent(agent, backend) },
+			agent.Config.CavemanMode != "",
+		)
+		if cavemanRepaired {
+			// A surviving pane still runs the CLI that loaded the broken
+			// plugin, and the condition raised by the first probe is only
+			// cleared after a fresh CLI starts: relaunch either way.
+			agent.forceRelaunch = true
+		}
+	} else {
+		m.clearCondition(crux.ClassCavemanPluginMissing, agent.Name)
 	}
+	if cavemanMissing {
+		settings, err := cavemanHookSettings(advisorFlag != "")
+		if err != nil {
+			m.logger.Warn("failed to isolate broken caveman plugin", "agent", agent.Name, "error", err)
+		} else {
+			advisorFlag = " --settings " + shellQuote(settings)
+			// A pane surviving a manager restart may still have the broken
+			// plugin loaded; the settings override needs a fresh process.
+			agent.forceRelaunch = true
+		}
+	}
+	launchCmd += advisorFlag
 	// Repeat-failure check (#14550): omp loads Hive's record extension with
 	// its own --extension, whether or not the advisor is on.
 	launchCmd += m.repeatFailureOmpLaunchFlag(agent, backend)
 	launchCmd = m.dropDanglingModelFlag(agent, backend, launchCmd)
 
-	if bootstrapPrompt == "" && isInference {
-		bootstrapPrompt = "You are an AI agent. Await further instructions."
+	// headless_turns (#19902): the claude line built above becomes the
+	// per-kick command, and the pane gets the shell shim instead of a
+	// resident CLI. Computed before the surviving-pane return below so a hub
+	// restart that keeps the pane still has the command for the next kick.
+	headless := isInference && m.agentUsesClaudeHeadless(effectiveBackend(agent), agent)
+	agent.claudeHeadlessTurnCmd = ""
+	if headless {
+		agent.claudeHeadlessTurnCmd = launchCmd
+		launchCmd = claudeHeadlessLaunchCmd()
+	}
+
+	// A headless turn costs a full model call, so the idle placeholder kick
+	// that only parks an interactive CLI at its prompt is not sent.
+	if bootstrapPrompt == "" && isInference && !headless {
+		bootstrapPrompt = inferenceIdleBootstrapPrompt
 	}
 
 	// See backendDefersStartupKick for why each backend is or is not deferred.
@@ -222,7 +271,12 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 		launchCmd += fmt.Sprintf(" --text \"$(cat %s)\"", minimalPrompt)
 	}
 
-	if !agent.forceRelaunch && m.tmuxPaneHasCLIForAgent(agent) {
+	// A surviving pane is reused only when its shape matches this launch:
+	// headless_turns toggled while the hub was down leaves a bash shim where an
+	// interactive CLI is now expected (or the reverse), and reusing it would
+	// route kicks for the wrong shape. A mismatch falls through to a real
+	// relaunch, which reaps any stale CLI first.
+	if !agent.forceRelaunch && m.tmuxPaneHasCLIForAgent(agent) && m.paneShapeMatchesHeadlessLocked(agent, headless) {
 		m.logger.Info("CLI already running in tmux pane, skipping launch", "name", agent.Name, "session", agent.tmuxSession)
 		now := time.Now()
 		agent.State = StateRunning
@@ -238,7 +292,7 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 		if backendHasBlockingPrompts(backend) {
 			go m.watchForTrustPromptForAgent(agent, agentCtx)
 		}
-		if isInference {
+		if isInference && !headless {
 			// The surviving pane may be parked on a consent screen (e.g.
 			// the hub restarted while the CLI awaited consent). The marker
 			// check above cannot tell the difference, so re-arm dismissal;
@@ -271,6 +325,15 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 		// Give the kernel a moment to tear down the killed process so the new
 		// launch starts from a clean slate (no lingering socket on the gateway).
 		time.Sleep(preLaunchShellClearDelay)
+	}
+
+	// A session built while the agent was inference-routed hands its shell's
+	// ANTHROPIC_BASE_URL to a CLI launched on a non-routed backend, sending it
+	// to the translator the launch above just cleared (#19811).
+	if !isInference {
+		if err := m.retireTranslatorSessionLocked(agent); err != nil {
+			return err
+		}
 	}
 
 	m.fixSharedConfigPerms(agent)
@@ -312,7 +375,7 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 
 	envCmd := m.buildEnvPrefix(agent)
 	fullCmd := envCmd + launchCmd
-	if agentUsesAgyHeadless(backend, agent) || backend == "cline" {
+	if agentUsesAgyHeadless(backend, agent) || backend == "cline" || headless {
 		fullCmd = agyHeadlessFullLaunchCmd(envCmd, launchCmd)
 	} else {
 		fullCmd = withCLIExitEcho(fullCmd)
@@ -331,8 +394,11 @@ func (m *Manager) launchInTmux(ctx context.Context, agent *AgentProcess) error {
 	m.tmuxSendLiteralForAgent(agent, fullCmd)
 	time.Sleep(textToEnterDelay)
 	m.tmuxSendEntersForAgent(agent)
+	if cavemanHealthy {
+		m.clearCondition(crux.ClassCavemanPluginMissing, agent.Name)
+	}
 
-	if isInference {
+	if isInference && !headless {
 		go m.dismissInferencePrompts(agent)
 	}
 
@@ -918,50 +984,6 @@ func ompLaunchCmd(binary, model, effort string) string {
 		}
 	}
 	return cmd
-}
-
-// connectionMCPFlags builds MCP-related launch flags from connection configs.
-//
-// Claude Code has no `--mcp-server` flag (2.1.x: `error: unknown option
-// '--mcp-server'`, which exited the CLI before it drew a prompt and left every
-// Claude agent in the bare-shell crash loop). It loads servers through
-// `--mcp-config`, which takes JSON files or inline JSON strings, so every mcp
-// connection becomes one inline `{"mcpServers": {...}}` document.
-func connectionMCPFlags(conns []config.ConnectionConfig, backend string) string {
-	if backend != "claude" {
-		return ""
-	}
-	var flags string
-	for i, conn := range conns {
-		if conn.Type != "mcp" || conn.URI == "" {
-			continue
-		}
-		flags += " --mcp-config " + shellQuote(claudeMCPConfigJSON(conn, i))
-	}
-	return flags
-}
-
-// claudeMCPConfigJSON renders one connection as a Claude Code --mcp-config
-// document. The task MCP endpoint and operator-declared servers are all HTTP
-// transports; the launch credential stays in the URL query (taskmcp.TokenQueryParam)
-// so the dashboard-side scope resolution is unchanged.
-func claudeMCPConfigJSON(conn config.ConnectionConfig, index int) string {
-	name := strings.TrimSpace(conn.Name)
-	if name == "" {
-		name = "mcp-" + strconv.Itoa(index)
-	}
-	doc := map[string]map[string]map[string]string{
-		"mcpServers": {name: {"type": "http", "url": conn.URI}},
-	}
-	// SetEscapeHTML(false): the task MCP URL carries `&`-joined query
-	// parameters; keep them literal so the launch line stays greppable.
-	var b strings.Builder
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(doc); err != nil {
-		return ""
-	}
-	return strings.TrimRight(b.String(), "\n")
 }
 
 // taskMCPLaunchToken asks the boot-owned minter for this launch's scoped

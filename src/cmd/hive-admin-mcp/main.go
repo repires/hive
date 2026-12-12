@@ -401,6 +401,43 @@ func (p readProvider) Read(ctx context.Context, tool string, args map[string]any
 		}
 		return adminmcp.CapResult(data, adminmcp.LimitFromArgs(args)), nil
 	}
+	if tool == adminmcp.ToolAuditLog || tool == adminmcp.ToolItemHistoryRead {
+		// The filters are checked before the call; see the dashboard provider.
+		var path string
+		var err error
+		if tool == adminmcp.ToolAuditLog {
+			path, err = adminmcp.AuditLogReadPath(args)
+		} else {
+			path, err = adminmcp.ItemHistoryReadPath(args)
+		}
+		if err != nil {
+			return nil, err
+		}
+		client, _, err := p.roster.activeClient()
+		if err != nil {
+			return nil, err
+		}
+		data, err := getPath(ctx, client, path)
+		if err != nil {
+			return nil, err
+		}
+		if tool == adminmcp.ToolItemHistoryRead {
+			return data, nil
+		}
+		return adminmcp.CapResult(data, adminmcp.LimitFromArgs(args)), nil
+	}
+	if tool == adminmcp.ToolMergedPRsRead {
+		// The arguments are checked before the call; see the dashboard provider.
+		path, err := adminmcp.MergedPRsReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		client, _, err := p.roster.activeClient()
+		if err != nil {
+			return nil, err
+		}
+		return getPath(ctx, client, path)
+	}
 	if tool == adminmcp.ToolGitHubAPIUsage {
 		client, _, err := p.roster.activeClient()
 		if err != nil {
@@ -427,6 +464,26 @@ func (p readProvider) Read(ctx context.Context, tool string, args map[string]any
 			return nil, err
 		}
 		return adminmcp.ModelEffectivenessResult(tool, data, args)
+	}
+	if tool == adminmcp.ToolSkinsList {
+		// The public catalogue, as the caller; see the dashboard provider.
+		path, err := adminmcp.SkinsListReadPath(args)
+		if err != nil {
+			return nil, err
+		}
+		client, _, err := p.roster.activeClient()
+		if err != nil {
+			return nil, err
+		}
+		data, err := getPath(ctx, client, path)
+		if err != nil {
+			return nil, err
+		}
+		return adminmcp.SkinsListReadResult(data, args)
+	}
+	if tool == adminmcp.ToolSkinsValidate {
+		// Pure validation with no hive state, so the binary runs it locally.
+		return adminmcp.SkinsValidateDocument(args)
 	}
 	if tool == adminmcp.ToolSettingsRead {
 		// An unknown section or a missing agent is refused with its reason.

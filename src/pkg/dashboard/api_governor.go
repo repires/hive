@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -74,6 +75,13 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 	// #15335 current-base gate: same three-way shape as #5117/#9665
 	// (hive-wide default on the Features tab, per-repo override here).
 	repoCurrentBase := make(map[string]map[string]any, len(cfg.Project.Repos))
+	// Per-repo open-PRs mode (repo_policies[].open_prs): the repo's own
+	// mode and the effective one after project.open_prs.
+	repoOpenPRs := make(map[string]map[string]any, len(cfg.Project.Repos))
+	// Per-repo path ignore list (#21574): the patterns the owner declared
+	// out of scope, always an array so the editor can render its empty state.
+	repoIgnorePaths := make(map[string]map[string]any, len(cfg.Project.Repos))
+	repoWaitForBaseChecks := make(map[string][]string, len(cfg.Project.Repos))
 	for _, repo := range cfg.Project.Repos {
 		full := repo
 		if strings.Contains(repo, "/") {
@@ -98,6 +106,9 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 			cbEntry["value"] = *v
 		}
 		repoCurrentBase[full] = cbEntry
+		repoOpenPRs[full] = repoOpenPRsPayload(cfg, repo)
+		repoIgnorePaths[full] = repoIgnorePathsPayload(cfg, repo)
+		repoWaitForBaseChecks[full] = nonNilStrings(cfg.WaitForBaseChecks(repo))
 	}
 	// hivecommons/hive#11313 label-driven approval, rendered on the Repos tab
 	// next to the per-repo opt-in. EFFECTIVE values are sent for the defaulted
@@ -159,6 +170,13 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 		// default); automergeLabelDefault is the label used when it is empty.
 		"automergeLabel":        cfg.Governor.Labels.AutoMerge,
 		"automergeLabelDefault": config.DefaultAutoMergeLabel,
+		// governor.labels.priority (hivecommons/hive#22215):
+		// labelPriority is the configured label-to-priority mapping (null =
+		// absent, the legacy seeding from HIVE_ACTIONABLE_PRIORITY_LABELS
+		// and priority_order); labelPriorityDefaults is the default mapping
+		// the Settings table offers as "Restore defaults".
+		"labelPriority":         cfg.Governor.Labels.Priority,
+		"labelPriorityDefaults": github.DefaultLabelPriority,
 		// stageLabelsEnabled/Dwell are governor.labels.stage (#12429).
 		"stageLabelsEnabled": cfg.Governor.Labels.Stage.IsEnabled(),
 		"stageLabelsDwell":   formatStageDwell(cfg.Governor.Labels.Stage.Dwell),
@@ -169,11 +187,22 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 		// auto_merge.nudge_repeat_after (hivecommons/hive#17067): the
 		// same-reason re-nudge window the legacy renudge_interval defers to.
 		"nudgeRepeatAfter": cfg.AutoMerge.NudgeRepeatAfter,
+		// project.filed_for_help_release_after (hivecommons/hive#23105,
+		// #23288): empty, a Go duration, or "off".
+		"filedForHelpReleaseAfter": cfg.Project.FiledForHelpReleaseAfter,
 		// governor.labels.stage.contributor_nudge.ci_failure_cooldown
 		// (hivecommons/hive#17328): the fold window for a changed
 		// failing-check set.
 		"stageNudgeCICooldown": cfg.Governor.Labels.Stage.ContributorNudge.CIFailureCooldown,
 		"stagePresenceWindow":  cfg.Governor.Labels.Stage.PresenceWindow,
+		// governor.labels.stage.abandon_after / abandon_close_repos: the
+		// stale contributor PR idle clock ("" = off) and the repositories
+		// that close abandoned PRs (ACMM L6 only).
+		"stageAbandonAfter":      cfg.Governor.Labels.Stage.AbandonAfter,
+		"stageAbandonCloseRepos": nonNilStrings(cfg.Governor.Labels.Stage.AbandonCloseRepos),
+		// governor.labels.stage.abandon_after_trusted: the same clock for
+		// a trusted contributor's PR ("" = never flagged).
+		"stageAbandonAfterTrusted": cfg.Governor.Labels.Stage.AbandonAfterTrusted,
 		// governor.labels.stage.adoption.enabled / contributor_grace_*: the
 		// stage-074 adoption of red contributor PRs.
 		"stageAdoptionEnabled": cfg.Governor.Labels.Stage.Adoption.IsEnabled(),
@@ -181,6 +210,14 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 		// never, what adoption does when the author maintains the
 		// repository (hivecommons/hive#14524).
 		"stageAdoptionMaintainerPolicy": cfg.Governor.Labels.Stage.Adoption.EffectiveMaintainerPolicy(),
+		// governor.labels.stage.adoption.person_after / person_grace /
+		// person_repos / person_human_repos (hivecommons/hive#19395): the
+		// opt-in timer for a person's sent-back PR ("" after = off, ""
+		// grace = the 24h default; ACMM L6 only).
+		"stageAdoptionPersonAfter":      cfg.Governor.Labels.Stage.Adoption.PersonAfter,
+		"stageAdoptionPersonGrace":      cfg.Governor.Labels.Stage.Adoption.PersonGrace,
+		"stageAdoptionPersonRepos":      nonNilStrings(cfg.Governor.Labels.Stage.Adoption.PersonRepos),
+		"stageAdoptionPersonHumanRepos": nonNilStrings(cfg.Governor.Labels.Stage.Adoption.PersonHumanRepos),
 		"stageStalledRequireQuiet":      cfg.Governor.Labels.Stage.Stalled.IsRequireQuiet(),
 		// governor.labels.stage.engine.mode: the ADR-0025 central stage
 		// engine's rollout switch (off | shadow | enforce).
@@ -208,6 +245,10 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 		"labelDrivenApproval":            labelDrivenApproval,
 		"currentBaseDefault":             cfg.AutoMerge.CurrentBaseDefaultEnabled(),
 		"repoCurrentBase":                repoCurrentBase,
+		"repoOpenPRs":                    repoOpenPRs,
+		"repoIgnorePaths":                repoIgnorePaths,
+		"repoWaitForBaseChecks":          repoWaitForBaseChecks,
+		"openPRsHiveWide":                cfg.Project.PRsAllowed(),
 		// Kick-list caps, rendered on the Repos tab. The EFFECTIVE values are
 		// sent (defaults and ceiling already resolved) so the fields always
 		// show the number actually in force rather than an empty box when the
@@ -242,6 +283,7 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 		"classifier":                classifierSectionResponse(cfg),
 		"features":                  s.featuresSectionWithLinked(cfg),
 		"review":                    reviewSectionResponse(cfg),
+		"scanner":                   scannerSectionResponse(cfg),
 		"review_bots":               reviewBotsSectionResponse(cfg),
 		"auto_merge":                s.autoMergeSectionResponseWithBots(cfg),
 		"convergence":               s.convergenceSectionResponse(cfg),
@@ -262,7 +304,7 @@ func (s *Server) handleGovernorConfigGet(w http.ResponseWriter, r *http.Request)
 			// switch from this, so an untouched hive shows it on.
 			"attributionTrailer": cfg.Governor.AttributionTrailerEnabled(),
 		},
-		"general_advanced": generalAdvancedSectionResponse(cfg),
+		"general_advanced": s.generalAdvancedSectionResponse(cfg),
 		"hub": map[string]interface{}{
 			"enabled": cfg.Hub.Enabled,
 			// namespace is read-only, runtime-derived display info (never
@@ -655,6 +697,7 @@ func (s *Server) handleGovernorCadenceTemplates(w http.ResponseWriter, r *http.R
 					continue
 				}
 				mode.Cadences[agentName] = cadVal
+				mode.ReleaseCompiledCadence(agentName)
 				updatedAgents[agentName] = true
 				s.deps.Config.Governor.ClaimCadenceOwnership(modeName, agentName)
 			}
@@ -783,6 +826,22 @@ func (s *Server) handleGovernorCoverageTarget(w http.ResponseWriter, r *http.Req
 	okResponse(w, map[string]string{"status": "updated"})
 }
 
+// writeConfigSaveError reports a failed saveConfig to the caller instead of
+// answering 200 for a change that only lives in memory and is lost on the
+// next restart (#20073). A save refused because the file changed on disk
+// (#19561) is a 409 the operator can fix by refreshing; anything else is 500.
+func writeConfigSaveError(w http.ResponseWriter, err error, unchanged string) {
+	if errors.Is(err, config.ErrConfigChangedOnDisk) {
+		jsonError(w, "Configuration changed on disk. Refresh and try again.", http.StatusConflict)
+		return
+	}
+	msg := "failed to save config"
+	if unchanged != "" {
+		msg += "; " + unchanged
+	}
+	jsonError(w, msg, http.StatusInternalServerError)
+}
+
 func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 	if !requireOwnerRole(w, r) {
 		return
@@ -806,6 +865,11 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 		// action applies. Empty restores the default. The GitHub client reads it
 		// at boot, so a change applies after a restart.
 		Automerge *string `json:"automerge"`
+		// LabelPriority is governor.labels.priority, the label-to-priority
+		// mapping (hivecommons/hive#22215). Pointer-typed so an absent key
+		// means "unchanged"; an explicit empty list turns the tier-0 ranking
+		// off. Applied process-wide at once, no restart.
+		LabelPriority *[]config.LabelPriorityConfig `json:"label_priority"`
 		// StageEnabled/StageDwell are governor.labels.stage.enabled and
 		// governor.labels.stage.dwell ("slug=duration, ..."), read live by the
 		// automerge sweep so no restart is needed.
@@ -821,10 +885,24 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 		// NudgeRepeatAfter is auto_merge.nudge_repeat_after
 		// (hivecommons/hive#17067); a Go duration, empty restores 72h.
 		NudgeRepeatAfter *string `json:"nudge_repeat_after"`
+		// FiledForHelpReleaseAfter is project.filed_for_help_release_after
+		// (hivecommons/hive#23288): empty, a positive Go duration, or "off".
+		FiledForHelpReleaseAfter *string `json:"filed_for_help_release_after"`
 		// StageNudgeCICooldown is
 		// governor.labels.stage.contributor_nudge.ci_failure_cooldown
 		// (hivecommons/hive#17328); a Go duration, empty restores 6h.
 		StageNudgeCICooldown *string `json:"stage_nudge_ci_failure_cooldown"`
+		// StageAbandonAfter is governor.labels.stage.abandon_after: a Go
+		// duration; "" or "0" turns the idle clock off.
+		StageAbandonAfter *string `json:"stage_abandon_after"`
+		// StageAbandonAfterTrusted is governor.labels.stage.
+		// abandon_after_trusted: a Go duration, at least abandon_after; ""
+		// or "0" never flags a trusted contributor's PR.
+		StageAbandonAfterTrusted *string `json:"stage_abandon_after_trusted"`
+		// StageAbandonCloseRepos is governor.labels.stage.abandon_close_repos:
+		// the repositories (in project.repos) that close abandoned
+		// contributor PRs at ACMM L6. The whole list; empty clears it.
+		StageAbandonCloseRepos *[]string `json:"stage_abandon_close_repos"`
 		// Stage-074 adoption: governor.labels.stage.adoption.enabled and
 		// governor.labels.stage.contributor_grace_online / _offline.
 		StageAdoptionEnabled *bool `json:"stage_adoption_enabled"`
@@ -832,6 +910,16 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 		StageAdoptionMaintainerPolicy *string `json:"stage_adoption_maintainer_policy"`
 		StageGraceOnline              *string `json:"stage_grace_online"`
 		StageGraceOffline             *string `json:"stage_grace_offline"`
+		// The person-PR takeover timer (hivecommons/hive#19395):
+		// governor.labels.stage.adoption.person_after ("" or "0" = off) and
+		// person_grace ("" or "0" = the 24h default), Go durations, and
+		// person_repos / person_human_repos, the repositories (in
+		// project.repos) opted in for owners' agent-written PRs and for
+		// author/human PRs. Each list is sent whole; empty clears it.
+		StageAdoptionPersonAfter      *string   `json:"stage_adoption_person_after"`
+		StageAdoptionPersonGrace      *string   `json:"stage_adoption_person_grace"`
+		StageAdoptionPersonRepos      *[]string `json:"stage_adoption_person_repos"`
+		StageAdoptionPersonHumanRepos *[]string `json:"stage_adoption_person_human_repos"`
 		// governor.labels.stage.stalled.require_quiet (hivecommons/hive#12534).
 		StageStalledRequireQuiet *bool `json:"stage_stalled_require_quiet"`
 		// governor.labels.stage.engine.mode (ADR-0025): off | shadow | enforce.
@@ -931,6 +1019,10 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.FiledForHelpReleaseAfter != nil && !config.ValidateFiledForHelpReleaseAfter(*body.FiledForHelpReleaseAfter) {
+		jsonError(w, "filed_for_help_release_after must be empty, off, or a positive Go duration such as 24h", http.StatusBadRequest)
+		return
+	}
 	for name, v := range map[string]*string{
 		"stage_nudge_renudge_interval":    body.StageNudgeRenudge,
 		"nudge_repeat_after":              body.NudgeRepeatAfter,
@@ -946,6 +1038,56 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, name+" must be a positive Go duration such as 15m or 24h", http.StatusBadRequest)
 			return
 		}
+	}
+	stageAbandonAfter, msg := normalizeStageAbandonAfter(body.StageAbandonAfter)
+	if msg != "" {
+		jsonError(w, msg, http.StatusBadRequest)
+		return
+	}
+	stageAbandonAfterTrusted, msg := normalizeStagePersonDuration("stage_abandon_after_trusted", body.StageAbandonAfterTrusted, "at least stage_abandon_after, or 0 to never flag a trusted contributor's PR")
+	if msg != "" {
+		jsonError(w, msg, http.StatusBadRequest)
+		return
+	}
+	if msg := stageAbandonTrustedBelowAfter(s.deps.Config.Governor.Labels.Stage, body.StageAbandonAfter, stageAbandonAfter, body.StageAbandonAfterTrusted, stageAbandonAfterTrusted); msg != "" {
+		jsonError(w, msg, http.StatusBadRequest)
+		return
+	}
+	var stageAbandonCloseRepos []string
+	if body.StageAbandonCloseRepos != nil {
+		repos, msg := s.autoMergeWatchedRepoList("stage_abandon_close_repos", *body.StageAbandonCloseRepos)
+		if msg != "" {
+			jsonError(w, msg, http.StatusBadRequest)
+			return
+		}
+		stageAbandonCloseRepos = repos
+	}
+	stagePersonAfter, msg := normalizeStagePersonDuration("stage_adoption_person_after", body.StageAdoptionPersonAfter, "or 0 to turn the takeover timer off")
+	if msg != "" {
+		jsonError(w, msg, http.StatusBadRequest)
+		return
+	}
+	stagePersonGrace, msg := normalizeStagePersonDuration("stage_adoption_person_grace", body.StageAdoptionPersonGrace, "or 0 for the 24h default")
+	if msg != "" {
+		jsonError(w, msg, http.StatusBadRequest)
+		return
+	}
+	var stagePersonRepos, stagePersonHumanRepos []string
+	if body.StageAdoptionPersonRepos != nil {
+		repos, msg := s.autoMergeWatchedRepoList("stage_adoption_person_repos", *body.StageAdoptionPersonRepos)
+		if msg != "" {
+			jsonError(w, msg, http.StatusBadRequest)
+			return
+		}
+		stagePersonRepos = repos
+	}
+	if body.StageAdoptionPersonHumanRepos != nil {
+		repos, msg := s.autoMergeWatchedRepoList("stage_adoption_person_human_repos", *body.StageAdoptionPersonHumanRepos)
+		if msg != "" {
+			jsonError(w, msg, http.StatusBadRequest)
+			return
+		}
+		stagePersonHumanRepos = repos
 	}
 	if body.WritingGuide != nil {
 		if err := config.ValidateWritingGuide(*body.WritingGuide); err != nil {
@@ -966,6 +1108,26 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// governor.labels.priority (hivecommons/hive#22215): validate the whole
+	// staged mapping before anything is applied, same rule the boot-time
+	// config validation enforces.
+	var nextLabelPriority []config.LabelPriorityConfig
+	if body.LabelPriority != nil {
+		nextLabelPriority = *body.LabelPriority
+		if err := (config.LabelsConfig{Priority: nextLabelPriority}).ValidatePriority(); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	// Kept so a failed save can put memory back: without this the change
+	// stays live but is lost on restart while the caller is told it was saved
+	// (#20073). Every write below replaces a field, so value copies suffice.
+	prevLabels := s.deps.Config.Governor.Labels
+	prevIssueFilter := s.deps.Config.Project.IssueFilter
+	prevWritingGuide := s.deps.Config.Project.WritingGuide
+	prevNudgeRepeatAfter := s.deps.Config.AutoMerge.NudgeRepeatAfter
+	prevFiledForHelpReleaseAfter := s.deps.Config.Project.FiledForHelpReleaseAfter
 
 	if body.Labels != nil {
 		filtered := make([]string, 0, len(*body.Labels))
@@ -1031,6 +1193,12 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 	if body.Automerge != nil {
 		s.deps.Config.Governor.Labels.AutoMerge = automerge
 	}
+	if body.LabelPriority != nil {
+		s.deps.Config.Governor.Labels.Priority = nextLabelPriority
+		// Process-wide ranking state: the new mapping applies to the next
+		// kick without a restart (hivecommons/hive#22215).
+		github.SetLabelPriorityMapping(s.deps.Config.Governor.Labels.NormalizedLabelPriorities())
+	}
 	if body.StageEnabled != nil {
 		v := *body.StageEnabled
 		s.deps.Config.Governor.Labels.Stage.Enabled = &v
@@ -1048,11 +1216,28 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 	if body.NudgeRepeatAfter != nil {
 		s.deps.Config.AutoMerge.NudgeRepeatAfter = strings.TrimSpace(*body.NudgeRepeatAfter)
 	}
+	if body.FiledForHelpReleaseAfter != nil {
+		s.deps.Config.Project.FiledForHelpReleaseAfter = strings.TrimSpace(*body.FiledForHelpReleaseAfter)
+		// The claim gate reads the value cached on the GitHub client, so
+		// install it now rather than at the next restart.
+		if s.deps.GHClient != nil {
+			s.deps.GHClient.SetFiledForHelpRelease(s.deps.Config.Project.EffectiveFiledForHelpRelease())
+		}
+	}
 	if body.StageNudgeCICooldown != nil {
 		s.deps.Config.Governor.Labels.Stage.ContributorNudge.CIFailureCooldown = strings.TrimSpace(*body.StageNudgeCICooldown)
 	}
 	if body.StagePresenceWindow != nil {
 		s.deps.Config.Governor.Labels.Stage.PresenceWindow = strings.TrimSpace(*body.StagePresenceWindow)
+	}
+	if body.StageAbandonAfter != nil {
+		s.deps.Config.Governor.Labels.Stage.AbandonAfter = stageAbandonAfter
+	}
+	if body.StageAbandonAfterTrusted != nil {
+		s.deps.Config.Governor.Labels.Stage.AbandonAfterTrusted = stageAbandonAfterTrusted
+	}
+	if body.StageAbandonCloseRepos != nil {
+		s.deps.Config.Governor.Labels.Stage.AbandonCloseRepos = stageAbandonCloseRepos
 	}
 	if body.StageAdoptionEnabled != nil {
 		v := *body.StageAdoptionEnabled
@@ -1060,6 +1245,18 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.StageAdoptionMaintainerPolicy != nil {
 		s.deps.Config.Governor.Labels.Stage.Adoption.MaintainerPolicy = strings.ToLower(strings.TrimSpace(*body.StageAdoptionMaintainerPolicy))
+	}
+	if body.StageAdoptionPersonAfter != nil {
+		s.deps.Config.Governor.Labels.Stage.Adoption.PersonAfter = stagePersonAfter
+	}
+	if body.StageAdoptionPersonGrace != nil {
+		s.deps.Config.Governor.Labels.Stage.Adoption.PersonGrace = stagePersonGrace
+	}
+	if body.StageAdoptionPersonRepos != nil {
+		s.deps.Config.Governor.Labels.Stage.Adoption.PersonRepos = stagePersonRepos
+	}
+	if body.StageAdoptionPersonHumanRepos != nil {
+		s.deps.Config.Governor.Labels.Stage.Adoption.PersonHumanRepos = stagePersonHumanRepos
 	}
 	if body.StageGraceOnline != nil {
 		s.deps.Config.Governor.Labels.Stage.ContributorGraceOnline = strings.TrimSpace(*body.StageGraceOnline)
@@ -1078,6 +1275,27 @@ func (s *Server) handleGovernorLabels(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.saveConfig(); err != nil {
 		s.logger.Error("failed to persist config after label update", "error", err)
+		s.deps.Config.Governor.Labels = prevLabels
+		s.deps.Config.Project.IssueFilter = prevIssueFilter
+		s.deps.Config.Project.WritingGuide = prevWritingGuide
+		s.deps.Config.AutoMerge.NudgeRepeatAfter = prevNudgeRepeatAfter
+		s.deps.Config.Project.FiledForHelpReleaseAfter = prevFiledForHelpReleaseAfter
+		if body.LabelPriority != nil {
+			github.SetLabelPriorityMapping(prevLabels.NormalizedLabelPriorities())
+		}
+		if s.deps.GHClient != nil {
+			if body.Labels != nil {
+				s.deps.GHClient.SetExemptLabels(prevLabels.Exempt)
+			}
+			if body.RequireLabels != nil || body.HardSuppressLabels != nil || nextReporterTrust != nil {
+				s.deps.GHClient.SetIssueFilter(prevIssueFilter)
+			}
+			if body.FiledForHelpReleaseAfter != nil {
+				s.deps.GHClient.SetFiledForHelpRelease(s.deps.Config.Project.EffectiveFiledForHelpRelease())
+			}
+		}
+		writeConfigSaveError(w, err, "label settings unchanged")
+		return
 	}
 	s.auditFromRequest(r, "config_governor_labels", auditDetail("section", "labels"), "")
 	s.refreshAndPersist()
@@ -1783,7 +2001,7 @@ func (s *Server) handleGovernorHub(w http.ResponseWriter, r *http.Request) {
 	oldAnnouncement := s.activeContributeAnnouncement()
 	announcementTouched := body.ContributeAnnouncement != nil
 	if body.ContributeAnnouncement != nil {
-		ann, err := sanitizeContributeAnnouncement(*body.ContributeAnnouncement, cfg.Hub.ContributeAnnouncement, time.Now())
+		ann, err := sanitizeContributeAnnouncement(*body.ContributeAnnouncement, cfg.Hub.ContributeAnnouncement, requestUser(r), time.Now())
 		if err != nil {
 			jsonError(w, err.Error(), http.StatusBadRequest)
 			return
@@ -1946,12 +2164,44 @@ func describeEgressProxy(req *http.Request) string {
 		proxyURL.Host)
 }
 
+// unreachableGatewayHint returns actionable guidance for transport failures
+// where the gateway never answered at the network layer, or "" when the error
+// does not warrant one. A hostname that resolves from public DNS but never
+// answers is typically a serving-network-internal endpoint (reachable only
+// from select corporate networks, not from the hive's egress or the open
+// internet); a hostname that does not resolve at all is usually a typo or a
+// private DNS name. Both cases send an operator chasing VPN toggles that
+// cannot help — the hive's own egress is the path that must reach the gateway
+// — so the hint says what to actually check (a publicly reachable hostname
+// for the same gateway, or an egress proxy via HTTPS_PROXY).
+func unreachableGatewayHint(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "hint: the hostname does not resolve from the hive — check it for typos; a name that only resolves inside a corporate network cannot be reached by the hive's egress"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "hint: the endpoint did not answer before the timeout — hosts that resolve publicly but never respond are often reachable only from specific internal networks; verify the endpoint from a public network, ask the gateway operator for a publicly reachable API hostname, or configure the hive's egress proxy (HTTPS_PROXY)"
+	}
+	return ""
+}
+
+// withUnreachableHint appends the unreachable-endpoint hint to an
+// already-built "cannot reach gateway" error when its underlying cause is a
+// timeout or DNS failure, and returns the error unchanged otherwise.
+func withUnreachableHint(wrapped, cause error) error {
+	if hint := unreachableGatewayHint(cause); hint != "" {
+		return fmt.Errorf("%w — %s", wrapped, hint)
+	}
+	return wrapped
+}
+
 // probeModelsWithHeaders is probeLiteLLMModels with an optional set of extra
 // request headers (e.g. watsonx's X-IBM-Project-ID). apiKey, when non-empty, is
 // still sent as the Bearer — for watsonx the caller passes the minted IAM token
 // as apiKey, not the raw key.
 func probeModelsWithHeaders(endpoint, apiKey string, extraHeaders map[string]string) (int, error) {
-	modelsURL := openAIModelsURL(endpoint)
+	modelsURL := config.OpenAIURL(endpoint, "/models")
 	req, err := http.NewRequest("GET", modelsURL, nil)
 	if err != nil {
 		return 0, fmt.Errorf("building request: %w", err)
@@ -1969,7 +2219,7 @@ func probeModelsWithHeaders(endpoint, apiKey string, extraHeaders map[string]str
 	client := &http.Client{Timeout: litellmProbeTimeout, CheckRedirect: noRedirectToPrivate}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("cannot reach gateway%s: %w", describeEgressProxy(req), err)
+		return 0, withUnreachableHint(fmt.Errorf("cannot reach gateway%s: %w", describeEgressProxy(req), err), err)
 	}
 	defer closeHTTPBody(resp.Body)
 
@@ -2119,7 +2369,7 @@ func (e *probeEdgeRejectedError) Unwrap() error { return e.err }
 // completions from their laptop must not be told the configuration is broken
 // just because model listing is filtered (hivecommons/hive#9945).
 func probeLiteLLMInference(endpoint, apiKey, model string) error {
-	chatURL := strings.TrimRight(endpoint, "/") + "/v1/chat/completions"
+	chatURL := config.LiteLLMChatCompletionsURL(endpoint)
 	payload, err := json.Marshal(map[string]interface{}{
 		"model":      model,
 		"messages":   []map[string]string{{"role": "user", "content": "ping"}},
@@ -2139,7 +2389,7 @@ func probeLiteLLMInference(endpoint, apiKey, model string) error {
 	client := &http.Client{Timeout: litellmProbeTimeout, CheckRedirect: noRedirectToPrivate}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("cannot reach gateway for POST %s%s: %w", chatURL, describeEgressProxy(req), err)
+		return withUnreachableHint(fmt.Errorf("cannot reach gateway for POST %s%s: %w", chatURL, describeEgressProxy(req), err), err)
 	}
 	defer closeHTTPBody(resp.Body)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -2745,6 +2995,11 @@ func (s *Server) handleGovernorAddAgent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if err := config.ValidateAgentNameNotReserved(body.Name); err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	if _, exists := s.deps.Config.Agents[body.Name]; exists {
 		jsonError(w, "agent already exists", http.StatusConflict)
 		return
@@ -3015,7 +3270,31 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 	prevAPIURL := s.deps.Config.GitHub.APIURL
 	prevSelfAuthHold := s.deps.Config.GitHub.SelfAuthorizationHold
 	prevReporterTrustHold := s.deps.Config.GitHub.ReporterTrustHold
-	prevRepoPolicies := append([]config.RepoPolicy(nil), s.deps.Config.Project.RepoPolicies...)
+	prevProject := s.deps.Config.Project
+	prevProject.Repos = append([]string(nil), prevProject.Repos...)
+	prevProject.RepoPolicies = cloneGovernorRepoPolicies(prevProject.RepoPolicies)
+	prevProject.LabelDrivenApprovalLabels = append([]string(nil), prevProject.LabelDrivenApprovalLabels...)
+	prevProject.LabelDrivenTrustedBots = append([]string(nil), prevProject.LabelDrivenTrustedBots...)
+	prevUpstreamWatch := cloneGovernorUpstreamWatch(s.deps.Config.UpstreamWatch)
+	prevAutoMerge := s.deps.Config.AutoMerge
+	prevAutoMerge.RequireCurrentBase = append([]string(nil), prevAutoMerge.RequireCurrentBase...)
+	prevAutoMerge.SkipCurrentBase = append([]string(nil), prevAutoMerge.SkipCurrentBase...)
+	prevKickLimits := s.deps.Config.Governor.KickLimits
+	rollback := func() {
+		s.deps.Config.SetProjectOrg(prevOrg)
+		s.deps.Config.Project = prevProject
+		s.deps.Config.UpstreamWatch = prevUpstreamWatch
+		s.deps.Config.AutoMerge = prevAutoMerge
+		s.deps.Config.Governor.KickLimits = prevKickLimits
+		s.deps.Config.GitHub.BaseURL = prevBaseURL
+		s.deps.Config.GitHub.APIURL = prevAPIURL
+		s.deps.Config.UpdateGitHubLive(func(g *config.GitHubConfig) { g.SelfAuthorizationHold = prevSelfAuthHold })
+		s.deps.Config.GitHub.ReporterTrustHold = prevReporterTrustHold
+		if s.deps.GHClient != nil {
+			s.deps.GHClient.SetOrg(prevOrg)
+			s.deps.GHClient.SetRepos(prevRepos)
+		}
+	}
 
 	spokeHost := s.hiveForgeHost()
 	validateRepos := prevRepos
@@ -3042,7 +3321,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 	if adoptOrg != org {
 		s.logger.Info("project org changed from repo paste", "from", org, "to", adoptOrg)
 		org = adoptOrg
-		s.deps.Config.Project.Org = adoptOrg
+		s.deps.Config.SetProjectOrg(adoptOrg)
 		if s.deps.GHClient != nil {
 			s.deps.GHClient.SetOrg(adoptOrg)
 		}
@@ -3061,6 +3340,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		for _, repo := range body.Repos {
 			repo = sanitizeString(repo)
 			if repo == "" || strings.Contains(repo, "..") || strings.ContainsAny(repo, "<>\"';&|") {
+				rollback()
 				jsonError(w, fmt.Sprintf("invalid repo name: %s", repo), http.StatusBadRequest)
 				return
 			}
@@ -3069,7 +3349,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 				if len(parts) >= 2 {
 					if parts[0] != "" {
 						org = parts[0]
-						s.deps.Config.Project.Org = org
+						s.deps.Config.SetProjectOrg(org)
 					}
 					repo = parts[1]
 					if parsed.Host != "github.com" {
@@ -3090,6 +3370,8 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var primaryRepoChanged bool
+	var primaryRepoForReset string
 	if body.PrimaryRepo != nil {
 		newPrimary := sanitizeString(*body.PrimaryRepo)
 		if parsed, err := url.Parse(newPrimary); err == nil && parsed.Scheme != "" && parsed.Host != "" {
@@ -3104,10 +3386,9 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		oldPrimary := s.deps.Config.Project.PrimaryRepo
 		s.deps.Config.Project.PrimaryRepo = newPrimary
 		if newPrimary != oldPrimary {
+			primaryRepoChanged = true
+			primaryRepoForReset = newPrimary
 			s.logger.Info("primary repo changed", "from", oldPrimary, "to", newPrimary)
-			if s.deps.AdvisoryResetFunc != nil {
-				go s.deps.AdvisoryResetFunc(newPrimary)
-			}
 		}
 	}
 
@@ -3126,18 +3407,7 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if primary == "" || !inList {
-			s.deps.Config.Project.Org = prevOrg
-			s.deps.Config.Project.Repos = prevRepos
-			s.deps.Config.Project.PrimaryRepo = prevPrimary
-			s.deps.Config.GitHub.BaseURL = prevBaseURL
-			s.deps.Config.GitHub.APIURL = prevAPIURL
-			s.deps.Config.UpdateGitHubLive(func(g *config.GitHubConfig) { g.SelfAuthorizationHold = prevSelfAuthHold })
-			s.deps.Config.GitHub.ReporterTrustHold = prevReporterTrustHold
-			s.deps.Config.Project.RepoPolicies = prevRepoPolicies
-			if s.deps.GHClient != nil {
-				s.deps.GHClient.SetOrg(prevOrg)
-				s.deps.GHClient.SetRepos(prevRepos)
-			}
+			rollback()
 			jsonError(w, "set a default repo before saving — one of the monitored repos must be marked as the default (the repo where the advisory issue is maintained)", http.StatusBadRequest)
 			return
 		}
@@ -3197,8 +3467,14 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 		s.deps.Config.Governor.KickLimits.MaxPRs = &v
 	}
 
-	if err := s.saveConfig(); err != nil {
+	if status, err := s.saveConfigStrict(); err != nil {
+		rollback()
 		s.logger.Error("failed to persist config", "error", err)
+		jsonError(w, err.Error(), status)
+		return
+	}
+	if primaryRepoChanged && s.deps.AdvisoryResetFunc != nil {
+		go s.deps.AdvisoryResetFunc(primaryRepoForReset)
 	}
 	if s.deps.EnumerateFunc != nil {
 		go s.deps.EnumerateFunc()
@@ -3206,6 +3482,32 @@ func (s *Server) handleGovernorRepos(w http.ResponseWriter, r *http.Request) {
 	s.auditFromRequest(r, "config_governor_repos", auditDetail("section", "repos"), "")
 	s.refreshAndPersist()
 	okResponse(w, map[string]string{"status": "updated"})
+}
+
+func cloneGovernorRepoPolicies(in []config.RepoPolicy) []config.RepoPolicy {
+	out := append([]config.RepoPolicy(nil), in...)
+	for i := range out {
+		out[i].LabelDrivenApprovalLabels = append([]string(nil), out[i].LabelDrivenApprovalLabels...)
+		out[i].LabelDrivenSupersedeParkActors = append([]string(nil), out[i].LabelDrivenSupersedeParkActors...)
+		out[i].CompanionRepos = append([]string(nil), out[i].CompanionRepos...)
+		out[i].SentinelSensitivePaths = append([]string(nil), out[i].SentinelSensitivePaths...)
+	}
+	return out
+}
+
+func cloneGovernorUpstreamWatch(in config.UpstreamWatchConfig) config.UpstreamWatchConfig {
+	if in.Repos == nil {
+		return in
+	}
+	out := in
+	out.Repos = make(map[string]config.UpstreamWatchRepo, len(in.Repos))
+	for key, repo := range in.Repos {
+		repo.Sources = append([]string(nil), repo.Sources...)
+		repo.PRLabels = append([]string(nil), repo.PRLabels...)
+		repo.ExcludePaths = append([]string(nil), repo.ExcludePaths...)
+		out.Repos[key] = repo
+	}
+	return out
 }
 
 type parsedGovernorRepoRef struct {
@@ -3584,4 +3886,73 @@ func parseStageDwell(raw string) (map[string]string, error) {
 		out[slug] = dur
 	}
 	return out, nil
+}
+
+// normalizeStageAbandonAfter validates governor.labels.stage.abandon_after
+// from the Labels tab: "" or a zero duration ("0", "0s") turns the idle
+// clock off and is stored as "" so the YAML stays clean; anything else must
+// be a positive Go duration. A non-empty msg is the 400 to return.
+func normalizeStageAbandonAfter(v *string) (string, string) {
+	if v == nil {
+		return "", ""
+	}
+	raw := strings.TrimSpace(*v)
+	if raw == "" || raw == "0" {
+		return "", ""
+	}
+	d, err := time.ParseDuration(raw)
+	switch {
+	case err != nil || d < 0:
+		return "", "stage_abandon_after must be a Go duration such as 168h, or 0 to turn the idle clock off"
+	case d == 0:
+		return "", ""
+	}
+	return raw, ""
+}
+
+// stageAbandonTrustedBelowAfter refuses a save of either key that would
+// leave abandon_after_trusted set below abandon_after: a trusted
+// contributor's PR must never be flagged sooner than anyone else's. Each
+// value is the one sent (normalized), else the one configured; a save of
+// neither key is never refused for a hand-edited pair. A non-empty msg is
+// the 400 to return.
+func stageAbandonTrustedBelowAfter(stage config.StageLabelsConfig, sentAfter *string, after string, sentTrusted *string, trusted string) string {
+	if sentAfter == nil && sentTrusted == nil {
+		return ""
+	}
+	if sentAfter == nil {
+		after = stage.AbandonAfter
+	}
+	if sentTrusted == nil {
+		trusted = stage.AbandonAfterTrusted
+	}
+	stage.AbandonAfter, stage.AbandonAfterTrusted = after, trusted
+	a := stage.EffectiveAbandonAfter()
+	if tr, err := time.ParseDuration(strings.TrimSpace(trusted)); err == nil && tr > 0 && a > 0 && tr < a {
+		return "stage_abandon_after_trusted (" + trusted + ") must be at least stage_abandon_after (" + after + "), or 0 to never flag a trusted contributor's PR"
+	}
+	return ""
+}
+
+// normalizeStagePersonDuration validates a person-PR takeover timer duration
+// from the Labels tab (stage_adoption_person_after / _grace): "" or a zero
+// duration is stored as "" — person_after off, person_grace the 24h default
+// (config.DefaultPersonTakeoverGrace) — so the YAML stays clean; anything
+// else must be a positive Go duration. zero completes the 400 message.
+func normalizeStagePersonDuration(name string, v *string, zero string) (string, string) {
+	if v == nil {
+		return "", ""
+	}
+	raw := strings.TrimSpace(*v)
+	if raw == "" || raw == "0" {
+		return "", ""
+	}
+	d, err := time.ParseDuration(raw)
+	switch {
+	case err != nil || d < 0:
+		return "", name + " must be a Go duration such as 24h, " + zero
+	case d == 0:
+		return "", ""
+	}
+	return raw, ""
 }

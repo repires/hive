@@ -190,7 +190,9 @@ test('long metadata wraps in bounded slots and the narrow layout resets both gri
   assert.match(rule('.ham-head-cols .ham-seg.ham-head-pr > .ham-badges'), /justify-content: flex-end/);
   assert.match(rule('.ham-head-cols .ham-badge'), /white-space: normal; overflow-wrap: anywhere/);
   assert.match(html, /\.ham-head-main > \.ham-title \{ flex: 1 1 0; min-width: 0; white-space: normal; overflow: visible; overflow-wrap: anywhere; \}/);
-  assert.match(html, /\.ham-head-pr \.ham-pr-title \{ flex: 1 1 0; white-space: normal; overflow: visible; overflow-wrap: anywhere; \}/);
+  assert.match(html, /\.ham-head-pr \.ham-pr-title \{ flex: 1 1 0; min-width: min\(100%, 8em\); white-space: normal; overflow: visible; overflow-wrap: anywhere; \}/,
+    'the PR title keeps a minimum width, so a crowded line moves it down instead of drawing it one letter per line (utah-packages#1212)');
+  assert.match(html, /\.ham-head-cols \.ham-seg\.ham-head-pr > \.ham-pr-line > \.ham-pr-ref \{ flex: 1 1 0; min-width: min\(100%, 12em\); \}/);
   assert.match(html, /@media \(max-width: 1100px\) \{[\s\S]*?\.ham-head-cols \.ham-strip > \.ham-seg \{ grid-column: 1 \/ -1; grid-row: auto; padding: 0; \}/);
   assert.doesNotMatch(html, /\.ham-strip:not\(\.ham-head-cols\)/, 'the old ancestor/element selector mistake must not return');
 });
@@ -279,4 +281,42 @@ test('12:01 screenshot density: real multi-PR/sub-row structure preserves distin
   assert.equal(nested, 4, '#16442/#16378 and #16446/#16449 each have independent sub-row content');
   assert.ok(fixture.rows.some(item => item.kind === 'pr'), 'PR-only view is also represented');
   assert.match(rule('.ham-sub'), /grid-template-columns: minmax\(0, 1fr\); min-width: 0/, 'nested rows share the root bounded-track contract, not implicit min-content sizing');
+});
+
+// hivecommons/hive#22500: a PR row with many open linked issues puts one
+// "Issue #N ⋯" chip per issue beside the slot in the lead cell. On a nowrap
+// flex line the chips squeezed the slot title to one character per line;
+// the lead now wraps and the slot keeps a readable floor.
+test('PR row with many open linked issues: chips wrap below a title that keeps its floor', () => {
+  const ctx = load();
+  ctx.stageTrackerRefOf = it => (it.repo || '') + '#' + (Number(it.number) || 0);
+  vm.runInContext(fn('stageTrackerLinkedIssueToolsHtml'), ctx);
+  const numbers = [22318, 22346, 22348, 22335, 22356, 22315];
+  const slotTitle = '✨ [v6] Model rankings: quality and efficiency metrics';
+  const item = { ...pr, number: 22494, linked_issues: numbers.map(n => ({ number: n, state: 'open', via: 'mention', title: n === 22318 ? slotTitle : 'linked ' + n, url: 'https://github.com/hivecommons/hive/issues/' + n })) };
+  const rendered = ctx.stageTrackerRowHtml(item, [], { nowMs: 1, repoChips: {} });
+  const lead = rendered.match(/<li class="ham-seg ham-head-lead[^"]*">([\s\S]*?)<\/li>/)[1];
+  assert.ok(lead.includes('Model rankings: quality and efficiency metrics'), 'the slot title renders in the lead');
+  const after = lead.slice(lead.lastIndexOf('</div>'));
+  const tools = [...after.matchAll(/<span class="ham-badge" data-ham-sub-key="issue:(\d+)">Issue #(\d+) <button [^>]*class="ham-kebab"[^>]*aria-label="Actions for hivecommons\/hive#(\d+)"[^>]*>⋯<\/button><\/span>/g)];
+  assert.deepEqual(tools.map(m => Number(m[1])), numbers, 'one chip per open linked issue, each its own selection key, after the slot block');
+  for (const m of tools) assert.ok(m[1] === m[2] && m[2] === m[3], 'each chip and its kebab target the same linked issue');
+
+  // The lead cell wraps, so the chips move to following lines instead of
+  // competing with the slot on one nowrap flex line.
+  assert.match(rule('.ham-head-cols .ham-seg.ham-head-lead'), /flex-wrap: wrap/);
+  // The slot (and so its title) keeps a real minimum width.
+  assert.match(rule('.ham-head-cols .ham-seg.ham-head-lead > .ham-head-main'), /min-width: min\(100%, 20em\)/);
+  // Each chip stays intact on one line with its ⋯ beside the number.
+  const chip = rule('.ham-head-cols .ham-seg.ham-head-lead > .ham-badge');
+  assert.match(chip, /flex: 0 0 auto/);
+  assert.match(chip, /white-space: nowrap/);
+  assert.match(chip, /overflow-wrap: normal/);
+  // The compact layout still flattens the lead cell.
+  assert.match(html, /\.ham-head-cols \.ham-seg\.ham-head-lead, \.ham-head-cols \.ham-seg\.ham-head-pr, \.ham-head-cols \.ham-pr-line \{ display: contents; \}/);
+
+  // Zero linked issues: no chips beside the slot.
+  const bare = ctx.stageTrackerRowHtml(pr, [], { nowMs: 1, repoChips: {} });
+  const bareLead = bare.match(/<li class="ham-seg ham-head-lead[^"]*">([\s\S]*?)<\/li>/)[1];
+  assert.doesNotMatch(bareLead, /data-ham-sub-key="issue:/);
 });

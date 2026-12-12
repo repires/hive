@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/github/automerge"
 	"github.com/hivecommons/hive/pkg/intent"
+	"github.com/hivecommons/hive/pkg/reviewgate"
 )
 
 // Lane names recorded on intent evaluation counters (#12362).
@@ -85,7 +87,11 @@ func writeIntentVerdicts(
 			records = append(records, record)
 			continue
 		}
-		body, files, approved, err := fetchIntentPREvidence(ctx, ghClient, fullRepo, pr.Number)
+		// A mixed hive's forge PR gets no GitHub client, so its evidence
+		// read fails closed instead of reading a same-named GitHub repo
+		// (hivecommons/hive#19709).
+		prClient := githubClientForRepo(cfg, ghClient, pr.Repo)
+		body, files, approved, err := fetchIntentPREvidence(ctx, prClient, fullRepo, pr.Number)
 		if err != nil {
 			verdict := intent.Verdict{
 				Tier:       intent.Tier1,
@@ -111,7 +117,7 @@ func writeIntentVerdicts(
 		}, intentCfg)
 		evidence := intent.BuildEvidenceForRepo(body, fullRepo, beadStores, approved)
 		verdict := intent.Evaluate(class, evidence)
-		issueTexts, issueErr := fetchIntentIssueTexts(ctx, ghClient, fullRepo, body)
+		issueTexts, issueErr := fetchIntentIssueTexts(ctx, prClient, fullRepo, body)
 		if issueErr != nil {
 			logger.Warn("intent alignment issue evidence fetch failed", "repo", fullRepo, "number", pr.Number, "error", issueErr)
 		}
@@ -247,8 +253,14 @@ func fetchIntentIssueTexts(ctx context.Context, ghClient *github.Client, default
 		if !ok || owner == "" || repoName == "" {
 			continue
 		}
-		issue, _, err := client.Issues.Get(ctx, owner, repoName, ref.Number)
+		issue, resp, err := client.Issues.Get(ctx, owner, repoName, ref.Number)
 		if err != nil {
+			// A missing or inaccessible ref (GitHub does not say which) must
+			// not drop the evidence of the refs after it (#21642).
+			if resp != nil && resp.Response != nil &&
+				(resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone) {
+				continue
+			}
 			return out, fmt.Errorf("getting linked issue %s#%d: %w", repo, ref.Number, err)
 		}
 		out = append(out, intent.TextEvidence{
@@ -325,40 +337,36 @@ func alignmentSummary(alignment intent.AlignmentVerdict) string {
 
 func hasMaintainerApproval(ctx context.Context, client *gh.Client, owner, repo string, number int) (bool, error) {
 	opts := &gh.ListOptions{PerPage: 100}
-	latest := make(map[string]string)
-	maintainer := make(map[string]bool)
+	var maintainerReviews []reviewgate.Review
 	for {
 		reviews, resp, err := client.PullRequests.ListReviews(ctx, owner, repo, number, opts)
 		if err != nil {
 			return false, fmt.Errorf("listing PR reviews: %w", err)
 		}
 		for _, review := range reviews {
-			login := review.GetUser().GetLogin()
-			if login == "" {
+			if !maintainerAssociation(review.GetAuthorAssociation()) {
 				continue
 			}
-			if maintainerAssociation(review.GetAuthorAssociation()) {
-				switch review.GetState() {
-				case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
-					latest[login] = review.GetState()
-				}
-				maintainer[login] = true
-			}
+			maintainerReviews = append(maintainerReviews, reviewgate.Review{
+				ID:          review.GetID(),
+				Reviewer:    review.GetUser().GetLogin(),
+				State:       review.GetState(),
+				SubmittedAt: review.GetSubmittedAt().Time,
+			})
 		}
 		if resp == nil || resp.NextPage == 0 {
 			break
 		}
 		opts.Page = resp.NextPage
 	}
+	// reviewgate.Standing is the standing-review rule the merge-time gate
+	// uses: each maintainer's latest opinionated review by submission time.
 	approved := false
-	for login, state := range latest {
-		if !maintainer[login] {
-			continue
-		}
-		switch state {
-		case "CHANGES_REQUESTED":
+	for _, rv := range reviewgate.Standing(maintainerReviews) {
+		switch rv.State {
+		case reviewgate.StateChangesRequested:
 			return false, nil
-		case "APPROVED":
+		case reviewgate.StateApproved:
 			approved = true
 		}
 	}

@@ -1,15 +1,12 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -112,6 +109,7 @@ func (p *GitHubProxy) translatorAgentName(r *http.Request) (string, bool) {
 // max-context-len only feeds token capping and defaults gracefully to 0
 // (no cap) until the async probe fills it in.
 func (p *GitHubProxy) SetInferenceRoute(agentName string, route *InferenceRoute) {
+	route, needProbe := p.inference.seedContextWindow(route) // hivecommons/hive#19913
 	p.inference.Set(agentName, route)
 	keySHA256 := config.APIKeySHA256(route.APIKey)
 	if keySHA256 != "" {
@@ -120,7 +118,7 @@ func (p *GitHubProxy) SetInferenceRoute(agentName string, route *InferenceRoute)
 		p.logger.Info("inference route set", "agent", agentName, "backend", route.Backend, "endpoint", route.Endpoint, "model", route.Model, "maxContextLen", route.MaxContextLen, "api_key_sha256", "")
 	}
 
-	if route.MaxContextLen == 0 {
+	if needProbe {
 		endpoint, model, apiKey, caBundle := route.Endpoint, route.Model, route.APIKey, route.CABundle
 		go func() {
 			if maxLen := queryMaxModelLen(endpoint, model, apiKey, caBundle); maxLen > 0 {
@@ -247,91 +245,6 @@ func (p *GitHubProxy) recordInferenceError(route *InferenceRoute, agentName stri
 		"agent", agentName, "endpoint", route.Endpoint, "count", len(entitled), "model", route.Model)
 }
 
-// routeWithEntitledModel returns the route to actually forward with: when the
-// gateway's entitled model set is known (key-info probe or a prior team-scope
-// 403) and the route's stored model differs from an entitled id only by
-// provider-prefix / dot-hyphen spelling drift, a COPY of the route carrying
-// the exact entitled id is returned. LiteLLM matches the request model string
-// verbatim, so without this a stored copilot-spelled id (e.g.
-// "claude-sonnet-4.6" vs entitled "aws/claude-sonnet-4-6") 403s on every call
-// forever (#4400) — while the dashboard's tolerant preselect matcher shows the
-// agent on a perfectly valid model. Self-healing: the first 403 teaches the
-// entitled set (recordInferenceError), so the next request resolves.
-//
-// When the stored model is NOT entitled at all — verbatim or by drift — and
-// the backend's DefaultModel IS, the request goes out for the default instead
-// (hivecommons/hive#9945). The FMA hive's agents carried a `model:
-// claude-sonnet-4-6` written for their original copilot backend into a
-// switch to the litellm gateway whose default_model was the only model the
-// team could use; the per-agent value won, and every call 403'd forever with
-// "team not allowed to access model" while the operator stared at a gateway
-// card showing the right default. The gateway's own entitlement signal (the
-// key-info probe or that very 403) is what authorises the substitution, so a
-// model the team can't use is never sent when one it can use is configured.
-// The stored route is still untouched: a key/team change that re-entitles the
-// per-agent model takes effect on the next request.
-//
-// The stored route is never mutated: the rewrite is per-request, so a
-// key/team change that re-entitles the verbatim id takes effect immediately,
-// and concurrent requests race on nothing. Unknown entitlements, verbatim
-// matches, and ambiguous candidates all pass the route through unchanged.
-func (p *GitHubProxy) routeWithEntitledModel(route *InferenceRoute, agentName string) *InferenceRoute {
-	// A blank per-agent selection inherits the configured backend default,
-	// even before an entitlement probe has completed. Keep the stored snapshot
-	// untouched, as with entitlement rewrites below.
-	if route != nil && strings.TrimSpace(route.Model) == "" && strings.TrimSpace(route.DefaultModel) != "" {
-		rewritten := *route
-		rewritten.Model = route.DefaultModel
-		route = &rewritten
-	}
-	if route == nil || route.Backend != "litellm" || p.entitlements == nil {
-		return route
-	}
-	entitled, _, known := p.EntitledModels(route.Endpoint)
-	if !known {
-		return route
-	}
-	if entitledModelListed(entitled, route.Model) {
-		return route
-	}
-	if resolved, ok := resolveEntitledModelID(entitled, route.Model); ok {
-		p.logger.Info("inference model resolved to entitled gateway id",
-			"agent", agentName, "endpoint", route.Endpoint,
-			"configured", route.Model, "resolved", resolved)
-		rewritten := *route
-		rewritten.Model = resolved
-		return &rewritten
-	}
-	fallback := strings.TrimSpace(route.DefaultModel)
-	if fallback == "" || fallback == route.Model {
-		return route
-	}
-	if !entitledModelListed(entitled, fallback) {
-		resolved, ok := resolveEntitledModelID(entitled, fallback)
-		if !ok {
-			return route
-		}
-		fallback = resolved
-	}
-	p.logger.Warn("inference model not entitled on gateway; sending the backend default model instead",
-		"agent", agentName, "backend", route.Backend, "endpoint", route.Endpoint,
-		"configured", route.Model, "default", fallback,
-		"remedy", "clear the agent's model (or pick one of the gateway's entitled models) so the agent uses the gateway default")
-	rewritten := *route
-	rewritten.Model = fallback
-	return &rewritten
-}
-
-// entitledModelListed reports whether model appears verbatim in entitled.
-func entitledModelListed(entitled []string, model string) bool {
-	for _, id := range entitled {
-		if id == model {
-			return true
-		}
-	}
-	return false
-}
-
 // recordInferenceSuccess records a successful inference call so a previously
 // latched auth-failure signal clears — the self-heal for the inference-auth
 // health signal. Called from every inference forward path on a 2xx response.
@@ -358,12 +271,17 @@ func (p *GitHubProxy) recordInferenceSuccess() {
 	}
 }
 
-// GatewayHealth reports currently failing inference gateways.
+// GatewayHealth reports currently failing inference gateways and any GHE host
+// whose CA validation has not succeeded.
 func (p *GitHubProxy) GatewayHealth() []inferencehealth.GatewayStatus {
-	if p == nil || p.gatewayHealth == nil {
+	if p == nil {
 		return nil
 	}
-	return p.gatewayHealth.Snapshot()
+	var out []inferencehealth.GatewayStatus
+	if p.gatewayHealth != nil {
+		out = p.gatewayHealth.Snapshot()
+	}
+	return append(out, p.gheHealth()...)
 }
 
 // InferenceAuthError reports the current inference-backend auth-failure signal:
@@ -408,17 +326,26 @@ func (p *GitHubProxy) ClearInferenceRoute(agentName string) {
 // inference backend. Agents use ANTHROPIC_BASE_URL=http://127.0.0.1:18444
 // to reach this server instead of api.anthropic.com.
 func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
+	return p.inferenceTranslatorHandlerFor(p.translatorAgentName, p.translatorRefusalAttrs)
+}
+
+// inferenceTranslatorHandlerFor is the translator with the caller identified
+// by identify and a refusal described by refusalAttrs: the loopback listener
+// uses the socket owner's UID, the sandbox inference listener a per-kick key
+// (#19619).
+func (p *GitHubProxy) inferenceTranslatorHandlerFor(identify func(*http.Request) (string, bool), refusalAttrs func(*http.Request) []any) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		agentName, ok := p.translatorAgentName(r)
+		agentName, ok := identify(r)
 		if !ok {
 			p.logger.Warn("inference request from unidentified caller refused",
-				p.translatorRefusalAttrs(r)...)
+				refusalAttrs(r)...)
 			setTranslatorOutcome(r.Context(), outcomeUnidentifiedCaller)
 			http.Error(w, `{"type":"error","error":{"type":"authentication_error","message":"caller could not be identified"}}`, http.StatusUnauthorized)
 			return
 		}
+		p.noteInferenceRequest(agentName, r.Method, r.URL.Path)
 
 		p.logger.Info("inference request",
 			"agent", agentName,
@@ -456,6 +383,13 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 			return
 		}
 
+		// ADR-0027 P1 (hive#21093): one metadata-only usage row per inference
+		// request. The deferred finish covers every return below, including a
+		// cancelled or errored one, and emits exactly once. It is a no-op when
+		// no ledger is installed, and it changes no policy or total.
+		wireReq := p.beginWireUsage(agentName, route.Backend, route.Model, route.Backend)
+		defer wireReq.finish()
+
 		// Diagnostic: count tools in original Anthropic request.
 		var toolDiag struct {
 			Tools json.RawMessage `json:"tools"`
@@ -469,7 +403,7 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 		}
 		p.logger.Info("inference request body", "agent", agentName, "len", len(body), "tool_count", toolCount, "preview", truncateBytes(body, 200))
 
-		openaiBody, err := translateAnthropicToOpenAI(body, route.Model, route.MaxContextLen, resolveInferencePreamble(route, agentName))
+		openaiBody, streamRequested, err := translateInferenceRequestCompacting(body, route, agentName, p.newToolResultCompactor(route, agentName))
 		if err != nil {
 			p.logTranslateFailure(agentName, err)
 			p.recordAgentInferenceError(agentName, "translation error: "+err.Error(), 0)
@@ -477,7 +411,7 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 			return
 		}
 
-		upstreamURL := openAIChatCompletionsURL(route.Endpoint)
+		upstreamURL := config.LiteLLMChatCompletionsURL(route.Endpoint)
 		upstreamReq, err := http.NewRequestWithContext(r.Context(), "POST", upstreamURL, bytes.NewReader(openaiBody))
 		if err != nil {
 			http.Error(w, `{"type":"error","error":{"type":"api_error","message":"failed to create upstream request"}}`, http.StatusBadGateway)
@@ -500,25 +434,51 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 			http.Error(w, fmt.Sprintf(`{"type":"error","error":{"type":"api_error","message":"inference client setup failed: %s"}}`, err.Error()), http.StatusBadGateway)
 			return
 		}
+		// A streaming request gets its 200 and message_start now, and a ping
+		// whenever nothing else reaches the CLI, so the CLI's idle watchdogs
+		// see bytes while the upstream queues, reasons or retries (#19793).
+		var stream *anthropicStream
+		if streamRequested {
+			stream = startAnthropicSSE(w, route.Model)
+			stream.keepAlive(inferenceStreamPingInterval())
+			defer stream.Close()
+		}
+		// failStream ends a started stream with an SSE error event and
+		// reports whether it did; without one the caller answers with the
+		// HTTP status.
+		failStream := func(status int, msg string) bool {
+			if stream == nil {
+				return false
+			}
+			setTranslatorOutcome(r.Context(), outcomeUpstreamError)
+			stream.fail(status, msg)
+			return true
+		}
 		resp, err := client.Do(upstreamReq)
 		if err == nil {
-			resp, route = p.retryInferenceOnAuthFailure(r.Context(), client, route, agentName, upstreamURL, openaiBody, resp)
+			resp = retryInferenceOnOverload(r.Context(), p.logger, client, route, agentName, upstreamURL, openaiBody, resp, wireReq.attempt)
+			resp, route = p.retryInferenceOnAuthFailure(r.Context(), client, route, agentName, upstreamURL, openaiBody, resp, wireReq.attempt)
 		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled) {
 				p.logger.Debug("inference request canceled", "agent", agentName)
 				return
 			}
+			noteInferenceSendError(p.logger, agentName, route, err)
 			p.logger.Error("inference upstream failed", "agent", agentName, "url", upstreamURL, "error", err)
 			if p.gatewayHealth != nil {
 				p.gatewayHealth.RecordEndpointError(route.Backend, route.Endpoint, err, time.Now())
 			}
 			unreachableMsg := inferenceBackendUnreachableMessage(err, upstreamURL)
 			p.recordAgentInferenceError(agentName, unreachableMsg, 0)
-			http.Error(w, fmt.Sprintf(`{"type":"error","error":{"type":"api_error","message":"%s"}}`, jsonEscape(unreachableMsg)), http.StatusBadGateway)
+			if !failStream(http.StatusBadGateway, unreachableMsg) {
+				http.Error(w, fmt.Sprintf(`{"type":"error","error":{"type":"api_error","message":"%s"}}`, jsonEscape(unreachableMsg)), http.StatusBadGateway)
+			}
 			return
 		}
+		applyInferenceIdleTimeout(p.logger, resp, agentName, route)
 		defer func() { _ = resp.Body.Close() }()
+		wireReq.setProviderRequestID(wireProviderRequestID(resp.Header))
 
 		p.logger.Info("inference upstream response",
 			"agent", agentName,
@@ -528,23 +488,16 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			errBody, _ := io.ReadAll(resp.Body)
-			p.logger.Error("inference upstream error",
-				"agent", agentName,
-				"status", resp.StatusCode,
-				"url", upstreamURL,
-				"server", resp.Header.Get("Server"),
-				"body", truncateBytes(errBody, 500),
-			)
-			// A LiteLLM "team not allowed to access model" 403 carries the
-			// entitled set — cache it so the dashboard's model list narrows
-			// and its reconcile policy (#1848) can heal the agent.
-			p.recordInferenceError(route, agentName, resp.StatusCode, errBody)
+			p.recordInferenceResponseError(route, agentName, upstreamURL, resp, errBody)
 			backendMsg := inferenceBackendErrorMessage(resp.StatusCode, errBody, upstreamURL, resp.Header.Get("Server"))
 			p.recordAgentInferenceError(agentName, backendMsg, resp.StatusCode)
-			anthropicErr := fmt.Sprintf(`{"type":"error","error":{"type":"api_error","message":"%s"}}`,
-				jsonEscape(backendMsg))
+			status, errorType := inferenceAnthropicErrorStatus(resp.StatusCode, errBody)
+			if failStream(status, backendMsg) {
+				return
+			}
+			anthropicErr := fmt.Sprintf(`{"type":"error","error":{"type":"%s","message":"%s"}}`, errorType, jsonEscape(backendMsg))
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(resp.StatusCode)
+			w.WriteHeader(status)
 			_, _ = w.Write([]byte(anthropicErr))
 			return
 		}
@@ -557,24 +510,29 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 		isStreaming := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
 
 		if isStreaming {
-			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("Connection", "keep-alive")
-			w.WriteHeader(http.StatusOK)
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
+			if stream == nil {
+				// The upstream streams a response the CLI did not ask to
+				// stream: relay it as a stream, as before.
+				stream = startAnthropicSSE(w, route.Model)
 			}
-			usage, err := translateOpenAISSEToAnthropicUsage(resp.Body, w, route.Model)
+			usage, err := stream.relayOpenAISSE(resp.Body)
 			if err != nil {
 				p.logger.Error("inference SSE translation failed", "agent", agentName, "error", err)
+				setTranslatorOutcome(r.Context(), outcomeUpstreamError)
 			}
 			p.recordGatewayUsage(agentName, route.Model, usage)
+			wireReq.observeUsage(usage.Input, usage.Output, usage.Cached, 0)
+			if err == nil {
+				wireReq.succeed()
+			}
 			return
 		}
 
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
-			http.Error(w, `{"type":"error","error":{"type":"api_error","message":"failed to read inference response"}}`, http.StatusBadGateway)
+			if !failStream(http.StatusBadGateway, "failed to read inference response") {
+				http.Error(w, `{"type":"error","error":{"type":"api_error","message":"failed to read inference response"}}`, http.StatusBadGateway)
+			}
 			return
 		}
 
@@ -584,7 +542,21 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 			"preview", truncateBytes(respBody, 500),
 		)
 
-		p.recordGatewayUsage(agentName, route.Model, extractOpenAIUsageDetailed(respBody))
+		usage := extractOpenAIUsageDetailed(respBody)
+		p.recordGatewayUsage(agentName, route.Model, usage)
+		wireReq.observeUsage(usage.Input, usage.Output, usage.Cached, 0)
+
+		if stream != nil {
+			// The upstream answered the streaming request with one JSON
+			// body: send it as the rest of the stream.
+			if err := stream.relayOpenAIResponse(respBody, route.Model); err != nil {
+				p.logger.Error("inference translate response failed", "agent", agentName, "error", err)
+				setTranslatorOutcome(r.Context(), outcomeUpstreamError)
+				return
+			}
+			wireReq.succeed()
+			return
+		}
 
 		translated, err := translateOpenAIResponseToAnthropic(respBody, route.Model)
 		if err != nil {
@@ -598,6 +570,7 @@ func (p *GitHubProxy) inferenceTranslatorHandler() http.Handler {
 			"len", len(translated),
 			"preview", truncateBytes(translated, 500),
 		)
+		wireReq.succeed()
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -618,182 +591,4 @@ func (p *GitHubProxy) StartInferenceTranslator() error {
 		ReadHeaderTimeout: httpReadTimeout,
 	}
 	return server.ListenAndServe()
-}
-
-// handleAnthropicReroute performs MITM on an Anthropic API connection and
-// reroutes requests to a self-hosted vLLM/llm-d endpoint, translating
-// between Anthropic and OpenAI API formats.
-func (p *GitHubProxy) handleAnthropicReroute(conn net.Conn, r *http.Request, host, agentName string, route *InferenceRoute) {
-	p.logger.Info("inference reroute", "agent", agentName, "backend", route.Backend, "host", host)
-
-	if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
-		p.logger.Error("inference reroute: CONNECT response failed", "error", err)
-		return
-	}
-
-	tlsCert, err := p.forgeCert(host)
-	if err != nil {
-		p.logger.Error("inference reroute: forge cert failed", "host", host, "error", err)
-		return
-	}
-
-	tlsConn := tls.Server(conn, &tls.Config{
-		Certificates: []tls.Certificate{tlsCert},
-	})
-	_ = conn.SetDeadline(time.Now().Add(clientTLSHandshakeTimeout))
-	handshakeErr := tlsConn.Handshake()
-	_ = conn.SetDeadline(time.Time{})
-	if handshakeErr != nil {
-		p.logger.Warn("inference reroute: TLS handshake failed", "error", handshakeErr)
-		return
-	}
-	defer func() { _ = tlsConn.Close() }()
-
-	clientBuf := bufio.NewReader(tlsConn)
-	for {
-		_ = tlsConn.SetReadDeadline(time.Now().Add(httpReadTimeout))
-		req, err := http.ReadRequest(clientBuf)
-		_ = tlsConn.SetReadDeadline(time.Time{})
-		if err != nil {
-			p.logTimeout("inference reroute: client request read timed out", err, "agent", agentName)
-			return
-		}
-
-		p.handleInferenceRequest(tlsConn, req, agentName, route)
-	}
-}
-
-// handleInferenceRequest translates a single Anthropic API request and
-// forwards it to the inference backend.
-func (p *GitHubProxy) handleInferenceRequest(conn net.Conn, req *http.Request, agentName string, route *InferenceRoute) {
-	route = p.routeWithEntitledModel(routeWithCurrentKey(route), agentName)
-	_ = conn.SetReadDeadline(time.Now().Add(httpReadTimeout))
-	body, err := io.ReadAll(req.Body)
-	_ = conn.SetReadDeadline(time.Time{})
-	if req.Body != nil {
-		_ = req.Body.Close()
-	}
-	if err != nil {
-		p.logTimeout("inference reroute: request body read timed out", err, "agent", agentName)
-		p.writeHTTPError(conn, http.StatusBadGateway, "failed to read request body")
-		return
-	}
-
-	// Only POST /v1/messages is an inference call. The Claude Code CLI also
-	// sends telemetry batches, error reports, and count_tokens to this host;
-	// translating those bodies produced {"messages": null} and a gateway 400
-	// per call, charged against the provider's request rate limit.
-	if kind := classifyInferencePath(req.Method, req.URL.Path); kind != inferencePathMessages {
-		status, respBody := p.localInferenceResponse(kind, req.Method, req.URL.Path, body, agentName)
-		writeLocalInferenceResponse(conn, status, respBody)
-		return
-	}
-
-	openaiBody, err := translateAnthropicToOpenAI(body, route.Model, route.MaxContextLen, resolveInferencePreamble(route, agentName))
-	if err != nil {
-		p.logTranslateFailure(agentName, err)
-		p.recordAgentInferenceError(agentName, "translation error: "+err.Error(), 0)
-		p.writeHTTPError(conn, http.StatusBadGateway, "translation error: "+err.Error())
-		return
-	}
-
-	upstreamURL := openAIChatCompletionsURL(route.Endpoint)
-	upstreamReq, err := http.NewRequestWithContext(req.Context(), "POST", upstreamURL, bytes.NewReader(openaiBody))
-	if err != nil {
-		p.writeHTTPError(conn, http.StatusBadGateway, "failed to create upstream request")
-		return
-	}
-	upstreamReq.Header.Set("Content-Type", "application/json")
-	applyInferenceAuth(upstreamReq, route)
-
-	p.logger.Info("inference forward", "agent", agentName, "backend", route.Backend, "model", route.Model, "url", upstreamURL)
-
-	client, err := inferenceHTTPClient(route)
-	if err != nil {
-		p.logger.Error("inference client setup failed", "agent", agentName, "error", err)
-		p.writeHTTPError(conn, http.StatusBadGateway, "inference client setup failed: "+err.Error())
-		return
-	}
-	resp, err := client.Do(upstreamReq)
-	if err == nil {
-		resp, route = p.retryInferenceOnAuthFailure(req.Context(), client, route, agentName, upstreamURL, openaiBody, resp)
-	}
-	if err != nil {
-		p.logger.Error("inference upstream failed", "agent", agentName, "url", upstreamURL, "error", err)
-		if p.gatewayHealth != nil {
-			p.gatewayHealth.RecordEndpointError(route.Backend, route.Endpoint, err, time.Now())
-		}
-		unreachableMsg := inferenceBackendUnreachableMessage(err, upstreamURL)
-		p.recordAgentInferenceError(agentName, unreachableMsg, 0)
-		p.writeHTTPError(conn, http.StatusBadGateway, unreachableMsg)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(resp.Body)
-		p.logger.Error("inference upstream error", "agent", agentName, "status", resp.StatusCode, "url", upstreamURL, "server", resp.Header.Get("Server"), "body", truncateBytes(errBody, 500))
-		// Same entitlement capture as the HTTP translator path.
-		p.recordInferenceError(route, agentName, resp.StatusCode, errBody)
-		backendMsg := inferenceBackendErrorMessage(resp.StatusCode, errBody, upstreamURL, resp.Header.Get("Server"))
-		p.recordAgentInferenceError(agentName, backendMsg, resp.StatusCode)
-		anthropicErr := &http.Response{
-			StatusCode: resp.StatusCode,
-			ProtoMajor: 1,
-			ProtoMinor: 1,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body: io.NopCloser(strings.NewReader(fmt.Sprintf(
-				`{"type":"error","error":{"type":"api_error","message":"%s"}}`,
-				jsonEscape(backendMsg)))),
-		}
-		_ = anthropicErr.Write(conn)
-		return
-	}
-
-	// A 2xx means the gateway accepted the key — clear any latched
-	// inference-auth failure so a hive whose key was fixed self-heals.
-	p.recordInferenceSuccessFor(route)
-	p.clearAgentInferenceError(agentName)
-
-	isStreaming := strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream")
-
-	if isStreaming {
-		hdr := "HTTP/1.1 200 OK\r\n" +
-			"Content-Type: text/event-stream; charset=utf-8\r\n" +
-			"Cache-Control: no-cache\r\n" +
-			"Connection: keep-alive\r\n\r\n"
-		if _, err := conn.Write([]byte(hdr)); err != nil {
-			return
-		}
-		usage, err := translateOpenAISSEToAnthropicUsage(resp.Body, conn, route.Model)
-		if err != nil {
-			p.logger.Error("inference SSE translation failed", "agent", agentName, "error", err)
-		}
-		p.recordGatewayUsage(agentName, route.Model, usage)
-		return
-	}
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		p.writeHTTPError(conn, http.StatusBadGateway, "failed to read inference response")
-		return
-	}
-
-	p.recordGatewayUsage(agentName, route.Model, extractOpenAIUsageDetailed(respBody))
-
-	translated, err := translateOpenAIResponseToAnthropic(respBody, route.Model)
-	if err != nil {
-		p.logger.Error("inference translate response failed", "agent", agentName, "error", err)
-		p.writeHTTPError(conn, http.StatusBadGateway, "response translation error")
-		return
-	}
-
-	httpResp := &http.Response{
-		StatusCode: http.StatusOK,
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body:       io.NopCloser(bytes.NewReader(translated)),
-	}
-	_ = httpResp.Write(conn)
 }

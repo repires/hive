@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/hive/crux/agentmode"
 	"github.com/hivecommons/hive/crux/api/callback"
 	"github.com/hivecommons/hive/crux/toolapprove"
 )
@@ -66,6 +67,10 @@ type Set struct {
 	AppTokens *AppTokenWriter
 	Mint      AgentMint
 	Bob       *BobCredentials
+	// Knowledge is the sidecar's SetKnowledgeAdviser argument
+	// (hivecommons/hive#17157). It is inert until the hive's policy snapshot
+	// says the route is on.
+	Knowledge *KnowledgeAdviser
 }
 
 // New builds the adapters over caps. timeout bounds the calls made from
@@ -87,6 +92,7 @@ func New(caps callback.Capabilities, timeout time.Duration) *Set {
 	s.Mint = NewAgentMint(caps, timeout)
 	s.Bob = NewBobCredentials(caps, timeout)
 	s.Policy = NewPolicy(caps, timeout)
+	s.Knowledge = NewKnowledgeAdviser(caps, s.Policy.KnowledgeAdvise, 0)
 	s.Inference = NewInferenceRoutes(caps, timeout)
 	s.Mutation = NewMutationBoundary(caps)
 	return s
@@ -117,11 +123,11 @@ type TokenScoper struct {
 // to repos (bare repository names). A hive without a GitHub App answers
 // callback.ErrNotConfigured, which is the error the nil-App path gives
 // today; unreachable is callback.ErrUnavailable. Both fail the push.
-func (t TokenScoper) ScopedTokenForRepos(ctx context.Context, tier string, repos []string) (string, error) {
+func (t TokenScoper) ScopedTokenForRepos(ctx context.Context, tier agentmode.TokenTier, repos []string) (string, error) {
 	if t.caps == nil {
 		return "", errors.New("hivecap: no capabilities")
 	}
-	req := callback.MintTokenRequest{Agent: t.Agent, Tier: tier, Repos: repos}
+	req := callback.MintTokenRequest{Agent: t.Agent, Tier: string(tier), Repos: repos}
 	if t.TTL > 0 {
 		req.TTLSeconds = int(t.TTL / time.Second)
 	}
@@ -510,6 +516,14 @@ func (p *Policy) KickLogSource() string {
 		return *pol.KickLogSource
 	}
 	return ""
+}
+
+// KnowledgeAdvise reports whether the last snapshot says the hive serves POST
+// /v1/knowledge/advise. False without a snapshot, so a runtime that has not
+// heard from the hive (or talks to one that predates the route) never calls it.
+func (p *Policy) KnowledgeAdvise() bool {
+	pol, _ := p.Snapshot()
+	return pol.KnowledgeAdvise
 }
 
 // GatewayBackend is the SetGatewayBackendChecker predicate: backend names a

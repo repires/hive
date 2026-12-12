@@ -134,6 +134,14 @@ type repoItemDecisionRequest struct {
 	To string `json:"to,omitempty"`
 	// Reply with decision "model-reply" is the workflow model's verb.
 	Reply string `json:"reply,omitempty"`
+	// OverrideReason lets an approve / merge-now / queue-merge decision
+	// proceed past a writer's open change request (hivecommons/hive#20067).
+	// It is honoured only after the dashboard has shown the open change
+	// requests, and it is audited with them.
+	OverrideReason string `json:"override_reason,omitempty"`
+	// OverrideReviewIDs are the change requests the 409 showed. An override
+	// covers only those: one posted since answers 409 again.
+	OverrideReviewIDs []int64 `json:"override_review_ids,omitempty"`
 }
 
 // parseRepoItemSupersededBy resolves a "superseded by" reference the way an
@@ -256,6 +264,10 @@ type repoItemApproveFacts struct {
 	// to (a clanker-authored PR, hivecommons/hive#15159); "" when the
 	// hive's own author agent takes it.
 	ToContributor string
+	// HiveFixer says the relay confirmed the hive adopted the contributor's
+	// PR in place and owns its branch, so the hive's own fixer takes the
+	// direction (PullRequestDecisionEvent.AdoptedInPlace).
+	HiveFixer bool
 }
 
 // repoItemDecisionResult reads a recorded human decision into the shared
@@ -284,6 +296,8 @@ func repoItemDecisionResultWith(repoFull string, number int, itemType, decision,
 		out.Outcome = "Direction recorded as `/hive decision`: " + strings.TrimSuffix(strings.TrimSpace(comment), ".") + "."
 		if itemType == "pr" && strings.TrimSpace(facts.ToContributor) != "" {
 			out.Next = "Returned to @" + strings.TrimPrefix(strings.TrimSpace(facts.ToContributor), "@") + "'s hive with your direction; the row moves when it pushes a new head."
+		} else if itemType == "pr" && facts.HiveFixer {
+			out.Next = "The hive adopted this PR, so its own fixer pushes the change; the row moves when the new head lands."
 		} else if itemType == "pr" {
 			out.Next = "The author agent pushes a new head; the row moves when it lands."
 		} else {
@@ -414,6 +428,18 @@ func (s *Server) handleRepoItemDecision(w http.ResponseWriter, r *http.Request) 
 	gh := s.deps.GHClient
 	numStr := strconv.Itoa(number)
 
+	// An approve or merge decision states a writer's open change request
+	// first and goes through only with an audited override reason (#20067).
+	if itemType == "pr" && repoItemDecisionGatesChangeRequests(decision) {
+		if decision != repoItemDecisionApprove && !repoItemMergeDecisionAllowed(r) {
+			jsonError(w, "merger or owner access required to merge or queue a pull request", http.StatusForbidden)
+			return
+		}
+		if !s.clearChangeRequestsForDecision(ctx, w, r, repoFull, number, user, decision, body.OverrideReason, body.OverrideReviewIDs) {
+			return
+		}
+	}
+
 	switch decision {
 	case repoItemDecisionApprove, repoItemDecisionDirection:
 		if decision == repoItemDecisionDirection && comment == "" {
@@ -421,7 +447,7 @@ func (s *Server) handleRepoItemDecision(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if itemType == "pr" {
-			s.handlePullRequestDecision(ctx, w, repoFull, number, user, decision, comment)
+			s.handlePullRequestDecision(ctx, w, repoFull, number, user, s.dashboardActorFromRequest(r), decision, comment)
 			return
 		}
 		text := ""
@@ -579,6 +605,21 @@ func (s *Server) handleRepoItemDecision(w http.ResponseWriter, r *http.Request) 
 			jsonError(w, "adoption requires governor.labels.stage.adoption to be enabled on this hive", http.StatusConflict)
 			return
 		}
+		if decision == repoItemDecisionAdopt {
+			// The engine refuses a forced or requested adoption of a head
+			// that edits workflow files on every pass: say so now rather
+			// than answer "queued" (hivecommons/hive#23330).
+			fenced, err := s.repoItemAdoptWorkflowFenced(ctx, repoFull, number)
+			if err != nil {
+				jsonError(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			if fenced {
+				jsonStatusResponse(w, http.StatusOK, repoItemDecisionResponse{OK: true, Repo: repoFull, Number: number, Decision: decision, Status: rowActionRefused,
+					Result: repoItemAdoptWorkflowRefusedResult(repoFull, number)})
+				return
+			}
+		}
 		if body.Force && decision == repoItemDecisionAdopt {
 			s.handleRepoItemAdoptNow(ctx, w, repoFull, number, user, comment)
 			return
@@ -611,7 +652,7 @@ func (s *Server) handleRepoItemDecision(w http.ResponseWriter, r *http.Request) 
 			jsonError(w, "merger or owner access required to merge or queue a pull request", http.StatusForbidden)
 			return
 		}
-		s.handlePullRequestMergeDecision(ctx, w, repoFull, number, user, decision, comment)
+		s.handlePullRequestMergeDecision(ctx, w, repoFull, number, user, s.dashboardActorFromRequest(r), decision, comment)
 	default:
 		jsonError(w, "unknown decision; want approve, direction, model-reply, close-superseded, close-wontfix, close-read, close-issue, adopt, reroute, re-author, merge-now or queue-merge", http.StatusBadRequest)
 	}
@@ -630,7 +671,7 @@ func repoItemMergeDecisionAllowed(r *http.Request) bool {
 
 // handlePullRequestMergeDecision answers merge-now / queue-merge on a PR the
 // merge gate parked for a person (stage/090-ready-for-human-merge).
-func (s *Server) handlePullRequestMergeDecision(ctx context.Context, w http.ResponseWriter, repoFull string, number int, user, decision, comment string) {
+func (s *Server) handlePullRequestMergeDecision(ctx context.Context, w http.ResponseWriter, repoFull string, number int, user string, noteActor dashboardActor, decision, comment string) {
 	gh := s.deps.GHClient
 	numStr := strconv.Itoa(number)
 	state, err := gh.GetPRState(ctx, repoFull, number)
@@ -654,6 +695,34 @@ func (s *Server) handlePullRequestMergeDecision(ctx context.Context, w http.Resp
 	if strings.EqualFold(author, user) {
 		jsonError(w, "you opened this pull request; another maintainer has to merge it", http.StatusForbidden)
 		return
+	}
+	// The sentinel label is a person's gate, cleared only by a person who
+	// read the finding: Confirm safe (POST …/sentinel-confirm), or the row's
+	// Approve, whose dialog shows the finding. Merge-now merged straight through it and
+	// queue-merge answered a bare 502 from the approval guard; both now
+	// refuse before anything is admitted, commented or merged.
+	if on, err := s.pullRequestSentinelLabels(ctx, repoFull, number); err != nil {
+		jsonError(w, "reading the pull request labels: "+err.Error(), http.StatusBadGateway)
+		return
+	} else if len(on) > 0 {
+		jsonError(w, sentinelMergeRefusal(number, on[0]), http.StatusConflict)
+		return
+	}
+	// Queue-merge only promises a merge the sweep will perform. A PR on a
+	// configured human-merge path is refused by every sweep lane, so queueing
+	// it records an approval and a "hive merges it" note that never comes true
+	// (hivecommons/hive#21803). Refuse before anything is admitted or posted
+	// and point at the merge-now path.
+	if decision == repoItemDecisionQueueMerge {
+		matches, err := s.pullRequestHumanMergePathMatches(ctx, repoFull, number)
+		if err != nil {
+			jsonError(w, "checking the pull request against auto_merge.human_merge_paths: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		if len(matches) > 0 {
+			jsonError(w, humanMergePathQueueRefusal(number, matches), http.StatusConflict)
+			return
+		}
 	}
 	base := state.BaseRef
 	if base == "" {
@@ -679,6 +748,7 @@ func (s *Server) handlePullRequestMergeDecision(ctx context.Context, w http.Resp
 		released := append(repoItemApprovalReleased(event), "admitted")
 		label := gh.AutoMergeLabel()
 		s.audit.LogRecord(user, auditRepoItemDecisionQueue, auditDetail("repo", repoFull, "number", numStr, "type", "pr", "head", state.HeadSHA, "author", author, "label", label, "admitted_by", admitted, "review_submitted", strconv.FormatBool(queued.ReviewSubmitted)), "", repoFull, number)
+		s.noteApprovalReleased(ctx, repoFull, number, noteActor, released)
 		s.invalidateStageTrackerForWebhook()
 		status := "queued-for-merge"
 		result := repoItemDecisionResult(repoFull, number, "pr", decision, comment, "", label, nil)
@@ -739,6 +809,60 @@ func (s *Server) handlePullRequestMergeDecision(ctx context.Context, w http.Resp
 		Result: repoItemDecisionResult(repoFull, number, "pr", decision, comment, "", base, nil)})
 }
 
+// pullRequestSentinelLabels reads the PR's labels live (not the cached PR
+// detail GetPRState may answer from) and returns the sentinel labels on it.
+func (s *Server) pullRequestSentinelLabels(ctx context.Context, repoFull string, number int) ([]string, error) {
+	owner, name, ok := strings.Cut(repoFull, "/")
+	if !ok {
+		return nil, fmt.Errorf("repository %q is not owner/name", repoFull)
+	}
+	pr, _, err := s.deps.GHClient.GoGitHub().PullRequests.Get(ghpkg.WithRESTCaller(ctx, "hive:merge_decision_sentinel"), owner, name, number)
+	if err != nil {
+		return nil, err
+	}
+	labels := make([]string, 0, len(pr.Labels))
+	for _, l := range pr.Labels {
+		labels = append(labels, l.GetName())
+	}
+	return sentinelLabelsOn(labels, s.sentinelLabel()), nil
+}
+
+// pullRequestHumanMergePathMatches returns the changed files of the PR that
+// match auto_merge.human_merge_paths for its repo. An unconfigured repo costs
+// no API call; a configured repo whose complete file list cannot be read
+// returns an error (fail closed, like the sweeps).
+func (s *Server) pullRequestHumanMergePathMatches(ctx context.Context, repoFull string, number int) ([]string, error) {
+	if s.deps == nil || s.deps.Config == nil {
+		return nil, nil
+	}
+	patterns := s.deps.Config.AutoMerge.HumanMergePathsFor(repoFull)
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	owner, name, ok := strings.Cut(repoFull, "/")
+	if !ok {
+		return nil, fmt.Errorf("repository %q is not owner/name", repoFull)
+	}
+	client := s.deps.GHClient.GoGitHub()
+	pr, _, err := client.PullRequests.Get(ghpkg.WithRESTCaller(ctx, "hive:merge_decision_human_paths"), owner, name, number)
+	if err != nil {
+		return nil, err
+	}
+	return ghpkg.PRHumanMergePathMatches(ghpkg.WithRESTCaller(ctx, "hive:merge_decision_human_paths"), client, owner, name, pr, patterns)
+}
+
+// humanMergePathQueueRefusal is the 409 queue-merge answers on a PR the hive
+// will not merge itself.
+func humanMergePathQueueRefusal(number int, matches []string) string {
+	return fmt.Sprintf("the hive cannot merge #%d: it changes %s, listed in %s for this repo, so a person must merge it; use Merge as maintainer (merge-now) instead", number, strings.Join(matches, ", "), ghpkg.HumanMergePathsConfigKey)
+}
+
+// sentinelMergeRefusal is the 409 a merge decision answers on a PR wearing
+// the sentinel label.
+func sentinelMergeRefusal(number int, label string) string {
+	return fmt.Sprintf("#%d carries the %s label: confirm the sentinel finding first (Confirm safe on the row); merging or queueing never clears or bypasses it", number, label)
+}
+
 // renderRepoItemDecisionMergeComment is the attributed note left on the PR
 // before the hive's App merges it for the operator.
 func renderRepoItemDecisionMergeComment(user, comment string) string {
@@ -780,8 +904,13 @@ func renderRepoItemDecisionReauthorComment(user, comment string) string {
 	return body
 }
 
+// approvalIncompleteStatus is the response status of an approval whose
+// GitHub side effects (park label removal, relayed commands) failed after
+// retries.
+const approvalIncompleteStatus = "approval-recorded-incomplete"
+
 // handlePullRequestDecision answers approve / direction on a pull request.
-func (s *Server) handlePullRequestDecision(ctx context.Context, w http.ResponseWriter, repoFull string, number int, user, decision, comment string) {
+func (s *Server) handlePullRequestDecision(ctx context.Context, w http.ResponseWriter, repoFull string, number int, user string, noteActor dashboardActor, decision, comment string) {
 	gh := s.deps.GHClient
 	numStr := strconv.Itoa(number)
 	var (
@@ -790,8 +919,10 @@ func (s *Server) handlePullRequestDecision(ctx context.Context, w http.ResponseW
 	)
 	var released []string
 	stage, commandsSkipped, reportingError := "", "", ""
+	var parkOpen []string
 	sentinelOpen, prow, prowRejected := false, false, false
 	toContributor := ""
+	hiveFixer := false
 	if decision == repoItemDecisionApprove {
 		var event ghpkg.PullRequestApprovalEvent
 		event, err = gh.RecordOperatorPullRequestApprovalWith(ctx, repoFull, number, user, ghpkg.PullRequestApprovalOptions{
@@ -802,11 +933,11 @@ func (s *Server) handlePullRequestDecision(ctx context.Context, w http.ResponseW
 		head = event.HeadSHA
 		released, stage, sentinelOpen, prow = repoItemApprovalReleased(event), event.Stage, event.SentinelLabelOpen, event.ProwManaged
 		commandsSkipped, prowRejected = event.CommandsSkipped, event.ProwRejected
-		reportingError = event.ReportingError
+		reportingError, parkOpen = event.ReportingError, event.ParkLabelsOpen
 	} else {
 		var event ghpkg.PullRequestDecisionEvent
 		event, err = gh.RecordOperatorPullRequestDecision(ctx, repoFull, number, user, comment, repoItemDecisionChangeRequests())
-		head, toContributor = event.HeadSHA, event.ToContributor
+		head, toContributor, hiveFixer = event.HeadSHA, event.ToContributor, event.AdoptedInPlace
 	}
 	switch {
 	case errors.Is(err, ghpkg.ErrPullRequestNotFound):
@@ -841,12 +972,26 @@ func (s *Server) handlePullRequestDecision(ctx context.Context, w http.ResponseW
 		}
 	}
 	s.audit.LogRecord(user, action, auditDetail("repo", repoFull, "number", numStr, "type", "pr", "head", head, "decision", comment, "released", strings.Join(released, ","), "stage", stage, "admitted_by", admitted, "commands_skipped", commandsSkipped, "to_contributor", toContributor), "", repoFull, number)
+	if decision == repoItemDecisionApprove {
+		s.noteApprovalReleased(ctx, repoFull, number, noteActor, released)
+	}
 	result := repoItemDecisionResultWith(repoFull, number, "pr", decision, comment, "", "", repoItemApproveFacts{
-		User: user, Released: released, Stage: stage, SentinelOpen: sentinelOpen, SentinelLabel: s.sentinelLabel(), SoakMinutes: s.approveSoakMinutes(admitted != ""), Prow: prow, CommandsSkipped: commandsSkipped != "", ProwRejected: prowRejected, ToContributor: toContributor,
+		User: user, Released: released, Stage: stage, SentinelOpen: sentinelOpen, SentinelLabel: s.sentinelLabel(), SoakMinutes: s.approveSoakMinutes(admitted != ""), Prow: prow, CommandsSkipped: commandsSkipped != "", ProwRejected: prowRejected, ToContributor: toContributor, HiveFixer: hiveFixer,
 	})
 	if reportingError != "" {
 		s.audit.LogRecord(user, auditRepoItemDecisionApprove+"_reporting_failed", auditDetail("repo", repoFull, "number", numStr, "head", head, "error", reportingError), "", repoFull, number)
 		result.Next = "Native approval is recorded; external reporting is incomplete: " + reportingError + ". Current merge gates still apply."
+		if decision == repoItemDecisionApprove {
+			// The approval did not reach GitHub in full: never word it as
+			// queued, and tell the person to click again to reconcile.
+			status = approvalIncompleteStatus
+			result.Outcome = "Approval of #" + numStr + " recorded in hive, but NOT applied on GitHub"
+			if len(parkOpen) > 0 {
+				result.Outcome += ": still wearing " + strings.Join(parkOpen, ", ")
+			}
+			result.Outcome += "."
+			result.Next = "Not queued for merge: " + reportingError + ". Approve again to retry the label removal and the `/lgtm` + `/approve` comments."
+		}
 	}
 	var rebase *StageTrackerRebase
 	if decision == repoItemDecisionApprove {
@@ -871,7 +1016,16 @@ func (s *Server) handlePullRequestDecision(ctx context.Context, w http.ResponseW
 // is merely behind, otherwise the fixer's rebase-resolve task on the next
 // router pass (the episode carries the operator as requester so the router
 // lists the PR whoever opened it, as long as the hive can push to it).
+// A dependency bot's branch (ghpkg.DependencyBotBranch) gets no episode:
+// the bot rebases it itself, a hive push would stop it doing so for good,
+// and the router never hands such a request to a fixer. nil then.
 func (s *Server) queueRebaseOnApprove(ctx context.Context, repoFull string, number int, user, head string, ms ghpkg.PRMergeState) *StageTrackerRebase {
+	if ghpkg.DependencyBotBranch(ms.HeadRef, ms.Author) {
+		if s.logger != nil {
+			s.logger.Info("approve on a dependency bot's PR that needs a rebase: left to the bot", "repo", repoFull, "number", number, "actor", user, "head", head, "head_ref", ms.HeadRef, "author", ms.Author, "mergeable_state", ms.MergeableState)
+		}
+		return nil
+	}
 	gh := s.deps.GHClient
 	now := rebaseMergeNow()
 	a := rebaseAttemptsStore().Request(repoFull, number, head, user, now)
@@ -894,6 +1048,21 @@ func (s *Server) queueRebaseOnApprove(ctx context.Context, repoFull string, numb
 // and the one-click upgrade to "Rebase, then merge as maintainer".
 func approveNeedsRebaseResult(out *RowActionResult, number int, ms ghpkg.PRMergeState, rebase *StageTrackerRebase) {
 	base := nonEmptyString(ms.BaseRef, "its base branch")
+	if ghpkg.DependencyBotBranch(ms.HeadRef, ms.Author) {
+		// No rebase was queued (queueRebaseOnApprove): the bot keeps its
+		// own branch current. Rebase-then-merge stays on offer; a hive
+		// rebase followed straight by the merge strands nothing.
+		state := "is behind"
+		if ms.Conflicting() {
+			state = "conflicts with"
+		}
+		out.Outcome = fmt.Sprintf("Approved: #%d %s %s. A dependency bot owns this branch and rebases it itself, so hive does not rebase it.", number, state, base)
+		out.Next = "Once the bot's rebased head is green the gate takes it; if the bot stalls, hive asks it to rebase or hands the PR to a person. To have hive rebase it and merge it right away instead:"
+		opt := decisionOption(decisionActionMergeNow, rebaseMergeFollowThroughLabel, true, "")
+		opt.Consequence = rebaseMergeFollowThroughConsequence(number, ms.BaseRef)
+		out.Options = []StageTrackerDecisionOption{opt}
+		return
+	}
 	attempt := ""
 	if rebase != nil && !rebase.Exhausted {
 		attempt = fmt.Sprintf(" (attempt %d/%d)", rebase.Attempt, rebase.Max)

@@ -348,6 +348,8 @@ func TestGenerateCAProperties(t *testing.T) {
 func TestForwardPlainDirectSuccess(t *testing.T) {
 	// Create a mock upstream server
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assertRelayHeaderHygiene(t, r.Header, relayTestRequestHeaders())
+		setRelayTestResponseHeaders(w.Header())
 		w.Header().Set("X-Test", "passed")
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("upstream response"))
@@ -360,9 +362,11 @@ func TestForwardPlainDirectSuccess(t *testing.T) {
 	// successful relay, so it runs with the operator opt-in lifted.
 	p.allowPrivateForward = true
 	clientConn, proxyClient := net.Pipe()
+	defer proxyClient.Close()
 	defer clientConn.Close()
 
 	req, _ := http.NewRequest("GET", upstream.URL+"/test", nil)
+	req.Header = relayTestRequestHeaders()
 	go p.forwardPlainDirect(proxyClient, req)
 
 	resp, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
@@ -372,6 +376,7 @@ func TestForwardPlainDirectSuccess(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want 200", resp.StatusCode)
 	}
+	assertRelayResponseHeaderHygiene(t, resp)
 	body, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(body), "upstream response") {
 		t.Errorf("body = %q, expected 'upstream response'", body)
@@ -501,6 +506,34 @@ func TestHandleConnHTTPRequest(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want 200 — handleConn must route a non-CONNECT request to forwardPlainDirect", resp.StatusCode)
+	}
+}
+
+func TestHandleConnRejectsOriginForm(t *testing.T) {
+	var logs bytes.Buffer
+	p := newTestProxy()
+	p.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	client, server := net.Pipe()
+	defer client.Close()
+	go p.handleConn(server)
+
+	if _, err := fmt.Fprint(client, "GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "absolute URL") {
+		t.Fatalf("response = %d %q, want 400 explaining absolute URL", resp.StatusCode, body)
+	}
+	if strings.Contains(logs.String(), "proxy: plain HTTP forward failed") {
+		t.Fatalf("origin-form request reported as an upstream failure: %s", logs.String())
 	}
 }
 
@@ -892,7 +925,7 @@ func TestRepoFilterAllowedDELETE(t *testing.T) {
 
 func TestTranslateAnthropicToOpenAINoSystem(t *testing.T) {
 	body := `{"model":"claude","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`
-	result, err := translateAnthropicToOpenAI([]byte(body), "target-model", 0, "")
+	result, _, err := translateAnthropicToOpenAI([]byte(body), "target-model", 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -909,7 +942,7 @@ func TestTranslateAnthropicToOpenAINoSystem(t *testing.T) {
 }
 
 func TestTranslateAnthropicToOpenAIInvalidJSON(t *testing.T) {
-	_, err := translateAnthropicToOpenAI([]byte("not json"), "model", 0, "")
+	_, _, err := translateAnthropicToOpenAI([]byte("not json"), "model", 0, "")
 	if err == nil {
 		t.Error("expected error for invalid JSON")
 	}
@@ -917,7 +950,7 @@ func TestTranslateAnthropicToOpenAIInvalidJSON(t *testing.T) {
 
 func TestTranslateAnthropicToOpenAIEmptySystem(t *testing.T) {
 	body := `{"model":"claude","max_tokens":100,"system":"","messages":[{"role":"user","content":"hi"}]}`
-	result, err := translateAnthropicToOpenAI([]byte(body), "model", 0, "")
+	result, _, err := translateAnthropicToOpenAI([]byte(body), "model", 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}

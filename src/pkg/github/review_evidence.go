@@ -55,6 +55,11 @@ type ReviewEvidenceSettings struct {
 	Enabled        bool
 	SigningKeyFile string
 	Policy         evidence.Policy
+	// Complexity records the advisory per-head complexity delta
+	// (evidence.complexity, hivecommons/hive#21516); StaticAnalysis also
+	// runs go vet and staticcheck on the base and head trees for it.
+	Complexity     bool
+	StaticAnalysis bool
 }
 
 // SetReviewEvidence wires the evidence.* settings. Read through a func so a
@@ -132,6 +137,9 @@ type reviewEvidenceUpdate struct {
 	actions  []evidence.Action
 	ci       *evidence.CI
 	signals  review.ConfidenceSignals
+	// complexity is the advisory complexity delta for the head
+	// (hivecommons/hive#21516); recorded once, never overwritten.
+	complexity *evidence.ComplexityDelta
 }
 
 // recordReviewEvidence adds what the relay just recorded to the evidence
@@ -283,7 +291,14 @@ func (c *Client) upsertReviewEvidence(repo string, number int, head string, u re
 	case errors.Is(err, os.ErrNotExist):
 		pr := fetchPR()
 		if pr == nil {
-			c.logger.Warn("review evidence: PR metadata unavailable, bundle not started",
+			// The merge-eligibility poll retries every cycle while the PR GET
+			// keeps failing (already warned where it failed), so warn once per
+			// head and drop repeats to debug (hivecommons/hive#22207).
+			level := slog.LevelWarn
+			if _, seen := evidenceMetadataUnavailable.LoadOrStore(path, struct{}{}); seen {
+				level = slog.LevelDebug
+			}
+			c.logger.Log(context.Background(), level, "review evidence: PR metadata unavailable, bundle not started",
 				slog.String("repo", repo), slog.Int("number", number), slog.String("head", head))
 			return
 		}
@@ -298,6 +313,7 @@ func (c *Client) upsertReviewEvidence(repo string, number int, head string, u re
 				slog.String("repo", repo), slog.Int("number", number), slog.String("head", head))
 			return
 		}
+		evidenceMetadataUnavailable.Delete(path)
 		b = c.newReviewEvidenceBundle(repo, number, head, pr, policy, now)
 		// A bundle started after the PR already merged (the merge path ran
 		// before the first review wrote one, or someone else merged) would
@@ -352,6 +368,10 @@ func (c *Client) upsertReviewEvidence(repo string, number int, head string, u re
 			b.HumanActions = append(b.HumanActions, a)
 			changed = true
 		}
+	}
+	if u.complexity != nil && b.ComplexityDelta == nil {
+		b.ComplexityDelta = u.complexity
+		changed = true
 	}
 	if u.ci != nil && b.Merge == nil &&
 		(b.CI.CapturedAt.IsZero() || b.CI.Status != u.ci.Status || !sameEvidenceChecks(b.CI.Checks, u.ci.Checks)) {
@@ -572,6 +592,11 @@ func containsSentinelFinding(have []evidence.SentinelFinding, f evidence.Sentine
 	}
 	return false
 }
+
+// evidenceMetadataUnavailable remembers bundle paths whose start was already
+// refused for want of PR metadata, so the poll loop's retries log at debug.
+// An entry is dropped once that bundle starts.
+var evidenceMetadataUnavailable sync.Map
 
 // evidenceWriteDenied remembers PR directories whose write already failed with a permission
 // error; every new head SHA is a new path in the same unwritable directory.

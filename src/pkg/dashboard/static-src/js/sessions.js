@@ -64,8 +64,9 @@
       'aborted': 'Voice note stopped before any text was recognised.'
     });
 
-    let _sessionsData = { enabled: false, sessions: [], vendors: [], limits: {}, workspace: {} };
+    let _sessionsData = { enabled: false, sessions: [], vendors: [], limits: {}, workspace: {}, publish: false };
     let _sessionsRole = '';
+    let _sessionsUser = '';
     let _sessionsSelected = '';
     let _sessionsCollapsed = {};
     let _sessionsLoaded = false;
@@ -83,6 +84,14 @@
     // "Seed from..." providers) register {id, label, title, run(ctx)} here and
     // get an entry in the bar's "More" menu. Empty registry renders no menu.
     const SESSIONS_INPUT_ACTIONS = [];
+    // Publish (POST /api/sessions/{id}/publish-request, #22045): the session
+    // hands its RFC over as .hive/outbound/publish-NAME.json and the person
+    // clicking Publish in the dashboard is the confirmation. Offered only when
+    // GET /api/sessions says dashboard.sessions.publish is on; off, the
+    // guidance keeps the manual path (`spektacular publish <name>` with the
+    // person's own login) and the dashboard offers nothing.
+    const SESSIONS_PUBLISH_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+    const SESSIONS_PUBLISH_NAME_MAX = 100;
 
     // ── Pure helpers (unit-tested) ──
     function sessionsRoleCanWrite(role) {
@@ -108,10 +117,36 @@
     function sessionsExistingGroups(sessions) {
       return sessionsGroupSessions(sessions).map(function(g) { return g.group; }).filter(Boolean);
     }
+    // The wanted tab while it exists. Once it is gone (closed, deleted, or a
+    // stale id), prefer a live session so the view never silently lands on
+    // an ended one (whose Start again could then be mistaken for New session);
+    // with nothing live, select none and the pane says so. With nothing
+    // wanted at all, the first session is fine.
     function sessionsPickSelected(sessions, wanted) {
-      const list = sessions || [];
-      if (wanted && list.some(function(s) { return s && s.id === wanted; })) return wanted;
-      return list.length && list[0] ? list[0].id : '';
+      const list = (sessions || []).filter(Boolean);
+      if (wanted && list.some(function(s) { return s.id === wanted; })) return wanted;
+      const live = list.find(function(s) { return sessionsIsLive(s); });
+      if (live) return live.id;
+      if (wanted) return '';
+      return list.length ? list[0].id : '';
+    }
+    // What to say when the tab being viewed left the list without the user
+    // deleting it here ('' when nothing needs saying), so a switch of tab is
+    // never silent.
+    function sessionsSelectionGoneText(prev, sessions, next) {
+      if (!prev || !prev.id || prev.status === SESSIONS_STATUS_DELETING) return '';
+      const list = (sessions || []).filter(Boolean);
+      if (list.some(function(s) { return s.id === prev.id; })) return '';
+      const gone = 'Session ' + (prev.name || prev.id) + ' is no longer listed';
+      const to = list.find(function(s) { return s.id === next; });
+      return to ? gone + '; now showing ' + (to.name || to.id) + '.' : gone + '. Pick a tab or start a new session.';
+    }
+    // Start again copies these settings from the ended session; the confirm
+    // dialog names each of them (sharing especially) before anything starts.
+    function sessionsRestartText(s) {
+      const share = s.shared ? 'shared with the team (read-write users can watch and type)' : 'private to you and the hive owners';
+      return 'This creates a new ' + (s.vendor || 'CLI') + ' session copying this ended session\'s settings: name ' + (s.name || s.id)
+        + ', ' + (s.group ? 'group ' + s.group : 'no group') + ', ' + share + '. The ended session and its scrollback stay. To choose different settings, use + New session instead.';
     }
     // Flat tab order as rendered (group order, then session order), used for arrow keys.
     function sessionsTabOrder(sessions, collapsed, selected) {
@@ -282,6 +317,31 @@
       if (max > 0 && running >= max) return { ok: false, reason: 'This hive is at its limit of ' + max + ' running sessions. Close one first.' };
       return { ok: true, reason: '' };
     }
+    // The Publish action: the hive has dashboard.sessions.publish on, the
+    // caller has a write role and created the session (the server enforces
+    // all of it again), and the session has a repository to publish to.
+    function sessionsCanPublish(data, role, user, session) {
+      if (!data || data.publish !== true || !sessionsRoleCanWrite(role) || !session || !session.workspace_repo) return false;
+      if (session.status !== SESSIONS_STATUS_RUNNING && session.status !== SESSIONS_STATUS_ENDED) return false;
+      return !user || session.creator === user;
+    }
+    function sessionsCheckPublishName(name) {
+      const n = String(name || '').trim();
+      if (!n) return 'Enter the name of the spec the session handed over.';
+      if (n.length > SESSIONS_PUBLISH_NAME_MAX || !SESSIONS_PUBLISH_NAME_PATTERN.test(n)) return 'Use letters, digits, dot, dash or underscore (up to ' + SESSIONS_PUBLISH_NAME_MAX + ' characters), starting with a letter or digit.';
+      return true;
+    }
+    // One line for the toast from the 201 {publish: {repo, push, rfc, children}}.
+    function sessionsPublishResultText(pub) {
+      const p = pub || {};
+      const children = Array.isArray(p.children) ? p.children.length : 0;
+      const filed = [];
+      if (p.rfc && p.rfc.number) filed.push('RFC #' + p.rfc.number + (p.rfc.existed ? ' (already open)' : ''));
+      if (children) filed.push(children + ' child issue' + (children === 1 ? '' : 's'));
+      let text = 'Published to ' + (p.repo || 'the session\'s repository') + (filed.length ? ': ' + filed.join(' and ') : '');
+      if (p.push && p.push.branch) text += '; pushed ' + p.push.branch;
+      return text + '.';
+    }
     // Where a session's CLI runs: the hive's shared checkout (repo + path) or,
     // without one, the session's own empty directory.
     function sessionsWorkspaceLabel(ws) {
@@ -401,22 +461,26 @@
         const resp = await fetch('/api/role');
         const data = await resp.json();
         _sessionsRole = data.role || '';
-      } catch (e) { _sessionsRole = ''; }
+        _sessionsUser = data.user || '';
+      } catch (e) { _sessionsRole = ''; _sessionsUser = ''; }
     }
     async function loadSessions() {
+      let prevSelected = null;
       try {
         const resp = await fetch(SESSIONS_API, { headers: sessionsHeaders(false), credentials: 'same-origin', cache: 'no-store' });
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const data = await resp.json();
+        prevSelected = sessionsSelectedSession();
         _sessionsData = {
           enabled: data.enabled === true,
           sessions: Array.isArray(data.sessions) ? data.sessions : [],
           vendors: Array.isArray(data.vendors) ? data.vendors : [],
           limits: data.limits || {},
           workspace: data.workspace || {},
+          publish: data.publish === true,
         };
       } catch (e) {
-        if (!_sessionsLoaded) _sessionsData = { enabled: false, sessions: [], vendors: [], limits: {}, workspace: {} };
+        if (!_sessionsLoaded) _sessionsData = { enabled: false, sessions: [], vendors: [], limits: {}, workspace: {}, publish: false };
         else return;
       }
       const wasEnabled = sessionsIsEnabled();
@@ -427,6 +491,8 @@
       if (!_sessionsRole) await sessionsLoadRole();
       sessionsSettleDeletes(_sessionsData.sessions);
       _sessionsSelected = sessionsPickSelected(_sessionsData.sessions, sessionsClaimFocus(_sessionsData.sessions) || _sessionsSelected || sessionsStoreGet(SESSIONS_SELECTED_KEY));
+      const goneText = sessionsSelectionGoneText(prevSelected, _sessionsData.sessions, _sessionsSelected);
+      if (goneText) showToast(goneText, 'info');
       renderSessions();
     }
     // Deep link: #section-sessions-section?session=<id> opens the section
@@ -459,9 +525,11 @@
       dashboardSetInterval('sessions-poll', loadSessions, SESSIONS_POLL_MS);
     }
 
-    // ── Visibility: Inception (spek) shows only while sessions are enabled ──
+    // ── Visibility: Inception (spek) shows while sessions are enabled, and
+    // whenever meeting drafts wait for approval, so an approval request is
+    // reachable even with terminal sessions off (meeting-drafts.js). ──
     function sessionsApplyVisibility() {
-      const on = sessionsIsEnabled();
+      const on = sessionsIsEnabled() || (window._meetingDraftsPending || 0) > 0;
       const el = document.getElementById('sessions-section');
       if (el) el.hidden = !on;
       const nav = document.querySelector('.oc-nav-item[data-section="sessions-section"]');
@@ -471,7 +539,7 @@
       }
       if (on) {
         if (typeof refreshSectionCardShell === 'function') refreshSectionCardShell('sessions-section');
-        sessionsStartPolling();
+        if (sessionsIsEnabled()) sessionsStartPolling();
       }
     }
 
@@ -530,7 +598,7 @@
       const can = sessionsCanCreate(_sessionsRole, _sessionsData);
       return '<div class="sessions-toolbar"><div id="sessions-tabs" class="sessions-tabs" role="tablist" aria-label="Inception (spek) sessions">' + sessionsTabsHtml() + '</div>'
         + (typeof inboxRecordShortcutHtml === 'function' ? inboxRecordShortcutHtml() : '')
-        + '<button type="button" class="hv-btn btn-primary btn-sm sessions-new-btn" data-action="sessionsToggleNew"' + (can.ok ? '' : ' disabled title="' + esc(can.reason) + '"') + '>+ New session</button></div>'
+        + '<button type="button" class="hv-btn btn-primary btn-sm sessions-new-btn" data-action="sessionsOpenNew" aria-controls="sessions-new" aria-expanded="' + (_sessionsNewOpen && can.ok ? 'true' : 'false') + '"' + (can.ok ? '' : ' disabled title="' + esc(can.reason) + '"') + '>+ New session</button></div>'
         + '<div id="sessions-new" class="sessions-new" role="group" aria-label="New session"' + (_sessionsNewOpen && can.ok ? '' : ' hidden') + '>' + (_sessionsNewOpen && can.ok ? sessionsNewFormHtml() : '') + '</div>';
     }
     // The keyboard button and the "watching" badge of a running session.
@@ -561,6 +629,7 @@
         ? '<details class="sessions-menu"><summary class="hv-btn btn-secondary btn-sm" aria-label="Session actions">⋯</summary><div class="sessions-menu-items">'
           + '<button type="button" data-action="sessionsRename" data-arg0="' + esc(s.id) + '">Rename</button>'
           + '<button type="button" data-action="sessionsRegroup" data-arg0="' + esc(s.id) + '">Change group</button>'
+          + (sessionsCanPublish(_sessionsData, _sessionsRole, _sessionsUser, s) ? '<button type="button" data-action="sessionsPublish" data-arg0="' + esc(s.id) + '" title="File the RFC and child issues this session handed over in ' + esc(s.workspace_repo) + ', with the hive\'s credential">Publish spec…</button>' : '')
           + closeItem + '</div></details>'
         : '';
       return '<div class="sessions-pane-head"><span class="sessions-pane-title">' + esc(s.name || s.id) + '</span>'
@@ -639,15 +708,15 @@
       if (mode === 'ended') {
         const failedResume = s.error ? ' ' + sessionsStatusText(s) : '';
         const idAttr = esc(s.id);
-        const restartBtn = function(cls) { return ' <button type="button" class="hv-btn ' + cls + ' btn-sm" data-action="sessionsRestart" data-arg0="' + idAttr + '">Start again</button>'; };
+        const restartBtn = function(cls) { return ' <button type="button" class="hv-btn ' + cls + ' btn-sm" data-action="sessionsRestart" data-arg0="' + idAttr + '" title="' + esc(sessionsRestartText(s)) + '">Start again…</button>'; };
         let actions = '';
         let lead = 'This session has ended (the hive restarted or the process exited). Scrollback below is the last output.';
         if (s.resumable) {
           actions = can ? ' <button type="button" class="hv-btn btn-primary btn-sm" data-action="sessionsResume" data-arg0="' + idAttr + '">Resume</button>' + restartBtn('btn-secondary') : '';
         } else {
           // The CLI left no conversation to continue, so Resume would only 409.
-          lead = 'This session has ended and cannot be resumed (the CLI left no conversation to continue). Start again opens a fresh ' + (s.vendor || 'CLI') + ' session with the same name and group; the scrollback below stays.';
-          actions = can ? restartBtn('btn-primary') : '';
+          lead = 'This session has ended and cannot be resumed (the CLI left no conversation to continue). Start again opens a fresh ' + (s.vendor || 'CLI') + ' session with the same name, group and sharing (you confirm first); the scrollback below stays.';
+          actions = can ? restartBtn('btn-secondary') : '';
         }
         note = deleteFailed + '<div class="sessions-note">' + esc(lead) + esc(failedResume) + actions + '</div>';
       } else {
@@ -717,6 +786,7 @@
       const empty = document.getElementById('sessions-empty');
       empty.hidden = sessions.length > 0;
       empty.textContent = sessions.length ? '' : 'No sessions yet. Start one with “New session” to run a CLI agent here; everyone on this hive can watch or join it.';
+      if (sessions.length && !sessionsSelectedSession()) { empty.hidden = false; empty.textContent = 'No session selected. Pick a tab above, or start one with “New session”.'; }
       const liveIds = {};
       sessions.forEach(function(s) { liveIds[s.id] = true; sessionsEnsurePane(s); });
       Array.prototype.forEach.call(document.querySelectorAll('#sessions-panes .sessions-pane'), function(pane) {
@@ -850,6 +920,14 @@
       sessionsStoreSet(SESSIONS_COLLAPSED_KEY, JSON.stringify(_sessionsCollapsed));
       renderSessions();
     }
+    // "+ New session" always opens the form (its Cancel closes it), so a
+    // second click never looks like the flow did nothing.
+    function sessionsOpenNew() {
+      _sessionsNewOpen = true;
+      renderSessions();
+      const name = document.getElementById('sessions-new-name');
+      if (name) name.focus();
+    }
     function sessionsToggleNew() {
       _sessionsNewOpen = !_sessionsNewOpen;
       renderSessions();
@@ -922,11 +1000,13 @@
       } catch (e) { showToast('Could not retry the session: ' + e.message, 'error'); loadSessions(); }
     }
     // Start again: an ended session with nothing to resume. A fresh session is
-    // created with the same name, group, vendor and sharing; the old record
-    // (and its scrollback) is kept so the user can still read it.
+    // created with the same name, group, vendor and sharing, after a confirm
+    // that names them; the old record (and its scrollback) is kept so the
+    // user can still read it.
     async function sessionsRestart(id) {
       const s = (_sessionsData.sessions || []).find(function(x) { return x.id === id; });
       if (!s) return;
+      if (!await hiveConfirm({ title: 'Start a new session from ' + (s.name || id) + '?', message: sessionsRestartText(s), confirmLabel: 'Start new session' })) return;
       const body = { name: s.name || id, group: s.group || '', vendor: s.vendor, shared: !!s.shared };
       try { await sessionsSubmitCreate(body); }
       catch (e) { showToast('Could not start the session again: ' + e.message, 'error'); }
@@ -1031,10 +1111,26 @@
       } catch (e) { showToast('Could not resume the session: ' + e.message, 'error'); }
     }
 
+    // ── Publish ──
+    async function sessionsPublish(id) {
+      const s = (_sessionsData.sessions || []).find(function(x) { return x.id === id; });
+      if (!sessionsCanPublish(_sessionsData, _sessionsRole, _sessionsUser, s)) return;
+      const name = await hivePrompt({ title: 'Publish spec', label: 'Name of the spec the session handed over (.hive/outbound/publish-NAME.json). The hive pushes ' + 'hive-session/' + s.id + ' and files the RFC and its child issues in ' + s.workspace_repo + '.', confirmLabel: 'Publish', validate: sessionsCheckPublishName });
+      if (!name) return;
+      try {
+        const data = await sessionsApi('/' + encodeURIComponent(id) + '/publish-request', 'POST', { name: String(name).trim() });
+        const pub = data.publish || {};
+        const url = pub.rfc && pub.rfc.url ? String(pub.rfc.url) : '';
+        showToast(sessionsPublishResultText(pub), 'success', url ? { actionLabel: 'Open RFC', onAction: function() { window.open(url, '_blank', 'noopener'); } } : false);
+      } catch (e) { showToast('Could not publish: ' + e.message, 'error'); }
+    }
+
     // ── Input bar ──
+    const _sessionsInputRevisions = new WeakMap();
     function sessionsInputChanged(el) {
       const bar = el && el.closest ? el.closest('.sessions-input') : null;
       if (!bar) return;
+      _sessionsInputRevisions.set(el, (_sessionsInputRevisions.get(el) || 0) + 1);
       const max = Number(_sessionsData.limits && _sessionsData.limits.max_input_bytes) || 0;
       const counter = bar.querySelector('.sessions-input-count');
       if (!counter || !max) return;
@@ -1055,12 +1151,16 @@
       if (!s) return;
       const box = document.getElementById('sessions-input-text-' + s.id);
       if (!box) return;
-      const check = sessionsCheckInput(box.value, _sessionsData.limits);
+      const text = box.value;
+      const revision = _sessionsInputRevisions.get(box);
+      const check = sessionsCheckInput(text, _sessionsData.limits);
       if (!check.ok) { showToast(check.error, 'error'); return; }
       try {
-        const data = await sessionsPostInput(s.id, box.value, String(submit) === '1' || submit === true);
-        box.value = '';
-        sessionsInputChanged(box);
+        const data = await sessionsPostInput(s.id, text, String(submit) === '1' || submit === true);
+        if (box.value === text && _sessionsInputRevisions.get(box) === revision) {
+          box.value = '';
+          sessionsInputChanged(box);
+        }
         showToast(sessionsQueuedToast(s.name || s.id, data && data.queued), 'success');
       } catch (e) { showToast('Could not send: ' + e.message, 'error'); }
     }

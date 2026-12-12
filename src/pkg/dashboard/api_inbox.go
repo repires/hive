@@ -24,6 +24,7 @@ func (s *Server) registerInboxRoutes() {
 	s.mux.HandleFunc("GET /api/inbox", s.handleInboxList)
 	s.mux.HandleFunc("POST /api/inbox/route", s.handleInboxRoute)
 	s.mux.HandleFunc("POST /api/inbox/dismiss", s.handleInboxDismiss)
+	s.registerInboxCompleteRoutes()
 	s.mux.HandleFunc("GET /api/inbox/settings", s.handleInboxSettingsGet)
 	s.mux.HandleFunc("POST /api/inbox/settings", s.handleInboxSettingsPost)
 	s.mux.HandleFunc("GET /api/inbox/{source}/{id}/content", s.handleInboxContent)
@@ -357,6 +358,11 @@ func (s *Server) handleInboxList(w http.ResponseWriter, r *http.Request) {
 	}
 	svc := s.deps.Inbox
 	items, err := svc.Items(ctx)
+	if api := s.deps.Knowledge; api != nil {
+		for i := range items {
+			items[i].FactSourceLayer = string(api.VaultSourceLayerForFile(items[i].FactPath))
+		}
+	}
 	resp := InboxListResponse{
 		Items:       items,
 		Unprocessed: inbox.Unprocessed(items),

@@ -41,6 +41,51 @@ func TestAuthorizeIssueOpen_ModeGate(t *testing.T) {
 	}
 }
 
+// edit_pr is a PR write (#19399): it needs ISSUES_AND_PRS, the tier the proxy
+// asks of a direct PATCH /pulls/{n}, so the relay never lets an ISSUES_ONLY
+// lane do what its direct path may not.
+func TestAuthorizeIssueOpen_EditPRNeedsPRTier(t *testing.T) {
+	m := issueOpenManager()
+	if err := m.AuthorizeIssueOpen("writer", 0, "edit_pr"); err != nil {
+		t.Errorf("ISSUES_AND_PRS agent must be allowed edit_pr: %v", err)
+	}
+	err := m.AuthorizeIssueOpen("issuer", 0, "edit_pr")
+	if err == nil {
+		t.Fatal("ISSUES_ONLY agent must be denied edit_pr")
+	}
+	if !strings.Contains(err.Error(), "may not edit pull requests") {
+		t.Errorf("denial should cite the PR tier, got: %v", err)
+	}
+	if err := m.AuthorizeIssueOpen("advisor", 0, "edit_pr"); err == nil {
+		t.Error("ADVISORY agent must be denied edit_pr")
+	}
+}
+
+// converse grants a comment on any mode (#4492): an ADVISORY agent with
+// `converse: true` may post a comment through the relay, which is the only
+// comment route on a Forgejo hive. It widens nothing else, so every other
+// kind stays on the mode tier.
+func TestAuthorizeIssueOpen_ConverseAllowsCommentOnly(t *testing.T) {
+	m := issueOpenManager()
+	m.agents["talker"] = &AgentProcess{Name: "talker", Config: config.AgentConfig{Mode: "ADVISORY", Converse: boolPtr(true)}}
+
+	if err := m.AuthorizeIssueOpen("talker", 0, "comment"); err != nil {
+		t.Errorf("ADVISORY agent with converse must be allowed kind=\"comment\": %v", err)
+	}
+	for _, kind := range []string{"issue", "claim", "close", "label", "edit_pr"} {
+		err := m.AuthorizeIssueOpen("talker", 0, kind)
+		if err == nil {
+			t.Errorf("ADVISORY agent with converse must be denied kind=%q", kind)
+		} else if !strings.Contains(err.Error(), "may not create issues") {
+			t.Errorf("denial should cite the mode gate for kind=%q, got: %v", kind, err)
+		}
+	}
+	// Without converse the advisory agent stays silent.
+	if err := m.AuthorizeIssueOpen("advisor", 0, "comment"); err == nil {
+		t.Error("ADVISORY agent without converse must be denied kind=\"comment\"")
+	}
+}
+
 func TestAuthorizeIssueOpen_EmptyAgentName(t *testing.T) {
 	m := issueOpenManager()
 	for _, name := range []string{"", "   "} {

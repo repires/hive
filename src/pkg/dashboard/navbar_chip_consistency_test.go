@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -73,12 +74,12 @@ func TestNavbarStickyThreeZoneLayout(t *testing.T) {
 	for _, want := range []string{
 		`.oc-topbar {`,
 		`position: fixed; top: var(--sp-0); left: var(--sidebar-w); right: auto;`,
-		`--topbar-grid-columns: auto minmax(0, 1fr) auto;`,
+		`--topbar-grid-columns: auto minmax(var(--topbar-center-min, 0px), 1fr) auto;`,
 		`display: grid; grid-template-columns: var(--topbar-grid-columns); align-items: center;`,
 		`width: 100%;`,
 		`z-index: var(--navbar-sticky-z);`,
 		`.oc-topbar-left { justify-self: start; max-width: 100%; font-size: var(--fs-base); color: var(--muted); display: flex; align-items: center; gap: var(--nav-chip-gap, 8px); min-width: 0; justify-content: flex-start; overflow: hidden; }`,
-		`.oc-topbar-center { container: navbar-center / inline-size; position: relative; z-index: 1; justify-self: stretch; display: flex; align-items: center; justify-content: center; gap: var(--nav-chip-gap, 8px); min-width: 0; max-width: 100%; overflow: hidden; }`,
+		`.oc-topbar-center { container: navbar-center / inline-size; position: relative; z-index: 1; justify-self: stretch; display: flex; align-items: center; justify-content: safe center; gap: var(--nav-chip-gap, 8px); min-width: 0; max-width: 100%; overflow: hidden; }`,
 		`.oc-topbar-right { position: relative; z-index: 2; justify-self: end; max-width: 100%; display: flex; align-items: center; justify-content: flex-end; gap: var(--nav-chip-gap, 8px); min-width: 0; flex-wrap: nowrap; }`,
 		`overflow-x: auto; overflow-y: hidden;`,
 		`scroll-margin-top: calc(var(--navbar-sticky-height) + var(--sp-5));`,
@@ -225,5 +226,32 @@ func TestNavbarLeftZoneChipsHaveNoNegativeStartMargin(t *testing.T) {
 				t.Errorf("rule for %s pulls a left-zone chip outside the clipping box: %s{%s}", id, strings.TrimSpace(selector), body)
 			}
 		}
+	}
+}
+
+// `.nav-chip { display: inline-flex }` outranks the UA `[hidden]` rule, so a
+// top-bar chip hidden while it has nothing to say painted as an empty pill
+// unless it had its own `[hidden]` override. #oc-meeting-indicator had none
+// and showed as a blank chip whenever no meeting was live. One catch-all
+// covers every top-bar chip, including the ones that start hidden.
+func TestTopbarHiddenChipsNeverRenderEmpty(t *testing.T) {
+	if !strings.Contains(indexHTML(t), `.oc-topbar .nav-chip[hidden] { display: none; }`) {
+		t.Fatal("static dashboard is missing the top-bar `.nav-chip[hidden]` override")
+	}
+	topbar := dashboardTopbarHTML(t)
+	tagRE := regexp.MustCompile(`<[a-z]+\b[^>]*\bclass="[^"]*\bnav-chip\b[^"]*"[^>]*>`)
+	hiddenRE := regexp.MustCompile(`\shidden[\s>]`)
+	idRE := regexp.MustCompile(`\bid="([^"]+)"`)
+	var hidden []string
+	for _, tag := range tagRE.FindAllString(topbar, -1) {
+		if !hiddenRE.MatchString(tag) {
+			continue
+		}
+		if m := idRE.FindStringSubmatch(tag); m != nil {
+			hidden = append(hidden, m[1])
+		}
+	}
+	if !slices.Contains(hidden, "oc-meeting-indicator") {
+		t.Fatalf("#oc-meeting-indicator no longer starts hidden in the top bar; hidden chips: %v", hidden)
 	}
 }

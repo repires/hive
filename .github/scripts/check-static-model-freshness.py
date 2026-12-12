@@ -59,7 +59,25 @@ GO_LISTS = {
     "geminiStaticModels": "google",
 }
 
-ALIASES = {"opus", "sonnet", "haiku", "auto", "default"}
+# Bare CLI aliases, never compared against a catalogue: Claude's
+# opus/sonnet/haiku/fable and the Gemini CLI's auto/pro/flash/flash-lite.
+ALIASES = {"opus", "sonnet", "haiku", "fable", "auto", "default", "pro", "flash", "flash-lite"}
+
+# Verified CLI-only ids: real --model values that OpenRouter does not carry,
+# so they would be re-listed as "no OpenRouter counterpart" every week. Each
+# was checked against its CLI's own catalog (see the comments in
+# src/pkg/dashboard/cli_models.go):
+#   * codexStaticModels: hidden in the Codex 0.170.0 picker but still valid
+#     --model values;
+#   * geminiStaticModels: in VALID_GEMINI_MODELS of @google/gemini-cli.
+# They still count for the "newer models" check. A new CLI-only id must be
+# added here deliberately, after checking it against that CLI's catalog.
+CLI_ONLY_IDS = {
+    "gpt-daybreak-blue-latest",
+    "gpt-daybreak-red-latest",
+    "codex-auto-review",
+    "gemini-3-pro-preview",
+}
 
 
 def fetch_json(url):
@@ -140,7 +158,7 @@ def compare_list(ids, prefix, by_vendor):
         if not vendor:
             continue
         key = norm(i)
-        if key not in by_vendor.get(vendor, set()):
+        if key not in by_vendor.get(vendor, set()) and i not in CLI_ONLY_IDS:
             not_found.append(i)
         fam, ver = family(key)
         if fam:
@@ -452,7 +470,9 @@ def main():
             newer = {f"{vendor}/{key}" for vendor, key in newer_keys}
             lines = []
             if newer:
-                lines.append("Newer models of the same family on OpenRouter that the list lacks:\n\n" + "\n".join(f"- `{n}`" for n in sorted(newer)))
+                lines.append("Newer models of the same family on OpenRouter that the list lacks "
+                             "(check the CLI's own catalog before adding; OpenRouter availability does not imply CLI support):\n\n"
+                             + "\n".join(f"- `{n}`" for n in sorted(newer)))
             if not_found:
                 lines.append("Ids with no OpenRouter counterpart (may be CLI-only aliases; check the CLI's own catalog):\n\n" + "\n".join(f"- `{n}`" for n in sorted(not_found)))
             if lines:

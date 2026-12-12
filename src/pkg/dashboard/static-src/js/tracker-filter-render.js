@@ -1,8 +1,29 @@
     // The phone-only count line above the list: one button that is the Waiting
     // on you chip (same hamFilter action). '' when nothing is parked on anyone.
-    function stageTrackerAttentionLineHtml(waiting, attention, on) {
-      if (!waiting && !attention) return '';
-      return `<button type="button" class="ham-attn-line" data-action="hamFilter" data-arg0="waitingOnYou" data-arg1="toggle" aria-pressed="${on ? 'true' : 'false'}" title="${on ? 'Show every row again' : 'Show only the rows waiting on you'}"><span aria-hidden="true">⚠</span> ${waiting} waiting on you · ${attention} need${attention === 1 ? 's' : ''} attention</button>`;
+    // The freshness line below it is driven by the payload's generated_at and
+    // re-stamped by the tracker clock, not a fake timer.
+    function stageTrackerAttentionLineHtml(waiting, attention, on, fresh) {
+      const banner = (!waiting && !attention) ? '' : `<button type="button" class="ham-attn-line" data-action="hamFilter" data-arg0="waitingOnYou" data-arg1="toggle" aria-pressed="${on ? 'true' : 'false'}" title="${on ? 'Show every row again' : 'Show only the rows waiting on you'}"><span aria-hidden="true">⚠</span> ${waiting} waiting on you · ${attention} need${attention === 1 ? 's' : ''} attention</button>`;
+      return banner + (fresh || '');
+    }
+    // "updated 12s ago" for the phone freshness line. Seconds under a minute,
+    // the shared short words after that.
+    function stageTrackerFreshAgeText(at, nowMs) {
+      if (!at) return '';
+      const ageMs = Math.max(0, (Number(nowMs) || Date.now()) - at);
+      const sec = Math.floor(ageMs / 1000);
+      if (sec < 60) return sec + 's';
+      return typeof stageTrackerShortAgo === 'function' ? stageTrackerShortAgo(ageMs) : '';
+    }
+    function stageTrackerFreshHtml(d, nowMs) {
+      const at = Date.parse((d && d.generated_at) || '') || 0;
+      if (!at) return '';
+      const density = typeof stageTrackerDensity === 'function' ? stageTrackerDensity() : 'compact';
+      const comfortable = density === 'comfortable';
+      return `<div class="ham-fresh"><span class="ham-fresh-age"><span class="ham-fresh-dot" aria-hidden="true">●</span> updated ${esc(stageTrackerFreshAgeText(at, nowMs))} ago</span><span class="ham-density" role="group" aria-label="Row density"><button type="button" class="ham-chip ham-density-opt" id="activity-monitor-density-compact" data-action="hamDensitySet" data-arg0="compact" data-arg-types="s" aria-pressed="${comfortable ? 'false' : 'true'}" title="Compact rows (default)">Compact</button><button type="button" class="ham-chip ham-density-opt" id="activity-monitor-density-comfortable" data-action="hamDensitySet" data-arg0="comfortable" data-arg-types="s" aria-pressed="${comfortable ? 'true' : 'false'}" title="Comfortable rows: larger text and taller actions">Comfortable</button></span><button type="button" class="ham-fresh-pull" data-action="hamFreshRefresh" title="Refresh the activity monitor now">pull to refresh</button></div>`;
+    }
+    function hamFreshRefresh() {
+      if (typeof fetchStageTracker === 'function') fetchStageTracker();
     }
     function stageTrackerPagerHtml(page) {
       if (page.pages <= 1) return '';
@@ -41,6 +62,11 @@
         + '</span>';
     }
     function stageTrackerTickClock() {
+      const fresh = document.querySelector('#activity-monitor-attn-line .ham-fresh-age');
+      if (fresh && _stageTracker) {
+        const at = Date.parse(_stageTracker.generated_at || '') || 0;
+        if (at) fresh.innerHTML = `<span class="ham-fresh-dot" aria-hidden="true">●</span> updated ${esc(stageTrackerFreshAgeText(at, Date.now()))} ago`;
+      }
       const el = document.querySelector('#activity-monitor-meta .ham-updated');
       if (!el || !_stageTracker) return;
       const wrap = document.createElement('span');
@@ -59,6 +85,7 @@
 
     function renderStageTracker(data, countRefresh = false) {
       if (data && typeof data === 'object') { _stageTracker = data; stageTrackerReconcileMerges(data); stageTrackerNoteOpened(data); stageTrackerNoteMoves(data); }
+      if (typeof stageTrackerApplyDensity === 'function') stageTrackerApplyDensity();
       // Row-action feedback rides the payload: a result toast leaves and a
       // row stops "acting" once the item it targets reads a new state.
       if (data && typeof data === 'object' && typeof stageTrackerResultToastsSync === 'function') { stageTrackerNoteEvents(data); stageTrackerResultToastsSync(data); stageTrackerPendingExpire(data); }
@@ -73,7 +100,8 @@
         if (typeof stageTrackerNativeQueueSync === 'function') stageTrackerNativeQueueSync(null, [], nowMs, '');
         if (typeof stageTrackerExecutionSync === 'function') stageTrackerExecutionSync(null, nowMs);
         stageTrackerSidebarCountsUnknown();
-        setIfChanged(el, '<div class="ham-empty">Waiting for the first scan…</div>');
+        const waitReason = typeof githubReachabilityWaitReason === 'function' ? githubReachabilityWaitReason() : '';
+        setIfChanged(el, '<div class="ham-empty">' + (waitReason ? escapeHtml(waitReason) : 'Waiting for the first scan…') + '</div>');
         return;
       }
       const f = _stageTrackerFilter = stageTrackerNormalizeFilter(_stageTrackerFilter);
@@ -84,6 +112,11 @@
       if (sel) {
         const want = '<option value="">All repos</option>' + repos.map(r => `<option value="${esc(r)}"${r === f.repo ? ' selected' : ''}>${esc(r)}</option>`).join('');
         if (sel.innerHTML !== want) sel.innerHTML = want;
+      }
+      const sortCols = document.getElementById('activity-monitor-sort-columns');
+      if (sortCols && typeof stageTrackerSortColumnOptions === 'function') {
+        const want = stageTrackerSortColumnOptions(stages, d.workflows).map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+        if (sortCols.innerHTML !== want) sortCols.innerHTML = want;
       }
       stageTrackerSyncToolbar(f);
       const ctx = { nowMs, stages, moves: _stageTrackerMoves };
@@ -97,7 +130,7 @@
       // Repo chips ride the setting against how many repos the payload spans.
       if (stageTrackerRepoChipOn(stageTrackerRepoChipSetting(), repos.length)) ctx.repoChips = { primary: stageTrackerPrimaryRepo(), active: f.repo };
       const visible = stageTrackerVisible(d.items, f, ctx);
-      const sorted = stageTrackerTrainContiguous(stageTrackerSort(visible, stages, f, { phone: stageTrackerPhone() }));
+      const sorted = stageTrackerTrainContiguous(stageTrackerSort(visible, stages, f, { phone: stageTrackerPhone(), workflows: ctx.workflows }));
       const prepared = typeof stageTrackerPreparationOrderRows === 'function' ? stageTrackerPreparationOrderRows(d, sorted, stages) : sorted;
       // Shared-PR groups last, so a secondary issue always sits right after
       // its primary whatever the lead sort or train put between them; the
@@ -110,11 +143,14 @@
       // A TV display (display=1&density=tv) shows the rows that fit the
       // screen, ungrouped, with "+N more" in place of the pager.
       const tv = typeof stageTrackerDisplayTv === 'function' && stageTrackerDisplayTv();
-      const grouping = _stageTrackerGroup === 'repo' && !tv;
+      // Group → Contributor (hivecommons/hive#22383, off by default) pages
+      // like the repo grouping, one header per person.
+      const byPerson = _stageTrackerGroup === 'contributor' && typeof stageTrackerPersonGroups === 'function';
+      const grouping = (_stageTrackerGroup === 'repo' || byPerson) && !tv;
       const page = tv
         ? stageTrackerDisplayCapPage(ordered, stageTrackerDisplayTvCap())
         : grouping
-          ? stageTrackerGroupPage(stageTrackerGroups(ordered, { primary: stageTrackerPrimaryRepo(), collapsed: _stageTrackerCollapsed, stages }), f)
+          ? stageTrackerGroupPage(byPerson ? stageTrackerPersonGroups(ordered, { collapsed: _stageTrackerCollapsed }) : stageTrackerGroups(ordered, { primary: stageTrackerPrimaryRepo(), collapsed: _stageTrackerCollapsed, stages }), f)
           : stageTrackerPage(ordered, f);
       if (!tv && page.page !== f.page) f.page = page.page;
       // Rows bound to a workflow model wear its columns (tracker-workflows.js),
@@ -126,7 +162,7 @@
       // the lead row's. A hive with no binding resolves one run, no model.
       const wfRuns = !grouping && ctx.workflows && typeof stageTrackerWorkflowRuns === 'function' ? stageTrackerWorkflowRuns(page.rows, ctx) : null;
       if (wfRuns && wfRuns.length > 1) page.rows = wfRuns.reduce((all, run) => all.concat(run.rows), []);
-      const leadRepo = page.rows.length ? (grouping ? page.rows[0].group.repo : page.rows[0].repo) : '';
+      const leadRepo = page.rows.length ? (grouping ? (byPerson ? ((page.rows[0].group.rows[0] || {}).repo || '') : page.rows[0].group.repo) : page.rows[0].repo) : '';
       ctx.leadWorkflow = typeof stageTrackerWorkflowOf === 'function' ? stageTrackerWorkflowOf(ctx, leadRepo) : null;
       // A folded secondary is not filtered out: it counts toward the total.
       if (foldedShared > 0) page.total += foldedShared;
@@ -159,7 +195,8 @@
       navCountBind(STAGE_TRACKER_COUNT_BADGE_IDS, counts.badge, counts.badgeTitle, !!data || countRefresh);
       stageTrackerRenderWaiting(d, nowMs, !!data || countRefresh);
       const attnLine = document.getElementById('activity-monitor-attn-line');
-      if (attnLine) setIfChanged(attnLine, stageTrackerAttentionLineHtml(stageTrackerWaitingOnYou(d).count || 0, attentionAll, f.waitingOnYou));
+      if (attnLine) setIfChanged(attnLine, stageTrackerAttentionLineHtml(stageTrackerWaitingOnYou(d).count || 0, attentionAll, f.waitingOnYou, stageTrackerFreshHtml(d, nowMs)));
+      if (typeof stageTrackerApplyDensity === 'function') stageTrackerApplyDensity();
       const labelsEl = document.getElementById('activity-monitor-labels');
       if (labelsEl) setIfChanged(labelsEl, stageTrackerLabelsHtml(stageTrackerLabelFacets(d.items, f)));
       stageTrackerRenderLabelDialog();
@@ -199,7 +236,7 @@
         return { key: stageTrackerItemKey(it), html: stageTrackerRowHtml(it, stages, near) };
       };
       const rowOf = (e, i) => grouping && !e.item
-        ? { key: e.group.key, html: stageTrackerGroupHeaderHtml(e.group, stages, ctx) }
+        ? { key: e.group.key, html: byPerson ? stageTrackerPersonGroupHeaderHtml(e.group, d) : stageTrackerGroupHeaderHtml(e.group, stages, ctx) }
         : itemRow(pageItems[i], i);
       const trainRows = stageTrackerTrainRows(page.rows, rowOf, typeof stageTrackerTrainWhere === 'function' ? stageTrackerTrainWhere(ordered, d.items) : null);
       const inlineRows = typeof stageTrackerPreparationInlineRows === 'function' ? stageTrackerPreparationInlineRows(trainRows, pageItems, stages) : trainRows;
@@ -211,6 +248,7 @@
       // Selection is keyed on the row, never baked into its HTML, so a kept
       // node stays selected across the refresh and a departed row leaves it.
       stageTrackerSelectionSync(el, rows.map(r => r.key));
+      if (typeof stageTrackerHeaderSortSync === 'function') stageTrackerHeaderSortSync(el, f);
       if (typeof stageTrackerPendingSync === 'function') stageTrackerPendingSync(el);
       stageTrackerCueAgeSync(el, nowMs);
       stageTrackerCueTick();

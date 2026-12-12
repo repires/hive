@@ -8,9 +8,13 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // useTestMetrics points the handler at a manual reader for one test.
@@ -229,5 +233,78 @@ func TestWriteErrorWithoutRecorder(t *testing.T) {
 	})(rr, req)
 	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), CodeBadRequest) {
 		t.Errorf("uninstrumented writeError: status %d body %q", rr.Code, rr.Body.String())
+	}
+}
+
+// A 502 upstream failure marks the callback's server span as an error; a 401
+// refusal is the caller's fault and leaves the status unset (OTel HTTP
+// semconv).
+func TestServerErrorStatusMarksSpanError(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	})
+	h := NewServer(&fakeCaps{fail: errors.New("github said no")}, testBearer).Handler()
+
+	if rr := serve(h, http.MethodPost, PathTokens, testBearer); rr.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rr.Code)
+	}
+	if rr := serve(h, http.MethodPost, PathTokens, "wrong"); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rr.Code)
+	}
+
+	spans := exp.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("spans = %d, want 2", len(spans))
+	}
+	if spans[0].Status.Code != codes.Error || spans[0].Status.Description != CodeUpstream {
+		t.Errorf("502 span status = %+v, want error %q", spans[0].Status, CodeUpstream)
+	}
+	if spans[1].Status.Code != codes.Unset {
+		t.Errorf("401 span status = %v, want unset", spans[1].Status.Code)
+	}
+}
+
+// A panicking handler must still be counted as a 5xx with code panic and end
+// its span as an error, and the panic must still reach net/http so it keeps
+// aborting the connection.
+func TestPanickingHandlerIsCountedAndSpanEnded(t *testing.T) {
+	reader := useTestMetrics(t)
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	})
+	s := NewServer(&fakeCaps{}, testBearer)
+	h := s.instrument(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	}))
+
+	func() {
+		defer func() {
+			if v := recover(); v != "boom" {
+				t.Errorf("recovered %v, want the handler's panic re-raised", v)
+			}
+		}()
+		serve(h, http.MethodGet, PathLinearCredential, testBearer)
+	}()
+
+	points := counterPoints(t, reader)
+	if len(points) != 1 || points[attrSet(capabilityUnknown, statusClass5xx, codePanic)] != 1 {
+		t.Errorf("points = %v, want one unknown/5xx/panic", points)
+	}
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	if spans[0].Status.Code != codes.Error || spans[0].Status.Description != codePanic {
+		t.Errorf("span status = %+v, want error %q", spans[0].Status, codePanic)
 	}
 }

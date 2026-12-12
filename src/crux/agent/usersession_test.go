@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/hive/crux/config"
 )
 
 const (
@@ -245,6 +246,27 @@ func TestUserSessionForbiddenCoversEveryKnownCredentialVar(t *testing.T) {
 	}
 }
 
+func TestUserSessionStripsConfiguredForgeTokenEnv(t *testing.T) {
+	const custom = "CUSTOM_FORGE_PAT"
+	config.AddExtraCredentialEnvVars(custom)
+	strip := map[string]bool{}
+	for _, n := range userSessionStripNames() {
+		strip[n] = true
+	}
+	for _, name := range []string{"GITLAB_TOKEN", "GITEA_TOKEN", "FORGEJO_TOKEN", custom} {
+		if !sessionEnvForbidden(name) {
+			t.Errorf("%s is not forbidden in sessions", name)
+		}
+		if !strip[name] {
+			t.Errorf("%s is not in the set-environment -r strip list", name)
+		}
+	}
+	env := strings.Join(userSessionBaseEnv([]string{"GITLAB_TOKEN=x", "GITEA_TOKEN=x", "FORGEJO_TOKEN=x", custom + "=y"}, "GITLAB_TOKEN,GITEA_TOKEN,FORGEJO_TOKEN,"+custom), "\n")
+	if strings.Contains(env, "GITLAB_TOKEN") || strings.Contains(env, "GITEA_TOKEN") || strings.Contains(env, "FORGEJO_TOKEN") || strings.Contains(env, custom) {
+		t.Errorf("a forge token reached the session env: %q", env)
+	}
+}
+
 func TestUserSessionStartLaunchesBareCLIWithoutBypassFlagsOrShell(t *testing.T) {
 	f := &fakeTmux{handler: func(args []string) ([]byte, error) {
 		if args[0] == "display-message" {
@@ -295,8 +317,12 @@ func TestUserSessionStartLaunchesBareCLIWithoutBypassFlagsOrShell(t *testing.T) 
 			t.Fatalf("%s: respawn has no -- separator: %v", v.id, respawn)
 		}
 		argv := respawn[idx+1:]
-		if len(argv) != 1 || argv[0] != "/usr/bin/"+v.binary {
-			t.Errorf("%s: pane command = %v, want only the bare binary", v.id, argv)
+		want := []string{"/usr/bin/" + v.binary}
+		if v.id == "codex" {
+			want = append(want, "-c", codexNoDaemonConfig)
+		}
+		if strings.Join(argv, " ") != strings.Join(want, " ") {
+			t.Errorf("%s: pane command = %v, want %v", v.id, argv, want)
 		}
 		for _, a := range respawn {
 			if strings.Contains(a, "allow-all") || strings.Contains(a, "bypass") || strings.Contains(a, "yolo") ||

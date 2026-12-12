@@ -74,11 +74,24 @@
       { value: 'haiku', label: 'Haiku (alias)' },
       { value: 'fable', label: 'Fable (alias)' },
     ];
+    // COPILOT_AUTO_LABEL is how the Copilot `auto` sentinel is shown in every
+    // picker and status chip (hivecommons/hive#23087).
+    const COPILOT_AUTO_LABEL = 'Copilot Fusion (Auto)';
+    // modelDisplayName is the operator-facing name for a stored model id on a
+    // backend: Copilot's `auto` sentinel reads as Copilot Fusion (Auto);
+    // every other id is returned unchanged.
+    function modelDisplayName(backend, model) {
+      if (backend === 'copilot' && model === 'auto') return COPILOT_AUTO_LABEL;
+      return model;
+    }
     const COPILOT_CLI_MODELS = [
       // Auto sentinel: `copilot --model auto` lets the Copilot CLI pick/adjust
       // the optimal model per task. Not a concrete model id — treated as an
       // always-valid selection that reconcileModelsAfterDiscovery never heals.
-      { value: 'auto', label: 'Auto (Copilot picks)' },
+      // Labelled as Copilot Fusion, the name the CLI itself shows for Auto;
+      // the stored id stays `auto` (hivecommons/hive#23087). The label names
+      // no Fusion tier: Auto alone does not imply standard, high or max.
+      { value: 'auto', label: COPILOT_AUTO_LABEL },
       { value: 'mai-code-1-flash-picker', label: 'MAI Code 1 Flash' },
       // The -5 family is DASHED in copilot CLI nomenclature (claude-fable-5,
       // not claude-fable.5) while the 4.x family is DOTTED — keep in sync with
@@ -90,8 +103,7 @@
       { value: 'claude-sonnet-4.6', label: 'Sonnet 4.6' },
       { value: 'claude-sonnet-4.5', label: 'Sonnet 4.5' },
       { value: 'claude-haiku-4.5', label: 'Haiku 4.5' },
-      { value: 'gemini-flash-3.5', label: 'Gemini Flash 3.5' },
-      { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+      { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
       { value: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
       { value: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
       { value: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' },
@@ -100,31 +112,43 @@
       { value: 'gpt-5.2', label: 'GPT-5.2' },
     ];
     const GEMINI_CLI_MODELS = [
+      { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview' },
       { value: 'gemini-3-pro-preview', label: 'Gemini 3 Pro Preview' },
+      { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
       { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
-      { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-      { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+      { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' },
+      // Gemini CLI aliases: they follow whatever model the installed CLI maps
+      // them to (see geminiAlwaysIncludeModels in cli_models.go and the
+      // Gemini note in docs/cli-pins.md). `auto` routes each turn between a
+      // Pro and a Flash model.
+      { value: 'auto', label: 'Auto (Gemini picks)' },
+      { value: 'pro', label: 'Pro (alias)' },
+      { value: 'flash', label: 'Flash (alias)' },
+      { value: 'flash-lite', label: 'Flash Lite (alias)' },
     ];
     // Codex (OpenAI CLI) exposes its own OpenAI-only models. Claude models are
     // rejected by Codex with a ChatGPT account ("model is not supported when
     // using Codex with a ChatGPT account"), so codex must NOT fall through to
     // the copilot list. The server discovers the live catalog via
     // `codex app-server` model/list (per-CLI-version, baked into the binary);
-    // this is only the pre-discovery fallback. Snapshot of codex 0.166.0 and
-    // 0.167.0 (live model/list captures, 2026-11-07; the 0.159.0 capture was #9804):
-    // visible ids in picker order (GPT-6.1 Sol is the default; GPT-6.1 Terra
-    // arrived in 0.165.0; GPT-6 Sol and Luna arrived in 0.156.1, #8417), then
+    // this is only the pre-discovery fallback. Snapshot of codex 0.170.0
+    // (live model/list capture, 2026-11-18; the 0.159.0 capture was #9804):
+    // visible ids in picker order (GPT-6.2 Sol is the default; GPT-6.2 Astra
+    // arrived after 0.167.0; GPT-6.1 Terra arrived in 0.165.0; GPT-6 Sol and Luna arrived in 0.156.1, #8417), then
     // hidden ids — hidden entries are still valid --model values. gpt-5.2 and
     // gpt-5.4-mini were retired in 0.155.0; gpt-5.4 was retired between
     // 0.156.1 and 0.159.0.
     // Keep in sync with codexStaticModels in cli_models.go.
     const CODEX_CLI_MODELS = [
+      { value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+      { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
+      { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
       { value: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
       { value: 'gpt-6-astra', label: 'GPT-6 Astra' },
       { value: 'gpt-6-sol', label: 'GPT-6 Sol' },
       { value: 'gpt-6-luna', label: 'GPT-6 Luna' },
       { value: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
-      { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
       { value: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
       { value: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' },
       { value: 'gpt-5.5', label: 'GPT-5.5' },
@@ -238,11 +262,25 @@
       claude: ['low', 'medium', 'high', 'xhigh', 'max'],
     };
     const MODEL_REASONING_EFFORTS = {};
+    // MODEL_DEFAULT_REASONING_EFFORTS[backend][model] is the effort a model
+    // advertises as its own default (Copilot's SDK catalog,
+    // hivecommons/hive#23087). It labels the "default" choice; it is never
+    // shown as an effort the hive configured or observed.
+    const MODEL_DEFAULT_REASONING_EFFORTS = {};
+    // Backends whose effort levels belong to the selected model, read from
+    // MODEL_REASONING_EFFORTS[backend] (filled from /api/config/backends):
+    // omp's per-model thinking levels, and the models a LiteLLM gateway
+    // advertises reasoning_effort for (hivecommons/hive#21416), and the
+    // levels Copilot's SDK catalog advertises per model, applied with
+    // --reasoning-effort (hivecommons/hive#23087). A model with no entry gets
+    // no picker — including Copilot Fusion (Auto), whose effort is not a
+    // per-model setting. Mirrors config.HasModelReasoningEffort.
+    const MODEL_SCOPED_EFFORT_BACKENDS = ['omp', 'litellm', 'copilot'];
 
     function reasoningEffortsForAgent(a) {
       if (!a) return [];
-      if (a.cli === 'omp') {
-        const perModel = MODEL_REASONING_EFFORTS.omp || {};
+      if (MODEL_SCOPED_EFFORT_BACKENDS.includes(a.cli)) {
+        const perModel = MODEL_REASONING_EFFORTS[a.cli] || {};
         const model = a.model || '';
         if (perModel[model]) return perModel[model];
         const tail = model.split('/').pop();
@@ -257,6 +295,13 @@
     // the union of the per-backend effort vocabularies
     // (BACKEND_REASONING_EFFORTS), ordered on the server's canonical ladder,
     // always keeping the currently-configured floor even if unknown.
+    // advertisedDefaultEffort is the effort the agent's selected model
+    // advertises as its default, or '' when the catalog does not say.
+    function advertisedDefaultEffort(a) {
+      if (!a) return '';
+      const perModel = MODEL_DEFAULT_REASONING_EFFORTS[a.cli] || {};
+      return perModel[a.model || ''] || '';
+    }
     function contributeEffortFloorOptions(effortLadder, minEffort) {
       const known = new Set();
       for (const b in BACKEND_REASONING_EFFORTS) {
@@ -273,9 +318,14 @@
       const efforts = reasoningEffortsForAgent(a);
       if (!efforts.length) return '';
       const cur = a.reasoningEffort || '';
-      return `<select class="hv-btn btn-secondary btn backend-select" data-change-action="switchEffort" data-agent="${esc(a.name)}" title="Set this agent's reasoning effort (restarts the session). 'default' uses the backend's own default effort.">
+      // "default" names the model's advertised default when the catalog
+      // gives one — what the model runs at with nothing configured, not a
+      // value the hive sets.
+      const advertised = advertisedDefaultEffort(a);
+      const defaultLabel = advertised ? `default (model: ${esc(advertised)})` : 'default';
+      return `<select class="hv-btn btn-secondary btn backend-select" data-change-action="switchEffort" data-agent="${esc(a.name)}" title="Set this agent's model reasoning effort (restarts the session; applies to the new session). 'default' uses the model's own default effort. Not a Copilot Fusion tier.">
             <option value="" disabled selected>${cur ? esc(cur) : 'effort'} ▾</option>
-            <option value="default"${cur ? '' : ' disabled'}>default</option>
+            <option value="default"${cur ? '' : ' disabled'}>${defaultLabel}</option>
             ${efforts.map(e => `<option value="${e}"${e === cur ? ' disabled' : ''}>${e}</option>`).join('')}
           </select>`;
     }
@@ -314,6 +364,40 @@
       if (optTail === curTail) return true;
       return _modelsEqual(optTail, curTail);
     }
+    // Backends whose CLI accepts exactly one spelling of a model id. Claude
+    // and Copilot serve the SAME Anthropic models under different naming
+    // conventions: the Claude CLI takes claude-sonnet-5-5 and rejects
+    // claude-sonnet-5.5, the Copilot CLI takes claude-sonnet-5.5 and rejects
+    // claude-sonnet-5-5. For these the dropdown must NOT treat the two as the
+    // same model: the tolerant match preselected the valid option for a
+    // stored wrong-convention id, and the agent failed every kick while its
+    // dropdown looked correct. The server rewrites such ids to the backend's
+    // spelling (config.CanonicalizeModelForBackend); the dropdown shows what
+    // is stored and flags it.
+    const STRICT_MODEL_ID_BACKENDS = ['claude', 'copilot'];
+    // _modelIdMatchesForBackend is _modelIdMatches, minus the dotted/dashed
+    // version folding on STRICT_MODEL_ID_BACKENDS.
+    function _modelIdMatchesForBackend(backend, optionValue, current) {
+      if (!STRICT_MODEL_ID_BACKENDS.includes(backend)) return _modelIdMatches(optionValue, current);
+      if (!current) return false;
+      return optionValue === current || optionValue.split('/').pop() === current.split('/').pop();
+    }
+    // modelIdMatchesStored is the Settings dialog's "is this option the stored
+    // model" test: strict on STRICT_MODEL_ID_BACKENDS, the separator-tolerant
+    // _modelsEqual elsewhere.
+    function modelIdMatchesStored(backend, optionValue, current) {
+      if (STRICT_MODEL_ID_BACKENDS.includes(backend)) return _modelIdMatchesForBackend(backend, optionValue, current);
+      return _modelsEqual(current, optionValue);
+    }
+    // invalidModelSpellingFor returns the valid option a stored model is only
+    // a different spelling of on a strict backend ('' when there is none), so
+    // the dropdown can flag the stored value instead of hiding it.
+    function invalidModelSpellingFor(backend, models, current) {
+      if (!current || !STRICT_MODEL_ID_BACKENDS.includes(backend)) return '';
+      if (models.some(m => _modelIdMatchesForBackend(backend, m.value, current))) return '';
+      const hit = models.find(m => _modelIdMatches(m.value, current));
+      return hit ? hit.value : '';
+    }
     // modelOptionsHtml builds the <option> list for a model dropdown:
     // discovered/known models first (already discovered-first from the API),
     // the current model preselected (prefix-insensitive), and — if the
@@ -334,7 +418,7 @@
       const cur = soleOption || currentModel || '';
       let matched = false;
       const opts = models.map(m => {
-        const sel = !matched && _modelIdMatches(m.value, cur);
+        const sel = !matched && _modelIdMatchesForBackend(backend, m.value, cur);
         if (sel) matched = true;
         // The selected option's label doubles as the button's visible text
         // (native <select> renders it in place of the placeholder), so it
@@ -351,7 +435,14 @@
         body = modelOptgroupsHtml(Object.keys(byValue), v => byValue[v]);
       }
       if (cur && !matched) {
-        body = `<option value="${esc(cur)}" selected>${esc(cur.split('/').pop())} (current) ▾</option>` + body;
+        // The stored id is shown as it is stored. When it is only another
+        // spelling of a valid option (claude-sonnet-5.5 on claude), say so
+        // and name the id to pick, rather than presenting it as fine.
+        const validSpelling = invalidModelSpellingFor(backend, models, cur);
+        const note = validSpelling
+          ? ` (⚠ not valid for ${backend}; pick ${validSpelling.split('/').pop()})`
+          : ' (current)';
+        body = `<option value="${esc(cur)}" selected>${esc(cur.split('/').pop())}${esc(note)} ▾</option>` + body;
       }
       return body;
     }
@@ -419,6 +510,33 @@
     const CLI_MODEL_CACHE_TTL_MS = 30000;
     let _cliModelsFetchedAt = 0;
 
+    // Just after a hive restart /api/config/backends serves a stand-in list
+    // (the last catalog it discovered, or the static list) marked
+    // `refreshing` while its first background probe runs. The page re-asks a
+    // few seconds later so the "refreshing" label clears on its own instead
+    // of staying until a reload. The rechecks back off and span about 60s,
+    // well past the slowest probe (the Copilot SDK helper's 20s budget plus
+    // the HTTP fallback). A probe slower than that is picked up by the
+    // ordinary dropdown-focus refresh.
+    const CLI_MODEL_REFRESH_RECHECK_DELAYS_MS = [5000, 10000, 15000, 30000];
+    let _cliModelRefreshRechecks = 0;
+    let _cliModelRefreshRecheckTimer = null;
+    function scheduleCLIModelRefreshRecheck(refreshing) {
+      if (!refreshing) {
+        _cliModelRefreshRechecks = 0;
+        if (_cliModelRefreshRecheckTimer) clearTimeout(_cliModelRefreshRecheckTimer);
+        _cliModelRefreshRecheckTimer = null;
+        return;
+      }
+      if (_cliModelRefreshRecheckTimer || _cliModelRefreshRechecks >= CLI_MODEL_REFRESH_RECHECK_DELAYS_MS.length) return;
+      const delay = CLI_MODEL_REFRESH_RECHECK_DELAYS_MS[_cliModelRefreshRechecks];
+      _cliModelRefreshRechecks++;
+      _cliModelRefreshRecheckTimer = setTimeout(() => {
+        _cliModelRefreshRecheckTimer = null;
+        fetchBackendsConfig(true);
+      }, delay);
+    }
+
     // BACKEND_MODEL_NOTICES holds, per backend id, the server's explanation
     // for why a static list is being served when the reason is one the owner
     // can act on — today: the backend rejected this account's credential or
@@ -479,8 +597,15 @@
         _cliModelsFetchedAt = now;
         CONFIG_BACKEND_OPTIONS = (list || []).map(b => b && b.id).filter(Boolean);
         if (document.getElementById('rotation-providers-table')) renderConfigTab('Features');
+        let anyRefreshing = false;
         (list || []).forEach(b => {
-          if (!CLI_BACKENDS.includes(b.id)) return; // inference backends handled by fetchInferenceModels
+          if (!CLI_BACKENDS.includes(b.id)) {
+            // Inference backends' models are handled by fetchInferenceModels;
+            // only a LiteLLM gateway's per-model effort levels are read here
+            // (hivecommons/hive#21416).
+            if (b.reasoning_efforts) MODEL_REASONING_EFFORTS[b.id] = b.reasoning_efforts;
+            return;
+          }
           // b.notice: discovery did not merely fail, it was REJECTED — the
           // backend told hive this account cannot run inference (a Copilot
           // seat that is no longer licensed, #6500). Say that instead of
@@ -499,13 +624,20 @@
           // discovered because the current probe failed transiently (#11865).
           // That IS the CLI's list, so it is not "degraded"; the label says
           // it is cached and the tooltip says why the refresh failed.
+          // b.refreshing: the hive just started and its first probe has not
+          // answered yet, so the list is a stand-in (cached catalog when
+          // stale, else the static list). Nothing has failed: the label says
+          // "refreshing", never "refresh failing", and the page re-asks.
           const discoveryFailed = !!(b.discovery && b.discovery.ok === false);
+          const refreshing = !!b.refreshing && !discoveryFailed;
+          if (refreshing) anyRefreshing = true;
           const staleAge = b.stale && b.stale_at ? formatStaleCatalogAge(b.stale_at) : '';
           const labelSuffix = (b.notice && b.notice.label) ? ` (${b.notice.label})`
-            : (discoveryFailed && b.stale) ? ` (cached CLI catalog${staleAge ? ', ' + staleAge : ''} — refresh failing)`
+            : (discoveryFailed && b.stale) ? ` (cached CLI catalog${staleAge ? ', ' + staleAge : ''}, refresh failing)`
             : discoveryFailed ? (b.degraded
                 ? ' (⚠ model discovery degraded — not the CLI catalog)'
                 : ' (⚠ model discovery failed — showing fallback list)')
+            : refreshing ? (b.stale ? ` (cached CLI catalog${staleAge ? ', ' + staleAge : ''}, refreshing)` : ' (refreshing)')
             : (b.fallback ? ' (common alias, unverified)' : '');
           if (b.notice && b.notice.detail) {
             console.warn(`[models] ${b.id}: ${b.notice.detail}`);
@@ -519,15 +651,22 @@
           // failures apart.
           setBackendModelNotice(b.id, b.notice || (discoveryFailed ? (b.stale ? {
             class: 'discovery',
-            label: 'cached CLI catalog — refresh failing',
+            label: 'cached CLI catalog, refresh failing',
             detail: `ℹ this is the CLI catalog discovered ${staleAge || 'earlier'}; the latest refresh failed and the server is holding the last good list. ${b.discovery.error}`,
           } : {
             class: 'discovery',
             label: b.degraded ? 'model discovery degraded' : 'model discovery failed',
             detail: `⚠ model discovery ${b.degraded ? 'degraded' : 'failed'} — ${b.degraded ? 'this list is live but is not the catalog the CLI uses' : 'showing the static fallback list'}. ${b.discovery.error}`,
-          }) : null));
+          }) : refreshing ? {
+            class: 'refreshing',
+            label: b.stale ? 'cached CLI catalog, refreshing' : 'refreshing',
+            detail: b.stale
+              ? `ℹ the hive just started and is re-reading this CLI's model catalog. Until it answers, this is the catalog discovered ${staleAge || 'earlier'}.`
+              : 'ℹ the hive just started and is re-reading this CLI\'s model catalog. Until it answers, this is the built-in list of common models.',
+          } : null));
           if (b.reasoning_efforts) MODEL_REASONING_EFFORTS[b.id] = b.reasoning_efforts;
-          const models = (b.models || []).map(m => ({ value: m, label: (b.id === 'omp' ? m : m.split('/').pop()) + labelSuffix, suffix: labelSuffix }));
+          if (b.default_reasoning_efforts) MODEL_DEFAULT_REASONING_EFFORTS[b.id] = b.default_reasoning_efforts;
+          const models = (b.models || []).map(m => ({ value: m, label: modelDisplayName(b.id, b.id === 'omp' ? m : m.split('/').pop()) + labelSuffix, suffix: labelSuffix }));
           if (!models.length) return; // keep prior (possibly fallback) list rather than blanking the dropdown
           BACKEND_MODELS[b.id] = models;
           // A degraded list is not authority either: absence from it proves
@@ -537,6 +676,7 @@
           // auto-heal waits for a live probe too (#11865).
           reconcileModelsAfterDiscovery(b.id, models, !!b.fallback || !!b.degraded || !!b.stale);
         });
+        scheduleCLIModelRefreshRecheck(anyRefreshing);
       } catch (e) {
         // Leave BACKEND_MODELS / fallbacks untouched — retried on next refresh hook.
       }
@@ -834,10 +974,10 @@
       return ` <span class="model-chip ${tier}" title="billing: ${backend}">${backend}</span>`;
     }
 
-    function modelChip(model, reason, pinned, agent) {
+    function modelChip(model, reason, pinned, agent, backend) {
       if (!model || model === '?' || model === 'unknown') return '?';
       const normalized = model.toLowerCase().replace(/\s+/g, '-');
-      const shortModel = normalized.replace(/^claude-/, '').replace(/-(\d[\d-]*\d)$/, (_, v) => '-' + v.replace(/-/g, '.'));
+      const shortModel = modelDisplayName(backend, model) !== model ? modelDisplayName(backend, model) : normalized.replace(/^claude-/, '').replace(/-(\d[\d-]*\d)$/, (_, v) => '-' + v.replace(/-/g, '.'));
       const tier = _modelTier(normalized);
       const chipCls = tier;
       const isBudgetOverride = reason && (reason.includes('budget_downgrade') || reason.includes('budget_critical'));

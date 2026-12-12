@@ -17,10 +17,13 @@ import (
 
 	gh "github.com/google/go-github/v72/github"
 	"github.com/hivecommons/hive/crux/logscrub"
+	"github.com/hivecommons/hive/crux/sessiontaint"
+	"github.com/hivecommons/hive/pkg/claims"
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/decisionpolicy"
 	"github.com/hivecommons/hive/pkg/effects"
 	"github.com/hivecommons/hive/pkg/issueshape"
+	"github.com/hivecommons/hive/pkg/prosefilter"
 	"github.com/hivecommons/hive/pkg/prstatus"
 	"github.com/hivecommons/hive/pkg/stagelabels"
 	"github.com/hivecommons/hive/pkg/writeback"
@@ -96,14 +99,16 @@ const issueReconcileMaxAttempts = 3
 // removes plain labels on an existing issue or PR (Number required), refusing
 // the hive-controlled labels listed in issue_request_label.go;
 // "request_review" asks users and/or teams to review an existing PR (Number
-// required), validated in issue_request_review.go.
+// required), validated in issue_request_review.go; "edit_pr" replaces the
+// title and/or body of a PR one of this hive's accounts opened (Number
+// required), gated in issue_request_edit_pr.go.
 type IssueRequest struct {
-	Kind   string   `json:"kind,omitempty"` // "issue" (default) | "comment" | "claim" | "close" | "label" | "request_review"
+	Kind   string   `json:"kind,omitempty"` // "issue" (default) | "comment" | "claim" | "close" | "label" | "request_review" | "edit_pr"
 	Repo   string   `json:"repo"`
-	Title  string   `json:"title,omitempty"` // issue only
+	Title  string   `json:"title,omitempty"` // issue; edit_pr: the new PR title (empty leaves it)
 	Body   string   `json:"body,omitempty"`
 	Labels []string `json:"labels,omitempty"` // issue: labels to create with; label: labels to add
-	Number int      `json:"number,omitempty"` // comment/claim/close/label/request_review: issue/PR number
+	Number int      `json:"number,omitempty"` // comment/claim/close/label/request_review/edit_pr: issue/PR number
 	Agent  string   `json:"agent,omitempty"`
 	// RemoveLabels are the labels a "label" request takes OFF the item. It may
 	// be combined with Labels in one request (an add and a remove of the same
@@ -117,6 +122,7 @@ type IssueRequest struct {
 	// OverrideReason is required to deliberately close a human-filed bug-family
 	// issue before reporter confirmation (duplicate, not-a-bug, reporter asked).
 	OverrideReason string `json:"override_reason,omitempty"` // close only
+	StateReason    string `json:"state_reason,omitempty"`    // close only
 	// Parent is an optional issue number in the same repo. When set on an
 	// "issue" request, the watcher links the newly created issue to it as a
 	// GitHub sub-issue (POST .../issues/{parent}/sub_issues) after creating it,
@@ -167,6 +173,16 @@ type IssueRequest struct {
 	// consolidation (#14360): when set, the watcher files a new issue instead
 	// of folding the request into an existing one, and records the reason.
 	NoConsolidateReason string `json:"no_consolidate_reason,omitempty"` // issue only
+	// BundleDirective is the decomposer's grouping instruction for the family
+	// the new issue joins (issue only, requires Parent): "separate" (or its
+	// author-facing synonym "parallel") stamps the separate marker on the
+	// root so deliberately parallel children stay one PR each, while
+	// "consolidate" - and the default, empty - stamps the consolidator's
+	// marker so the family bundles into one work package from the moment the
+	// children exist (hivecommons/hive#22364). The stamp never fails the
+	// child's create, and a root already carrying a directive is left alone
+	// unless the instruction is explicit.
+	BundleDirective string `json:"bundle_directive,omitempty"` // issue only, requires parent
 	// BlockedOnPR parks the issue on an open PR in the same repo
 	// (hivecommons/hive#13093). On a "comment" request the watcher prefixes
 	// the note with the blocked-on marker, strips @-mentions so the note
@@ -238,11 +254,23 @@ type IssueResponse struct {
 	// asking again would only re-ping them for the same ask.
 	ReviewersAlreadyPending     []string `json:"reviewers_already_pending,omitempty"`
 	TeamReviewersAlreadyPending []string `json:"team_reviewers_already_pending,omitempty"`
+	// Edited reports which fields an "edit_pr" request replaced ("title",
+	// "body"), so the agent can confirm the edit without re-reading the PR.
+	Edited []string `json:"edited,omitempty"`
 	// ParentLinked reports that the created issue was linked as a GitHub
 	// sub-issue of req.Parent. ParentLinkError carries the (non-fatal) reason
 	// when a requested link did not succeed; the issue is still created OK.
 	ParentLinked    bool   `json:"parent_linked,omitempty"`
 	ParentLinkError string `json:"parent_link_error,omitempty"`
+	// RootBundleDirective reports the decompose-time bundle directive the
+	// watcher stamped on req.Parent's body when it filed this child
+	// (github.BundleDirectiveConsolidate or Separate), so the family bundles
+	// accordingly from the moment the children exist. Empty when the root
+	// already carried a ruling; RootBundleDirectiveError carries the
+	// (non-fatal) reason when no stamp could be made - the issue is still
+	// created OK.
+	RootBundleDirective      string `json:"root_bundle_directive,omitempty"`
+	RootBundleDirectiveError string `json:"root_bundle_directive_error,omitempty"`
 	// RepoFallbackFrom names the repo a cross-repo child asked to be filed
 	// in when the hive does not manage it (hivecommons/hive#18680): the
 	// child was filed in the parent's repo instead, which Number/URL name.
@@ -258,6 +286,15 @@ type IssueResponse struct {
 	// reads it here instead of assuming the claim landed.
 	Claimed    bool   `json:"claimed,omitempty"`
 	ClaimError string `json:"claim_error,omitempty"`
+	// RedirectedFrom is the issue a "claim" request asked for when the claim
+	// landed on its work bundle's root instead (hivecommons/hive#22416):
+	// Number is then the root. BundleChildren lists the children the root
+	// claim covers, in implementation order, and BundleNote is the work
+	// package instruction (one PR, a Fixes keyword per child). A claim on a
+	// root that anchors a package reports the package without a redirect.
+	RedirectedFrom int    `json:"redirected_from,omitempty"`
+	BundleChildren []int  `json:"bundle_children,omitempty"`
+	BundleNote     string `json:"bundle_note,omitempty"`
 }
 
 // IssueRequestAuthorizer mirrors PRRequestAuthorizer: it receives the claimed
@@ -340,6 +377,7 @@ func (c *Client) processIssueRequests(ctx context.Context, nowFn func() time.Tim
 }
 
 func (c *Client) processIssueRequestsInDir(ctx context.Context, nowFn func() time.Time, dir string) {
+	SweepSettledRequestFiles(c.logger, dir, SettledRequestTTL, nowFn())
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -379,7 +417,8 @@ func (c *Client) issueBackoffAllows(path string, nowFn func() time.Time) bool {
 // when the request has exceeded a give-up horizon and should be quarantined:
 // the 24h age horizon for every kind; for a create also
 // issueRequestMaxIdenticalFailures consecutive identical errors and
-// issueReconcileMaxAttempts needs-reconciliation refusals.
+// issueReconcileMaxAttempts needs-reconciliation refusals. An operator repo
+// pause (issueRequestPaused) never gives up: it only schedules the backoff.
 func (c *Client) issueNoteFailure(path, kind string, nowFn func() time.Time, err error) string {
 	c.issueRetryMu.Lock()
 	defer c.issueRetryMu.Unlock()
@@ -415,6 +454,13 @@ func (c *Client) issueNoteFailure(path, kind string, nowFn func() time.Time, err
 		backoff = retryableGitHubDelay(err, now, backoff, issueRetryMax, issueRetryRateLimitMax)
 	}
 	st.nextTry = now.Add(backoff)
+	if issueRequestPaused(err) {
+		// An operator pause lifts on its own and repeats the identical
+		// error every tick; neither the age nor the identical-error
+		// horizon may quarantine a request that is only waiting
+		// (hivecommons/hive#19400).
+		return ""
+	}
 	switch {
 	case now.Sub(st.firstTry) > issueRequestMaxAge:
 		return "request exceeded retry horizon"
@@ -462,7 +508,7 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 	if !c.issueBackoffAllows(path, nowFn) {
 		return
 	}
-	data, _, err := readUntrustedFile(path, requestMaxBytes)
+	data, fi, err := readUntrustedFile(path, requestMaxBytes)
 	if err != nil {
 		if errors.Is(err, errDropBoxFileRejected) {
 			// A FIFO, symlink, or oversize drop can never become a valid
@@ -504,6 +550,8 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 	case "issue":
 		if strings.TrimSpace(req.Repo) == "" || strings.TrimSpace(req.Title) == "" {
 			shapeErr = "issue request requires repo and title"
+		} else if reason := issueshape.ReportError(req.Title, req.Body); reason != "" {
+			shapeErr = reason
 		} else if placeholder, ok := issueUnsubstitutedTemplatePlaceholder(req.Title); ok {
 			shapeErr = "issue request title contains unsubstituted template placeholder " + strconv.Quote(placeholder)
 		} else if placeholder, ok := issueUnsubstitutedTemplatePlaceholder(req.Body); ok {
@@ -520,6 +568,8 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 			shapeErr = "comment request body contains unsubstituted template placeholder " + strconv.Quote(placeholder)
 		} else if issueBodyHasMisEscapedNewlines(req.Body) {
 			shapeErr = "comment request body contains literal newline escape sequences; use real newlines or --body-file"
+		} else if reason := CommentFileReferenceError(req.Body); reason != "" {
+			shapeErr = reason
 		}
 	case "claim", "close":
 		if strings.TrimSpace(req.Repo) == "" || req.Number <= 0 || strings.TrimSpace(req.Agent) == "" {
@@ -537,6 +587,8 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		} else {
 			shapeErr = reviewRequestShapeError(normalizeReviewers(req.Reviewers), normalizeTeamReviewers(req.TeamReviewers))
 		}
+	case "edit_pr":
+		shapeErr = editPRShapeError(req)
 	default:
 		shapeErr = "unknown kind " + strconv.Quote(kind)
 	}
@@ -546,12 +598,22 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 	if shapeErr == "" && req.WithdrawDecision && (kind != "comment" || req.NeedsDecision) {
 		shapeErr = "withdraw_decision applies to a comment only and cannot be combined with needs_decision"
 	}
+	// The bundle directive is a decomposition instruction: it rules how the
+	// WHOLE family groups, so it rides a child request and is refused
+	// anywhere else, before authorization and before any GitHub call.
+	if shapeErr == "" && strings.TrimSpace(req.BundleDirective) != "" {
+		if kind != "issue" || req.Parent <= 0 {
+			shapeErr = "bundle_directive requires a decomposition child: an issue create with parent"
+		} else if _, dErr := NormalizeBundleDirective(req.BundleDirective); dErr != nil {
+			shapeErr = dErr.Error()
+		}
+	}
 	if shapeErr != "" {
 		c.writeIssueResult(path, IssueResponse{OK: false, Error: shapeErr, At: nowFn().UTC().Format(time.RFC3339)})
 		_ = os.Rename(path, path+".bad")
 		c.issueClearRetry(path)
 		c.logger.Warn("issue-request watcher: malformed request quarantined",
-			slog.String("path", path), slog.String("reason", shapeErr))
+			slog.String("path", path), slog.String("agent", req.Agent), slog.String("reason", shapeErr))
 		return
 	}
 	// Cross-repo decomposition (hivecommons/hive#18680): resolve which
@@ -598,6 +660,17 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 	if err := authz(req.Agent, fileUID, kind); err != nil {
 		c.denyIssueRequest(path, req, err.Error(), nowFn)
 		return
+	}
+	// A comment that may park the item (--blocked-on-pr, or a not-agent-work
+	// verdict) also adds a label, strips `help wanted` and parks the stage,
+	// so it needs the label tier too: a comment-only grant (`converse`)
+	// must not reach label writes through the comment branch
+	// (hivecommons/hive#20351).
+	if kind == "comment" && c.commentRequestMayPark(req) {
+		if err := authz(req.Agent, fileUID, "label"); err != nil {
+			c.denyIssueRequest(path, req, "comment refused: --blocked-on-pr or a not-agent-work verdict also labels and parks the item, which needs label permission: "+err.Error(), nowFn)
+			return
+		}
 	}
 	// Lane write allowlist (#9587), keyed on the now-authorized agent name.
 	if reason, refused := c.refuseWrite(req.Agent, issueRequestWriteOp(kind), req.Repo, req.Number); refused {
@@ -668,6 +741,8 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 
 	meta := c.attributionMeta(req.Agent)
 	body := c.relayBody(req.Agent, req.Body)
+	// The agent's title is agent-authored text like the body: no em-dashes.
+	req.Title = prosefilter.SanitizeTitle(req.Title)
 	if kind == "issue" && req.Parent > 0 {
 		// Machine-readable child → parent marker (hivecommons/hive#12857):
 		// the sub-issue link below is best-effort and the ledger is
@@ -709,12 +784,63 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 			c.issueClearRetry(path)
 			return
 		}
+		// Repeat-breakdown guard (hivecommons/hive#21062): a parent whose
+		// earlier breakdown still has open children is not split again.
+		// Terminal like a prior-art refusal; an unreadable sub-issue list
+		// lets the child through rather than stalling a breakdown.
+		if req.Parent > 0 {
+			requestedAt := nowFn()
+			if fi != nil {
+				requestedAt = fi.ModTime()
+			}
+			block, gErr := c.priorBreakdownChildren(ctx, req, requestedAt)
+			if gErr != nil {
+				c.logger.Warn("issue-request watcher: could not read the parent's sub-issues; repeat-breakdown guard skipped",
+					slog.String("repo", req.Repo), slog.Int("parent", req.Parent), slog.String("error", gErr.Error()))
+			} else if block.Blocked() {
+				parentRepo := c.crossRepoParent(req)
+				if parentRepo == "" {
+					parentRepo = req.Repo
+				}
+				// A second agent breaking the parent down at the same time,
+				// or one whose parent another principal has claimed
+				// (hivecommons/hive#22614), is refused with the same audit
+				// action, naming both agents.
+				refusal := repeatBreakdownRefusal(parentRepo, req.Parent, block.Open)
+				reason := "earlier_breakdown"
+				if block.Holder != "" {
+					refusal = concurrentBreakdownRefusal(parentRepo, req.Parent, block)
+					reason = "concurrent_breakdown"
+					if block.ClaimHeld {
+						reason = "parent_claimed"
+					}
+				}
+				extra := []string{"open_children", strconv.Itoa(len(block.Open)), "reason", reason, "requesting_agent", req.Agent}
+				if block.Holder != "" {
+					extra = append(extra, "holder", block.Holder)
+				}
+				c.recordWriteAudit(AuditActionAgentIssueRepeatBreakdownRefused, meta,
+					WriteTarget{Repo: parentRepo, Number: req.Parent}, extra...)
+				c.logger.Info("issue-request watcher: refused a repeat breakdown of a parent",
+					slog.String("repo", req.Repo), slog.Int("parent", req.Parent), slog.Int("open_children", len(block.Open)),
+					slog.String("agent", req.Agent), slog.String("holder", block.Holder), slog.String("reason", reason))
+				c.writeIssueResult(path, IssueResponse{OK: false, Error: refusal, At: nowFn().UTC().Format(time.RFC3339)})
+				_ = os.Remove(path)
+				c.issueClearRetry(path)
+				return
+			}
+		}
 	}
 	if kind == "issue" && !req.Claim && req.Parent == 0 {
 		// Filed unclaimed = filed for outside help (#17299): the filer's
 		// later claim is refused by IssueStartBlockReason. --parent children
 		// are the hive's own decomposition backlog, so they stay unmarked.
-		body = withFiledForHelpMarker(body, req.Agent)
+		// project.filed_for_help_release_after: off writes no marker
+		// (hivecommons/hive#23105): a hive with no outside contributors
+		// leaves its self-filed issues to the filer.
+		if off, _ := c.filedForHelpRelease(); !off {
+			body = withFiledForHelpMarker(body, req.Agent)
+		}
 	}
 	if c.attributionTrailerOn() {
 		body = AppendTrailer(body, meta)
@@ -745,6 +871,7 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		}
 	}
 	closedPR := false
+	editPRBodySHA := "" // edit_pr: digest of the body written, for the audit entry
 	switch kind {
 	case "claim":
 		var reason string
@@ -767,10 +894,43 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 				verificationClaimCooldown.String()+" ago and nothing has changed since; do not re-verify it, and open a PR without a claim if you intend to fix it", nowFn)
 			return
 		}
+		// Correlation-first dispatch (#22416): a child whose work bundle is
+		// formable is claimed as that bundle, on its root. Once the root is
+		// claimed, req names it, so the start is booked on the root.
+		bundle, bundled := c.claimBundleFor(ctx, req)
+		if bundled && bundle.HeldFor != "" {
+			c.denyIssueRequest(path, req, "issue claim refused: "+bundle.HeldFor+"; back off and pick other work", nowFn)
+			return
+		}
+		if bundled && bundle.Root != req.Number {
+			var redirected bool
+			redirected, err = c.claimBundleRoot(ctx, req, bundle, nowFn)
+			if err != nil {
+				break
+			}
+			if redirected {
+				resp.OK, resp.Number, resp.RedirectedFrom = true, bundle.Root, req.Number
+				resp.BundleChildren, resp.BundleNote = bundle.Children, bundle.Note
+				req.Number = bundle.Root
+				break
+			}
+			bundled = false
+		}
 		err = c.claimIssueForAgent(ctx, req.Repo, req.Number, req.Agent, nowFn)
 		if err == nil {
 			resp.OK = true
 			resp.Number = req.Number
+			if bundled {
+				resp.BundleChildren, resp.BundleNote = bundle.Children, bundle.Note
+			}
+		} else {
+			var held *claimHeldError
+			if errors.As(err, &held) {
+				// Terminal, not a retry: the issue is another replica's now.
+				// Writing nothing leaves the winner's claim and label alone.
+				c.denyIssueRequest(path, req, "issue claim refused: "+held.Error()+"; back off and pick other work", nowFn)
+				return
+			}
 		}
 	case "comment":
 		// A verification marker already on the issue means this comment was
@@ -879,6 +1039,12 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 				}
 			}
 		}
+		// A note carrying the artifact form of the blocked-on marker parks
+		// the issue waiting on input: `blocked`, which the sweep lifts once
+		// the file is attached (hivecommons/hive#22011).
+		if _, waits := ParseBlockedArtifactMarker(body); waits && parkLabel == "" && req.BlockedOnPR == 0 && err == nil {
+			parkLabel = BlockedLabel
+		}
 		if err == nil && (withdraw == nil || !withdraw.posted) {
 			commentBody := issueOwnerStepBody(body, req.NeedsDecision && !issueDecisionDowngrade.Active, req.OwnerStep)
 			if issueDecisionDowngrade.workflows() {
@@ -966,6 +1132,9 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		if err == nil {
 			resp.OK = true
 			resp.Number = req.Number
+			if c.agentNote != nil {
+				c.agentNote(req.Repo, req.Number, req.Agent, body)
+			}
 		}
 	case "label":
 		// A re-park on a decision a maintainer already gave is refused; a
@@ -974,6 +1143,16 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		// the stale `approved-direction` does not read as a standing one.
 		var reason string
 		var refused, superseded bool
+		// An issue blocked waiting on an artifact is not re-parked on a
+		// person while the artifact is missing (hivecommons/hive#22011).
+		reason, refused, err = c.waitingOnInputRefusal(ctx, req.Repo, req.Number, addLabels)
+		if err != nil {
+			break
+		}
+		if refused {
+			c.denyIssueRequest(path, req, reason, nowFn)
+			return
+		}
 		reason, refused, superseded, err = c.reparkDecisionRefusal(ctx, req.Repo, req.Number, addLabels)
 		if err != nil {
 			break
@@ -1003,7 +1182,10 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 			}
 		}
 		if err == nil && len(plainLabels) > 0 {
-			err = c.AddLabels(ctx, req.Repo, req.Number, plainLabels)
+			// Journaled against a fresh read: keyed on the labels alone, a
+			// label added once and removed since dedupes as already applied
+			// and never comes back (hivecommons/hive#22379).
+			err = c.AddLabelsFresh(ctx, req.Repo, req.Number, plainLabels...)
 		}
 		if err == nil && issueHasLabel(plainLabels, VerifiedOpenLabel) {
 			// The agent's verdict that the work is not finished supersedes
@@ -1069,7 +1251,59 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 			resp.ReviewersAlreadyPending = pendingUsers
 			resp.TeamReviewersAlreadyPending = pendingTeams
 		}
+	case "edit_pr":
+		// Authorship gate (#19399): only a PR one of this hive's accounts
+		// opened, and not a merged one. A failed lookup takes the retry
+		// path; it is never read as permission to edit.
+		var currentBody, reason string
+		var refused bool
+		currentBody, reason, refused, err = c.editPRRefusal(ctx, req.Repo, req.Number)
+		if err != nil {
+			break
+		}
+		if refused {
+			c.denyIssueRequest(path, req, reason, nowFn)
+			return
+		}
+		var titlePtr, bodyPtr *string
+		var edited []string
+		if title := strings.TrimSpace(req.Title); title != "" {
+			titlePtr = &title
+			edited = append(edited, "title")
+		}
+		if strings.TrimSpace(req.Body) != "" {
+			// body is the relay-filtered text plus the attribution trailer
+			// (AppendTrailer is a no-op when the agent kept the PR's own).
+			// A carried-fence marker the current body holds is re-added
+			// when the rewrite dropped it: it is the only thing keeping an
+			// adopted contributor PR out of unattended merge. A rewrite that
+			// adds a marker the current body lacks is refused: only the
+			// adoption path writes them, and a decoy placed ahead of the
+			// real one must never reach the merge lanes.
+			if introducesCarriedFenceMarker(currentBody, body) {
+				c.denyIssueRequest(path, req, fmt.Sprintf("edit_pr refused: the new body of %s#%d carries a `%s` marker the current body does not; only the hive's adoption path writes these markers. Keep the existing markers verbatim and add none", req.Repo, req.Number, CarriedFenceMarkerPrefix), nowFn)
+				return
+			}
+			body = preserveCarriedFenceMarkers(currentBody, body)
+			bodyPtr = &body
+			edited = append(edited, "body")
+		}
+		err = c.EditPullRequest(ctx, req.Repo, req.Number, titlePtr, bodyPtr)
+		if err == nil {
+			resp.OK = true
+			resp.Number = req.Number
+			resp.Edited = edited
+			if bodyPtr != nil {
+				editPRBodySHA = editPRBodyDigest(*bodyPtr)
+			}
+		}
 	case "close":
+		switch req.StateReason {
+		case "", IssueStateReasonCompleted, "not_planned":
+		default:
+			c.denyIssueRequest(path, req, fmt.Sprintf("issue close refused: invalid state_reason %q; use completed or not_planned, or omit it", req.StateReason), nowFn)
+			return
+		}
 		// An issue with an open sub-issue is not finished, so an agent may
 		// not close it, with or without an override reason
 		// (automated_close_open_subissues.go). A pull request is not
@@ -1083,10 +1317,20 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 			c.denyIssueRequest(path, req, refusal, nowFn)
 			return
 		}
-		closedPR, err = c.closeIssue(ctx, req.Repo, req.Number, IssueCloseOptions{OverrideReason: req.OverrideReason})
+		closedPR, err = c.closeIssue(ctx, req.Repo, req.Number, IssueCloseOptions{
+			OverrideReason: req.OverrideReason,
+			StateReason:    req.StateReason,
+		})
 		if err == nil {
 			resp.OK = true
 			resp.Number = req.Number
+			if !closedPR {
+				// A close that leaves has-open-pr, hive/partially-addressed,
+				// hive/verified-open or stage state behind contradicts the
+				// closed issue (hivecommons/crux#175). Provenance labels
+				// (agent/*, kind/*) stay.
+				c.stripStaleVerifiedCloseLabels(ctx, req.Repo, req.Number)
+			}
 		}
 	default: // "issue"
 		var res CreateIssueResult
@@ -1108,7 +1352,14 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		} else if len(req.BlockedBy) > 0 {
 			dagSkipReason = "blocked_by"
 		}
-		res, err = c.createIssue(ctx, CreateIssueRequest{Repo: req.Repo, Title: req.Title, Body: issueOwnerStepBody(createBody, req.NeedsDecision && !issueDecisionDowngrade.Active, req.OwnerStep), Labels: createLabels, Origin: req.Agent, ConsolidateOpen: req.NoConsolidateReason == "", SkipSharedPathFold: dagSkipReason != ""})
+		// issues.write_for_floor_tier: the models marker, and a note naming the
+		// parts a weaker model would miss, go on a genuinely new work item
+		// only (NewIssueBody). Never a refusal: the issue is always filed.
+		tierVerdict := c.issueWritingFilingVerdict(req)
+		res, err = c.createIssue(ctx, CreateIssueRequest{Repo: req.Repo, Title: req.Title, Body: issueOwnerStepBody(createBody, req.NeedsDecision && !issueDecisionDowngrade.Active, req.OwnerStep), Labels: createLabels, Origin: req.Agent, ConsolidateOpen: req.NoConsolidateReason == "", SkipSharedPathFold: dagSkipReason != "", NewIssueBody: tierVerdict.newIssueBody()})
+		if err == nil && !res.AlreadyExisted && !res.Consolidated && !res.RejectedTwin {
+			c.recordIssueWritingIncomplete(req, meta, res.Number, tierVerdict)
+		}
 		if req.NoConsolidateReason != "" {
 			resp.ConsolidationSkippedReason = req.NoConsolidateReason
 			c.logger.Info("issue-request watcher: consolidation skipped at the caller's request",
@@ -1179,6 +1430,26 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 					}
 				}
 			}
+			// Decompose-time bundle stamp (hivecommons/hive#22364): the child
+			// just filed joins a family, so the family's grouping is ruled now,
+			// on the root, and the dispatch-time bundler has the consolidator's
+			// instruction from the moment the children exist. Best-effort like
+			// the sub-issue link above: never a failure of the create.
+			if req.Parent > 0 && !res.Consolidated {
+				stamped, stampErr := c.stampRootBundleDirective(ctx, req)
+				switch {
+				case stampErr != nil:
+					resp.RootBundleDirectiveError = stampErr.Error()
+					c.logger.Warn("issue-request watcher: could not stamp the bundle directive on the root",
+						slog.String("repo", req.Repo), slog.Int("parent", req.Parent),
+						slog.String("agent", req.Agent), slog.String("error", stampErr.Error()))
+				case stamped != "":
+					resp.RootBundleDirective = stamped
+					c.logger.Info("issue-request watcher: stamped the decompose-time bundle directive on the root",
+						slog.String("repo", req.Repo), slog.Int("parent", req.Parent),
+						slog.String("directive", stamped), slog.String("agent", req.Agent))
+				}
+			}
 			// Best-effort GitHub "blocked by" links (#9839), same contract as
 			// the parent link: never a failure of the create.
 			if len(req.BlockedBy) > 0 && !res.Consolidated && res.Number > 0 {
@@ -1205,6 +1476,24 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		c.notifyAgentStart(req.Agent, req.Repo, req.Number, startSignal)
 	}
 
+	// Notify agent activity hook for all successful relay writes.
+	// This drives the dashboard's responsive agent-list indicators (hivecommons/hive#22386).
+	c.notifyAgentActivity(req, kind, resp, nowFn())
+
+	// Session taint (#18987), observe only. Recorded once per relay write
+	// that completed, after every refusal, retry and dedupe gate, so the
+	// would-act data never describes an action the hive then refused or
+	// retried. A reused issue or comment published nothing new and is
+	// skipped. The enforcement phases move this check before the write.
+	if !resp.AlreadyExisted {
+		switch kind {
+		case "issue":
+			c.observeSessionTaint(ctx, req.Agent, sessiontaint.SinkRelayIssue, req.Repo)
+		case "comment":
+			c.observeSessionTaint(ctx, req.Agent, sessiontaint.SinkRelayComment, req.Repo)
+		}
+	}
+
 	action := AuditActionAgentIssueCreated
 	switch kind {
 	case "comment":
@@ -1217,12 +1506,17 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		action = AuditActionAgentLabelApplied
 	case "request_review":
 		action = AuditActionAgentReviewRequested
+	case "edit_pr":
+		action = AuditActionAgentPREdited
 	}
 	extra := []string{
 		"url", resp.URL,
 		"reused", strconv.FormatBool(resp.AlreadyExisted),
 		"consolidated", strconv.FormatBool(resp.Consolidated),
 		"override_reason", req.OverrideReason,
+	}
+	if resp.RedirectedFrom > 0 {
+		extra = append(extra, "redirected_from", strconv.Itoa(resp.RedirectedFrom))
 	}
 	if kind == "comment" && req.NeedsDecision && !issueDecisionDowngrade.Active {
 		extra = append(extra, "parked", c.needsDecisionLabel())
@@ -1244,6 +1538,12 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 			"reviewers", strings.Join(resp.ReviewersRequested, " "),
 			"team_reviewers", strings.Join(resp.TeamReviewersRequested, " "),
 			"already_pending", strings.Join(append(append([]string{}, resp.ReviewersAlreadyPending...), resp.TeamReviewersAlreadyPending...), " "),
+		}
+	}
+	if kind == "edit_pr" {
+		extra = []string{"edited", strings.Join(resp.Edited, " ")}
+		if editPRBodySHA != "" {
+			extra = append(extra, "body_sha256", editPRBodySHA)
 		}
 	}
 	if closedPR {
@@ -1270,6 +1570,7 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		// A deferral on a PR is a decision the activity monitor shows
 		// ("Deferred · waiting on #N"), not an absence of pickup (#17347).
 		c.recordPRDeferral(ctx, req, meta, resp.URL)
+		c.notifyAgentAction(AgentAction{Agent: req.Agent, Kind: AgentActionComment, Repo: req.Repo, Number: resp.Number, At: nowFn()})
 	}
 	c.logger.Info("issue-request watcher: request completed",
 		slog.String("repo", req.Repo), slog.String("kind", kind),
@@ -1278,21 +1579,62 @@ func (c *Client) handleOneIssueRequestFrom(ctx context.Context, path string, src
 		slog.String("agent", req.Agent))
 }
 
+// claimHeldError means the atomic claim gate refused the request because
+// another holder — normally a sibling replica of the same autoscaling lane —
+// already has the issue. It is terminal: the caller denies the request so the
+// loser backs off instead of retrying or writing a label.
+type claimHeldError struct{ holder string }
+
+func (e *claimHeldError) Error() string {
+	if e == nil || e.holder == "" {
+		return "issue is already claimed by another worker"
+	}
+	return "issue is already claimed by " + e.holder
+}
+
 // claimIssueForAgent is the write half of a claim, shared by the "claim"
-// request and an "issue" request with Claim set. It applies a namespaced
+// request and an "issue" request with Claim set. It first asks the ledger to
+// record the claim atomically (IssueClaimCommit), then applies a namespaced
 // ownership label (App bots can't be assignees), journaled against a fresh
 // read so a second claim on an issue whose earlier label lapsed is written,
 // not replayed (hivecommons/hive#12512). The stage — stage/020-claimed when
 // the in-progress mark is on; 030 needs PR evidence — is a fact for the
 // stage engine (see issue_inprogress.go).
 func (c *Client) claimIssueForAgent(ctx context.Context, repo string, number int, agent string, nowFn func() time.Time) error {
-	if err := c.AddLabelsFresh(ctx, repo, number, claimOwnershipLabel(agent)); err != nil {
+	// The ledger is the atomic guard, and it runs BEFORE any forge write.
+	// Autoscaled replicas of one lane (scanner, scanner-2, scanner-4 …) share
+	// one demand snapshot, so two can see the same issue as free. The loser
+	// must not write an ownership label or a stage: that label used to be the
+	// only record of its "claim", so the issue ended up with one label per
+	// replica and two replicas worked it. The gate is serialised by the
+	// ledger's mutex: it admits the agent a kick already listed, or lists an
+	// unheld issue to the first claimant, so exactly one replica wins and the
+	// other finds the sibling's listing and backs off.
+	recorded := false
+	if c.issueClaimCommit != nil {
+		won, holder, err := c.issueClaimCommit(ctx, repo, number, agent)
+		if err != nil {
+			return err
+		}
+		if !won {
+			return &claimHeldError{holder: holder}
+		}
+		recorded = holder != IssueClaimUnrecorded
+	}
+	if err := c.AddLabelsFresh(ctx, repo, number, c.claimOwnershipLabel(agent)); err != nil {
 		return err
 	}
 	if err := c.submitInProgressFact(ctx, repo, number, agent, nowFn()); err != nil {
 		return err
 	}
 	c.markInProgressStarted(ctx, repo, number, agent, nowFn())
+	if !recorded {
+		// A ledger-recorded claim's OnClaimed hook releases the marker
+		// (cmd/hive githubClaimHooks). With no guard, or a guard that ran
+		// without a ledger (claims disabled), no hook fires and this claim
+		// is final here.
+		c.ReleaseFiledForHelpForClaim(ctx, repo, number, agent)
+	}
 	return nil
 }
 
@@ -1334,15 +1676,16 @@ func (c *Client) claimCreatedIssue(ctx context.Context, req IssueRequest, authz 
 	if reason != "" {
 		return fail("issue claim refused: " + reason)
 	}
+	// The hub's ledger records the claim from this signal (SetAgentStartHook)
+	// BEFORE the labels are written, so the atomic gate in claimIssueForAgent
+	// sees the claim this request is about to record. It is not the plain
+	// `claim` signal: the hub only ledgers a start on an issue a kick listed
+	// to the agent, and nothing listed an issue the agent itself just filed,
+	// so this signal says "treat the filing as the listing".
+	c.notifyAgentStart(req.Agent, req.Repo, res.Number, AgentStartSignalFiledClaim)
 	if err := c.claimIssueForAgent(ctx, req.Repo, res.Number, req.Agent, nowFn); err != nil {
 		return fail(err.Error())
 	}
-	// The hub's ledger records the claim from this signal (SetAgentStartHook),
-	// not only the labels. It is not the plain `claim` signal: the hub only
-	// ledgers a start on an issue a kick listed to the agent, and nothing
-	// listed an issue the agent itself just filed, so this signal says
-	// "treat the filing as the listing".
-	c.notifyAgentStart(req.Agent, req.Repo, res.Number, AgentStartSignalFiledClaim)
 	if err := stripHelpWanted(ctx, c, req.Repo, res.Number); err != nil {
 		c.logger.Warn("issue-request watcher: claimed new issue but removing help wanted failed",
 			slog.String("repo", req.Repo), slog.Int("number", res.Number), slog.String("error", err.Error()))
@@ -1474,6 +1817,42 @@ func hiveDecisionDowngradeNote(question string) string {
 	return "Hive did not park this: engineering decision taken by hive — " + question + ". Owner may override with `/hive hold` or `needs-human`."
 }
 
+// dedupeTrackerTitlePrefix is the exact title opener of the dedupe agent's
+// rolling checklist. Together with the agent/dedupe lane label it identifies a
+// dedupe tracker; the body check below keeps a single actionable fix filed
+// under that title from being buried as a tracker.
+const dedupeTrackerTitlePrefix = "[dedupe] triage:"
+
+// isDedupeTrackerRequest reports whether req is the dedupe agent's rolling
+// tracker: the agent/dedupe lane, the exact `[dedupe] triage:` title opener,
+// and a dedupe-checklist body that carries more than one task line. A body
+// with one task line is one actionable change, not a tracker, so it
+// classifies normally and is not buried.
+func isDedupeTrackerRequest(req IssueRequest, body string) bool {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.Title)), dedupeTrackerTitlePrefix) {
+		return false
+	}
+	if !issueHasLabel(req.Labels, dedupeAgentLabelName) {
+		return false
+	}
+	if _, _, ok := parseDedupeChecklist(body); !ok {
+		return false
+	}
+	return dedupeChecklistTaskLineCount(body) > 1
+}
+
+// dedupeChecklistTaskLineCount counts the checkbox task lines of a dedupe
+// checklist body, ticked or open.
+func dedupeChecklistTaskLineCount(body string) int {
+	n := 0
+	for _, line := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
+		if dedupeTaskLineDonePattern.MatchString(line) || dedupeTaskLineOpenPattern.MatchString(line) {
+			n++
+		}
+	}
+	return n
+}
+
 // issueCreateLabels is the label set and body a `needs_decision` issue
 // request is created with: the configured decision park label, or — when
 // the hive takes the engineering decision itself — stage/010-actionable in
@@ -1481,6 +1860,35 @@ func hiveDecisionDowngradeNote(question string) string {
 // the create call; the stage engine owns them from the first sweep on.
 func (c *Client) issueCreateLabels(ctx context.Context, req IssueRequest, body string) (labels []string, createBody string, d issueDecisionDowngrade) {
 	labels, createBody = req.Labels, body
+	// Auto-filed noise classes are classified at filing time so they never
+	// reach the decision inbox: a dedupe tracker is a rolling checklist the
+	// hive works itself (the `triage/advisory` standing tracker), and an
+	// operations-family infrastructure alert is operational work at 010.
+	// Both drop a requested decision park; neither asks a person anything.
+	if isDedupeTrackerRequest(req, createBody) {
+		labels = removeDecisionParkLabels(labels, c.needsDecisionLabel())
+		return appendLabelIfMissing(labels, dedupeAdvisoryLabelName), createBody, d
+	}
+	if operationalAlertTitle(req.Title) && isOperationalAlertFiler(req.Agent, req.Labels) {
+		labels = removeDecisionParkLabels(labels, c.needsDecisionLabel())
+		labels = appendLabelIfMissing(labels, operationsLaneLabelName)
+		return appendLabelIfMissing(labels, stagelabels.Actionable.Label()), createBody, d
+	}
+	if hiveIssueRequestActor(req.Agent, req.Labels) && summaryAsksMaintainerDecision(body) {
+		// A hive-filed issue whose Summary asks a maintainer to decide,
+		// confirm or accept is parked on the configured decision label
+		// (hivecommons/hive#21747). With --needs-decision the park is
+		// never downgraded; without it, only an explicitly configured
+		// "resolve" policy lifts it (hivecommons/hive#22304), and the
+		// lift is recorded like any other downgrade: a Decision-taken
+		// note in the body and the decision-resolved audit.
+		if req.NeedsDecision || !c.summaryDecisionAskResolvedByPolicy(req.Title, body) {
+			return appendLabelIfMissing(labels, c.needsDecisionLabel()), createBody, d
+		}
+		question := decisionQuestionSummary(req.Title, body)
+		d = issueDecisionDowngrade{Active: true, Question: question, Note: hiveDecisionDowngradeNote(question)}
+		return labels, appendHiveDecisionTaken(createBody, question), d
+	}
 	if !req.NeedsDecision {
 		return labels, createBody, d
 	}
@@ -1583,6 +1991,26 @@ func removeDecisionParkLabels(labels []string, configured string) []string {
 
 // issueRequestWriteOp maps a validated issue-request kind to its write-surface
 // operation name (#9587).
+// commentRequestMayPark reports whether a comment request can take the
+// comment branch's park path: a --blocked-on-pr target, or a not-agent-work
+// verdict in the structured field or the body (raw or as relayed). It is
+// decided on the request alone, before any GitHub call, so it is
+// conservative: a verdict on a PR, or a blocked-on target that turns out
+// settled, still counts.
+func (c *Client) commentRequestMayPark(req IssueRequest) bool {
+	if req.BlockedOnPR > 0 {
+		return true
+	}
+	if _, ok := ParseBlockedArtifactMarker(req.Body); ok {
+		return true
+	}
+	if _, ok := notAgentWorkVerdictFor(req, req.Body); ok {
+		return true
+	}
+	_, ok := ParseNotAgentWorkMarker(c.relayBody(req.Agent, req.Body))
+	return ok
+}
+
 func issueRequestWriteOp(kind string) string {
 	switch kind {
 	case "comment":
@@ -1595,6 +2023,8 @@ func issueRequestWriteOp(kind string) string {
 		return WriteOpLabel
 	case "request_review":
 		return WriteOpRequestReview
+	case "edit_pr":
+		return WriteOpEditPR
 	default:
 		return WriteOpCreateIssue
 	}
@@ -1606,6 +2036,24 @@ func issueUnsubstitutedTemplatePlaceholder(text string) (string, bool) {
 
 func issueBodyHasMisEscapedNewlines(body string) bool {
 	return issueshape.BodyHasMisEscapedNewlines(body)
+}
+
+// CommentFileReferenceError returns the refusal for a comment body that,
+// once the gh-wrapper identity footer is set aside, is only an `@file`
+// reference such as `@reply-6119971561.md` (hivecommons/hive#20789), and ""
+// otherwise. The footer is stripped because a body relayed through the
+// wrapper arrives with it appended, and the filename is still the whole of
+// what the agent wrote. Every comment relay that posts without the wrapper
+// (this watcher and the Forgejo spoke's forge request relay) calls it.
+func CommentFileReferenceError(body string) string {
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	if loc := attributionIdentityFooter.FindStringIndex(body); loc != nil {
+		body = body[:loc[0]]
+	}
+	if !issueshape.FileReferenceBody(body) {
+		return ""
+	}
+	return "comment request " + issueshape.FileReferenceMessage
 }
 
 // failIssueRequest is the retry path for a request whose GitHub call or
@@ -1624,6 +2072,11 @@ func (c *Client) failIssueRequest(path string, req IssueRequest, kind string, re
 	}
 	c.logger.Warn("issue-request watcher: request failed, will retry with backoff",
 		slog.String("repo", req.Repo), slog.String("kind", kind), slog.String("error", err.Error()))
+	if issueRequestPaused(err) {
+		// An operator pause is deliberate quiet, not a clogged queue.
+		clearIssueRequestStuck(path)
+		return
+	}
 	c.observeIssueRequestStuck(path, req.Repo, kind, err, nowFn())
 }
 
@@ -1737,6 +2190,12 @@ type CreateIssueRequest struct {
 	// never be filed (#13914). The host's rejection is applied by the
 	// caller's own eligibility rule; any other rejected twin still gates.
 	IgnoreClosedTwin int
+	// NewIssueBody, when set, rewrites the body of a genuinely new issue
+	// only: it runs after the exact-title reuse, the rejected-twin gate and
+	// the open-twin and component folds have all decided to create, so text
+	// meant for a new issue never lands in a consolidation comment. The
+	// relay uses it for the issues.write_for_floor_tier marker and note.
+	NewIssueBody func(body string) string
 }
 
 // OriginLabel returns the provenance label this request resolves to: an
@@ -1837,7 +2296,7 @@ func (c *Client) createIssue(ctx context.Context, req CreateIssueRequest) (Creat
 	// (#7153). Checked before the dedupe lookup so a malformed title never
 	// becomes the thing future filings dedupe against.
 	if err := validateIssueTemplateFilled(title, body); err != nil {
-		return CreateIssueResult{}, fmt.Errorf("CreateIssue: %w", err)
+		return CreateIssueResult{}, fmt.Errorf("CreateIssue: %w", permanentIssueRequestErrorf("%v", err))
 	}
 	if leak, ok := c.scanCanaryText(title+"\n"+body, "hive-open-issue:"+repo); ok {
 		if c.canaryFailClosed {
@@ -1846,6 +2305,23 @@ func (c *Client) createIssue(ctx context.Context, req CreateIssueRequest) (Creat
 	}
 	title = logscrub.ScrubString(title)
 	body = logscrub.ScrubString(body)
+
+	// Per-repo path ignore list (#21574): a finding whose ONLY evidence is
+	// out-of-scope paths is not filed. Checked before the dedupe lookup so a
+	// suppressed finding costs no API call and never becomes a twin a later
+	// legitimate finding folds into. A finding citing no files, or any single
+	// in-scope file, is filed exactly as before.
+	if refs := issueFileRefSet(title + "\n" + body); len(refs) > 0 {
+		paths := make([]string, 0, len(refs))
+		for p := range refs {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		if c.AllRepoPathsIgnored(repo, paths) {
+			return CreateIssueResult{}, permanentIssueRequestErrorf(
+				"every path this finding cites is on the repo's ignore_paths list (out of scope for this hive): %s", summarizePaths(paths))
+		}
+	}
 
 	// Idempotency: list recent open issues and reuse an exact-title match.
 	// Issues.ListByRepo is strongly consistent (unlike the Search API, whose
@@ -1913,7 +2389,7 @@ func (c *Client) createIssue(ctx context.Context, req CreateIssueRequest) (Creat
 		fileSetTwin = scan.fileSet
 		componentTwin, componentPath, componentCount = scan.component, scan.componentPath, scan.componentCount
 		openComponent, openComponentOldest = scan.componentCounts, scan.componentOldest
-		if req.SkipSharedPathFold {
+		if req.SkipSharedPathFold || findingBreaksBuild(title, body) {
 			fileSetTwin, componentTwin, openComponent = nil, nil, nil
 		}
 	}
@@ -2038,6 +2514,9 @@ func (c *Client) createIssue(ctx context.Context, req CreateIssueRequest) (Creat
 		usable = append(usable, l)
 	}
 
+	if req.NewIssueBody != nil {
+		body = req.NewIssueBody(body)
+	}
 	ghReq := &gh.IssueRequest{Title: gh.Ptr(title), Body: gh.Ptr(body)}
 	if len(usable) > 0 {
 		ghReq.Labels = &usable
@@ -2475,11 +2954,29 @@ func (c *Client) foldTargetEligible(is *gh.Issue, originLabel string) bool {
 				return false
 			}
 		}
+		// A covered or claimed issue already has a PR or an agent on its own
+		// scope, and the claim gate refuses new work on it (#22570).
+		if strings.EqualFold(name, CoveredByPRLabel) || strings.HasPrefix(strings.ToLower(name), claims.ClaimedByPrefix) {
+			return false
+		}
 		if wantLane != "" && strings.HasPrefix(strings.ToLower(name), agentLaneLabelPrefix) && !strings.EqualFold(name, wantLane) {
 			return false
 		}
 	}
 	return true
+}
+
+// findingBreaksBuild reports whether a finding says the build or an update
+// path is broken. Such a finding is never folded (#22570): it must stay
+// claimable on its own, not wait behind an unrelated tracker.
+func findingBreaksBuild(title, body string) bool {
+	t := strings.ToLower(title + "\n" + body)
+	for _, k := range []string{"fix(build)", "fails to build", "failing build", "build fails", "build is broken", "breaks the build", "update fails", "update path"} {
+		if strings.Contains(t, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // pickFoldComponent picks the shared path to fold into: among paths cited by

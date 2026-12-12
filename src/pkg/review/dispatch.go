@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
 	"github.com/hivecommons/hive/pkg/escalation"
 	"github.com/hivecommons/hive/pkg/outputschema"
+	"github.com/hivecommons/hive/pkg/review/autoscale"
 	"github.com/hivecommons/hive/pkg/stagelabels"
 )
 
@@ -46,6 +48,14 @@ const (
 	// when a head's reviews expired DefaultMaxRedispatch times.
 	HoldReasonDispatchExhausted = "review-dispatch-exhausted"
 )
+
+// PushCapableFixerFallbacks are the builder lanes PR-branch rework falls back
+// to, after the configured fixer candidates, when none of those can push to a
+// PR branch (hivecommons/hive#20677). At ACMM L4 the default fixer (scanner)
+// is ISSUES_ONLY while quality and ci-maintainer are ISSUES_AND_PRS. A
+// fallback is only used when it is a configured, enabled agent whose mode can
+// push.
+var PushCapableFixerFallbacks = []string{"quality", "ci-maintainer"}
 
 // ReviewDispatchStatePath is where the review swarm records which
 // (repo, number, headSHA, perspective) tuples it has already dispatched. It is
@@ -180,6 +190,35 @@ type DispatchOptions struct {
 	// FixerAvailable optionally filters repair candidates by runtime liveness.
 	// Nil preserves the existing capability-only selection.
 	FixerAvailable func(string) bool
+	// FixerPushBlocked reports a candidate whose mode cannot push to a PR
+	// branch (config.AgentPushBlocked). Such an agent never receives fix
+	// rework: its token cannot push, so the rework could never land
+	// (hivecommons/hive#20677). A PR with no push-capable candidate is held
+	// for a human at once. Nil keeps the old selection.
+	FixerPushBlocked func(string) bool
+	// FixerLanePushCapable admits a PushCapableFixerFallbacks lane. The lanes
+	// are tried only after a configured candidate was skipped as
+	// push-blocked, so a hive where nobody is blocked routes exactly as
+	// before. Nil never tries them.
+	FixerLanePushCapable func(string) bool
+	// FixerPushesWorkflows reports whether agent may push .github/workflows/**
+	// to repo (owner/repo): its scoped token asks for the Workflows
+	// permission (config.AgentPushesWorkflows) and it serves repo
+	// (config.AgentServesRepo). A fix for a PR that edits a workflow file goes
+	// to the first candidate that can: GitHub refuses that push from any other
+	// token, so the fix is done and then lost. Nil keeps the candidate order
+	// as it is.
+	FixerPushesWorkflows func(agent, repo string) bool
+	// PRChangedFiles lists a PR's changed paths (known false when they could
+	// not be read). The planner calls it only while planning a fix kick whose
+	// first candidate cannot push workflow files and some other candidate
+	// can, and only when pr.ChangedFilesKnown is false.
+	PRChangedFiles func(pr PullRequest) (paths []string, known bool)
+	// WorkflowsLanes lists the lanes serving repo (owner/repo) whose token can
+	// push workflow files, in order (config.WorkflowsCapableLanes). They are
+	// the last fixer candidates for a PR that edits one, each held to the same
+	// checks as the rest.
+	WorkflowsLanes func(repo string) []string
 	ProjectOrg     string
 	AIAuthor       string
 	// AppLogin is this hive's GitHub App bot login ("<slug>[bot]", "" when
@@ -197,6 +236,11 @@ type DispatchOptions struct {
 	// threads (hivecommons/hive#9360).
 	ReviewBotLogins      []string
 	ReviewBotMinPriority string
+	// VerifyOwnBlockingNotes carries review.own_threads.resolve_fixed_blocking
+	// into the prompt builder (PromptOptions.VerifyOwnBlockingNotes), so every
+	// review asked for while it is on re-checks the hive's open blocking
+	// notes (hivecommons/hive#21694).
+	VerifyOwnBlockingNotes bool
 	// PerspectiveModels is review.perspective_models: a backend/model that
 	// replaces the reviewer's review_models pool for the named perspective.
 	// The reviewer's exclusions and fallback still apply to it.
@@ -269,8 +313,24 @@ type DispatchOptions struct {
 	DeltaRereview     bool
 	DeltaTrivialLines int
 	DeltaMaxAge       time.Duration
-	Agents            []AgentCapability
-	Now               time.Time
+	// ProviderBudgetExceeded is the inference budget latch and
+	// ProviderHeadroomPct the lowest remaining provider quota: the inputs
+	// the reviewer autoscaler's provider guards read. While either guard
+	// would refuse a scale-up, spare slots are not spent on pending-CI heads
+	// (ReviewPriorityCIPendingSpare); every other band is unaffected
+	// (hivecommons/hive#21830). ProviderHeadroomKnown is false when no
+	// provider has a reading, so the zero value never holds anything.
+	ProviderBudgetExceeded bool
+	ProviderHeadroomKnown  bool
+	ProviderHeadroomPct    float64
+	Agents                 []AgentCapability
+	Now                    time.Time
+	// RecordedReports are the perspective reports on disk for the planned
+	// PRs (RecordedReportsFor). A head with no aggregate yet treats the ones
+	// for its current head and body, received within the pending TTL, as
+	// delivered: the relay recorded them after this cycle's collect, and
+	// asking again would run a second review of a head already judged.
+	RecordedReports []RecordedReport
 
 	// AnsweredHeadsOnly plans the heads a trusted maintainer answered
 	// (PullRequest.HumanChangeRequest on the current head) even when review
@@ -280,6 +340,37 @@ type DispatchOptions struct {
 	// hive that does not require review approval was recorded, the PR moved
 	// to 070-fixing, and no agent was ever told (Danathar/dns-failover#155).
 	AnsweredHeadsOnly bool
+
+	// WithholdCIPendingSpare keeps review kicks off PR heads whose CI is
+	// still running (ReviewPriorityCIPendingSpare) even above the provider
+	// floor; such a head is reviewed once its CI settles and it falls into a
+	// normal band. The caller decides it from review.spare_ci_pending and
+	// provider headroom (hivecommons/hive#21829). False keeps the historical
+	// behaviour.
+	WithholdCIPendingSpare bool
+}
+
+// SpareCIPendingSettingHold is the SpareCIPendingHeld reason when
+// review.spare_ci_pending, not the provider floor, holds a pending-CI head
+// (hivecommons/hive#21829).
+const SpareCIPendingSettingHold = "review.spare_ci_pending"
+
+// spareCIPendingGuard names what holds the ci-pending-spare band this cycle:
+// the autoscale provider guard when the floor is down, else
+// SpareCIPendingSettingHold when the setting withholds it, else "" when spare
+// slots may go to it.
+func (o DispatchOptions) spareCIPendingGuard() string {
+	headroom := float64(-1)
+	if o.ProviderHeadroomKnown {
+		headroom = o.ProviderHeadroomPct
+	}
+	if guard := autoscale.ProviderGuard(o.ProviderBudgetExceeded, headroom); guard != "" {
+		return guard
+	}
+	if o.WithholdCIPendingSpare {
+		return SpareCIPendingSettingHold
+	}
+	return ""
 }
 
 type DispatchState struct {
@@ -326,6 +417,16 @@ type DispatchState struct {
 	// rest of the list; the record is dropped once it is dispatched or
 	// settled.
 	Waits []ReviewWaitRecord `json:"review_waits,omitempty"`
+	// CheckRecovered records, per head of another bot's PR, the required
+	// checks that were red when its changes_requested verdict arrived,
+	// and when the one re-review their recovery earns was asked
+	// (CheckRecoveredRevisit). It is what keeps that re-review to one per
+	// head, across restarts too.
+	CheckRecovered []CheckRecoveredRevisit `json:"check_recovered_revisits,omitempty"`
+	// ReviewErrors counts, per head, the reviews that failed for a hive-side
+	// reason, which sets the backoff before the next retry
+	// (hivecommons/hive#21213). Dropped once the head gets a real verdict.
+	ReviewErrors []ReviewErrorRetry `json:"review_errors,omitempty"`
 }
 
 // ReviewWaitRecord is the durable form of ReviewWait: the per-head count of
@@ -416,6 +517,12 @@ type WithheldFix struct {
 	// onto this one without a review session. Nothing was published for
 	// this head; the review the author can read is the one on CarriedFrom.
 	CarriedFrom string `json:"carried_from,omitempty"`
+	// Excluded is the fix-dispatch exclusion code the refusal recorded
+	// (FixDispatchExcluded*), so a reader can tell the cases apart without
+	// parsing Reason: FixDispatchExcludedOtherBotAuthor means another bot
+	// owns the branch and the hive will not push a fix to this head. Empty
+	// on records written before the field existed.
+	Excluded string `json:"excluded,omitempty"`
 }
 
 // WithheldFixSetting names the config key an operator turns on to let the
@@ -458,6 +565,11 @@ type PendingReview struct {
 	// stamps it onto the verdict (ModelStamps) so the artifact says so.
 	DeltaPreviousHead string    `json:"delta_previous_head,omitempty"`
 	Dispatched        time.Time `json:"dispatched_at"`
+	// Delivered is when ConfirmDelivered saw this row's kick reach its
+	// agent; zero until then. The relay reads it (PendingDelivered) to tell
+	// the dispatch's own answer from a queue-mode review the agent ran
+	// before the kick arrived.
+	Delivered time.Time `json:"delivered_at,omitzero"`
 }
 
 type RecentReview struct {
@@ -486,6 +598,13 @@ type PendingFix struct {
 	Agent      string    `json:"agent"`
 	Attempts   int       `json:"attempts"`
 	Dispatched time.Time `json:"dispatched_at"`
+	// RequestSource and RequestID name the maintainer request the fix was
+	// kicked for (HumanChangeRequest Source and SourceID), when there was
+	// one: a request carried over the hive's own base merge onto a later
+	// head is the same request and gets no second kick while this fix is
+	// pending (carriedRequestFixPending).
+	RequestSource string `json:"request_source,omitempty"`
+	RequestID     int64  `json:"request_id,omitempty"`
 }
 
 type FixAttempt struct {
@@ -545,6 +664,12 @@ type DispatchKick struct {
 	// Priority is why the PR was placed where it was in this cycle's
 	// dispatch order (ReviewPriority*), for the dispatch log.
 	Priority string
+	// WorkflowsRouted marks a fix kick moved to a candidate that can push
+	// .github/workflows/** because the PR edits a workflow file and the
+	// agent the candidate order picked cannot. WorkflowsRoutedFrom is that
+	// agent, empty when no candidate in the usual order was available.
+	WorkflowsRouted     bool
+	WorkflowsRoutedFrom string
 }
 
 // SkippedReviewModel is a perspective kick the planner withheld because the
@@ -600,11 +725,31 @@ type DispatchPlan struct {
 	// spent. They are the reviewer autoscaler's demand signal
 	// (hivecommons/hive#14685): one entry per PR, on its current head.
 	Waiting []ReviewWait
+	// SpareCIPendingHeld are the pending-CI heads that still owed
+	// perspectives but were kept out of this cycle's spare review slots
+	// because the provider floor is down (DispatchOptions.ProviderBudgetExceeded,
+	// ProviderHeadroomPct) or review.spare_ci_pending withholds them
+	// (DispatchOptions.WithholdCIPendingSpare). Reason names the autoscale
+	// guard, or SpareCIPendingSettingHold for the setting. They are not
+	// Waiting: the hold is deliberate, not a reviewer shortage.
+	SpareCIPendingHeld []ReviewWait
 	// Promoted are the heads this cycle walked ahead of the rest of the
 	// list because they had waited ReviewWaitStarvationCycles or more
 	// consecutive cycles for a reviewer. The caller logs each one.
 	Promoted []ReviewWaitRecord
-	State    DispatchState
+	// CheckRecoveredRevisits are the heads whose one re-review after a
+	// recovered required check was asked for THIS cycle. The caller logs
+	// each one.
+	CheckRecoveredRevisits []CheckRecoveredRevisit
+	// CheckRecoveredEnded are the heads whose recovered-check re-review
+	// ended THIS cycle (AnsweredAt set). The caller logs each one.
+	CheckRecoveredEnded []CheckRecoveredEnd
+	// ReviewErrorEscalations are heads whose reviews failed for a hive-side
+	// reason ReviewErrorEscalateAfter or more times, reported once per new
+	// failure. The caller logs them as a hive health problem for the
+	// operator; they are retried, never handed to the repo maintainer.
+	ReviewErrorEscalations []ReviewErrorRetry
+	State                  DispatchState
 }
 
 // ReviewWait is one PR left waiting for a reviewer this cycle.
@@ -647,9 +792,16 @@ type FixDispatchExclusion struct {
 }
 
 const (
-	FixDispatchExcludedPending              = "pending-fix-already-dispatched"
-	FixDispatchExcludedAttemptsExhausted    = "fix-attempts-exhausted"
-	FixDispatchExcludedNoEnabledFixer       = "no-enabled-fixer"
+	FixDispatchExcludedPending           = "pending-fix-already-dispatched"
+	FixDispatchExcludedAttemptsExhausted = "fix-attempts-exhausted"
+	FixDispatchExcludedNoEnabledFixer    = "no-enabled-fixer"
+	// FixDispatchExcludedNoPushCapableFixer: fixer agents exist, but none of
+	// them has a mode that can push to the PR branch (hivecommons/hive#20677).
+	FixDispatchExcludedNoPushCapableFixer = "no-push-capable-fixer"
+	// NoPushCapableFixerHumanDecisionReason is the hold reason recorded for
+	// that case. It keeps the "no enabled kick-capable fixer" phrase the fix
+	// dispatch status keys on.
+	NoPushCapableFixerHumanDecisionReason   = "no enabled kick-capable fixer agent can push to the PR branch"
 	FixDispatchExcludedNotHiveAuthored      = "not-hive-authored"
 	FixDispatchExcludedNotHiveAuthoredDCO   = "not-hive-authored-squash-signoff"
 	FixAttemptsExhaustedHumanDecisionReason = "fix-attempts-exhausted"
@@ -657,6 +809,10 @@ const (
 	// to the reviewers instead of the fixer this cycle (hivecommons/hive#14665).
 	FixDispatchExcludedRevisitBodyEdited = "verdict-revisit:body-edited"
 	FixDispatchExcludedRevisitStale      = "verdict-revisit:stale-reviewer"
+	// FixDispatchExcludedRevisitCheckRecovered is another bot's head whose
+	// changes_requested verdict arrived while a required check was
+	// red, and that check has passed since (checkRecoveredRevisitDue).
+	FixDispatchExcludedRevisitCheckRecovered = "verdict-revisit:required-check-recovered"
 	// FixDispatchExcludedOtherBotAuthor is a PR another bot opened and
 	// keeps regenerating (otherBotAuthor): a fix pushed there is
 	// overwritten on the bot's next run, so it spends no fix attempt.
@@ -665,7 +821,24 @@ const (
 	// supersession (PullRequest.SupersededByHive): its fixes go to the
 	// hive's copy, never to the original's branch.
 	FixDispatchExcludedSupersededByHive = "superseded-by-hive-copy"
+	// FixDispatchExcludedDecisionNoChange is a head a person's `/hive
+	// decision <text>` sent to fixing whose fix run was delivered and ended
+	// with no new head: the instruction needed no change (it meant "keep it
+	// as it is"), so the PR goes back to that person instead of being
+	// re-kicked on the same head (hivecommons/hive#23273).
+	FixDispatchExcludedDecisionNoChange = "decision-no-change"
+	// DecisionNoChangeHumanDecisionReason prefixes the hold recorded for
+	// that case; the decision's comment id follows the colon, so a newer
+	// decision on the same head is planned again (DecisionNoChangeHoldReason).
+	DecisionNoChangeHumanDecisionReason = "decision-needed-no-change"
 )
+
+// DecisionNoChangeHoldReason is the hold reason for a decision whose fix
+// run pushed no new head: DecisionNoChangeHumanDecisionReason and the
+// decision's id.
+func DecisionNoChangeHoldReason(requestID int64) string {
+	return DecisionNoChangeHumanDecisionReason + ":" + strconv.FormatInt(requestID, 10)
+}
 
 func LoadDispatchState(path string) (DispatchState, error) {
 	explicit := path != ""
@@ -743,7 +916,11 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 		maxParallel = DefaultMaxParallelReviews
 	}
 	availableSlots := maxParallel
+	spareGuard := opts.spareCIPendingGuard()
 	prs, plan.Promoted = promoteStarvedWaits(prs, plan.State.Waits, opts.ProjectOrg)
+	// recoveredDue are the heads sent down the recovered-check revisit this
+	// cycle; markCheckRecoveredAsked spends the ask of those that got a kick.
+	recoveredDue := map[string]bool{}
 	prs = orderByReviewPriority(prs, plan.Promoted, opts.ProjectOrg, lastReviewWasPreparation(plan.State.Recent))
 	for _, pr := range prs {
 		pr.Repo = fullRepoName(pr.Repo, opts.ProjectOrg)
@@ -756,31 +933,68 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 		// FanOut, checked above). Author kind still decides what happens AFTER
 		// the verdict: fixPushAllowed and the merge lanes, not this loop.
 		revisiting := false
+		// checkRecovered is a same-head revisit of another bot's head
+		// whose required check recovered (checkRecoveredRevisitDue). It is
+		// asked like any revisit, and like one it is never a delta.
+		checkRecovered := false
+		// recordedOnly: delivered holds only reports the relay recorded
+		// after this cycle's collect (recordedDelivered), not an aggregate.
+		recordedOnly := false
 		var delivered map[Perspective]Verdict
 		var deliveredHeads map[Perspective][]string
 		var awaiting *Aggregate
+		// recordedOwed is what this head's aggregate recorded it was owed
+		// (Aggregate.Owed): perspectives asked here, kept after the
+		// dispatch rows they were read from are gone.
+		var recordedOwed []Perspective
 		if answeredHead(pr) {
 			plan.answerHead(pr, artifact, opts, now)
 			continue
 		}
+		if approvalAnsweredHead(pr) {
+			// A maintainer's `/hive decision approve` stands on this head
+			// (hivecommons/hive#22430, the maintainer decision, option A):
+			// it overrides the swarm's reject / changes_requested there, so
+			// the planner kicks no fix and holds no person, and a hold an
+			// earlier verdict placed on the head comes off. The merge gates
+			// and the stage engine read the same record.
+			plan.approveHead(pr)
+			continue
+		}
 		if agg, ok := artifact.AggregateForBody(pr.Repo, pr.Number, pr.HeadSHA, pr.BodyDigest); ok {
+			plan.liftUnansweredHeadsHold(pr, agg)
+			recordedOwed = agg.Owed
 			// A verdict normally settles a PR until its head moves. That is
 			// right while the reviewer is sound, and a trap once a
 			// reviewer-side defect is found: without this, verdicts produced
 			// by a known-broken reviewer stay frozen until someone happens to
 			// push a commit.
 			revisitReason := ""
+			// revisitCutoff is the in-flight guard's line: a review of the
+			// head dispatched after it is the revisit's own.
+			revisitCutoff := opts.ReviseVerdictsBefore
+			// recoveredAnswered are the perspectives a recovered-check
+			// re-review already has (checkRecoveredRevisitDue).
+			var recoveredAnswered map[Perspective]Verdict
+			var recoveredHeads map[Perspective][]string
 			if staleVerdictRevisitable(pr.Repo, agg, opts) {
 				revisitReason = FixDispatchExcludedRevisitStale
 			} else if bodyEditedVerdictRevisitable(pr, agg) {
 				revisitReason = FixDispatchExcludedRevisitBodyEdited
+			} else if due, cutoff, answered, heads := plan.checkRecoveredRevisitDue(pr, agg, opts, now); due {
+				revisitReason = FixDispatchExcludedRevisitCheckRecovered
+				revisitCutoff = cutoff
+				recoveredAnswered, recoveredHeads = answered, heads
 			}
 			// A revisit re-asks the reviewers; it must not keep the fixer
 			// away from a changes_requested head indefinitely. After
 			// RevisitStarvationCycles consecutive revisit cycles with no fix
 			// kick, the fix path is taken regardless (hivecommons/hive#14665).
+			// A recovered-check revisit keeps no fixer away: the head is
+			// another bot's, whose fix is withheld either way.
+			fixerWaits := revisitReason != "" && revisitReason != FixDispatchExcludedRevisitCheckRecovered && agg.Verdict == VerdictChangesRequested
 			forcedFix := false
-			if revisitReason != "" && agg.Verdict == VerdictChangesRequested {
+			if fixerWaits {
 				if starved := revisitStarvedCycles(plan.State, pr); starved >= RevisitStarvationCycles {
 					plan.ForcedFixes = append(plan.ForcedFixes, ForcedFix{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Reason: revisitReason, Cycles: starved})
 					revisitReason = ""
@@ -811,12 +1025,23 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 						plan.expireHeadPending(pr, opts, deliveredHeads, now)
 					}
 					plan.expirePending(pr, opts, now)
+					if agg.ReviewError {
+						// A hive-side failure is not a decision for a person:
+						// drop any hold an earlier requires_human reading left,
+						// and re-ask the failed perspectives once the backoff
+						// has elapsed (hivecommons/hive#21213).
+						plan.State.Human = removeHiveSideFailureHolds(plan.State.Human, pr)
+						if !plan.reviewErrorRetryDue(pr, agg, now) {
+							continue
+						}
+					}
 				} else {
 					// A forced fix leaves the in-flight revisit's pending
 					// entries alone: the relay binds its verdicts to them.
 					if !forcedFix {
 						plan.State.Pending = removePendingForHead(plan.State.Pending, pr)
 					}
+					plan.State.ReviewErrors = removeReviewErrorsForHead(plan.State.ReviewErrors, pr)
 					if headsMode {
 						plan.acknowledgeSkippedDecision(pr, agg, opts, now)
 					}
@@ -833,7 +1058,15 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 					continue
 				}
 			} else {
-				if agg.Verdict == VerdictChangesRequested {
+				checkRecovered = revisitReason == FixDispatchExcludedRevisitCheckRecovered
+				if checkRecovered {
+					recoveredDue[checkRecoveredKey(pr.Repo, pr.Number, pr.HeadSHA)] = true
+					// Asked one perspective at a time, the re-review must
+					// not ask again the ones that answered it or that it
+					// already kicked.
+					delivered, deliveredHeads = recoveredAnswered, recoveredHeads
+				}
+				if fixerWaits {
 					plan.noteRevisitStarvation(pr, revisitReason, now)
 				}
 				// Pending entries are the lifetime record of what this head has
@@ -844,7 +1077,7 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 				// shows as entries dispatched after the cutoff, and clearing
 				// those would re-kick the same PR every cycle until its new
 				// verdict lands.
-				if revisitInFlight(plan.State, pr, opts.ReviseVerdictsBefore) {
+				if revisitInFlight(plan.State, pr, revisitCutoff) {
 					// A revisit whose reviewer died is stuck the same way an
 					// unreviewed head is: the stale verdict stands and nothing
 					// re-asks. Let the TTL release it.
@@ -875,6 +1108,13 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 				plan.expireHeadPending(pr, opts, nil, now)
 			}
 			plan.expirePending(pr, opts, now)
+			// A verdict the relay recorded after this cycle's collect is a
+			// review of this head that already happened; only the
+			// perspectives it did not answer are owed.
+			if recorded := recordedDelivered(pr, opts, now); len(recorded) > 0 {
+				delivered = recorded
+				recordedOnly = true
+			}
 		}
 		// Delta re-review: a head whose PR was judged at an earlier head is
 		// reviewed against the diff from that head, and a trivial delta
@@ -883,11 +1123,14 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 		// not once this head already has dispatch entries (a review is in
 		// flight or partly delivered; the restamp would race it).
 		var delta *DeltaContext
-		if !revisiting && delivered == nil {
-			mode, ctx, prior := planDelta(pr, artifact, opts, now)
+		// Reports recorded after the collect keep the delta re-review for
+		// the perspectives still owed; like pending entries, they rule out
+		// the restamp, which would race them.
+		if !revisiting && !checkRecovered && (delivered == nil || recordedOnly) {
+			mode, ctx, prior := planDelta(pr, artifact, plan.State, opts, now)
 			switch mode {
 			case deltaModeTrivial:
-				if !plan.hasPendingForHead(pr) {
+				if !plan.hasPendingForHead(pr) && !recordedOnly {
 					plan.DeltaRestamps = append(plan.DeltaRestamps, DeltaRestamp{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, PreviousHead: ctx.PreviousHead, Aggregate: restampAggregate(prior, pr, *ctx, now)})
 					continue
 				}
@@ -896,15 +1139,30 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 				delta = ctx
 			}
 		}
+		if awaiting != nil && plan.holdUnansweredHeads(pr, *awaiting, opts, now) {
+			continue
+		}
+		// Below the provider floor the autoscaler adds no reviewer, so the
+		// ones there are not spent on a head whose CI is still running: it
+		// is the head most likely to be pushed again (hivecommons/hive#21830).
+		// review.spare_ci_pending (#21829) can withhold those slots above the
+		// floor too; the head waits for its CI and returns in a normal band.
+		if spareGuard != "" && pr.Priority == ReviewPriorityCIPendingSpare {
+			if len(dispatchableMissingPerspectives(plan.State, pr, opts.Perspectives, delivered)) > 0 {
+				plan.SpareCIPendingHeld = append(plan.SpareCIPendingHeld, ReviewWait{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Reason: spareGuard})
+			}
+			continue
+		}
 		if availableSlots <= 0 {
-			if len(pendingMissingPerspectives(plan.State, pr, opts.Perspectives.List(), delivered)) > 0 {
+			if len(dispatchableMissingPerspectives(plan.State, pr, opts.Perspectives, delivered)) > 0 {
 				plan.recordWait(pr, ReviewWaitNoParallelSlot)
 			}
 			continue
 		}
 		authorBase := prAuthorBase(pr, opts.Agents)
+		asked := askedForPR(plan.State, pr, recordedOwed, opts.Perspectives)
 		if prHeads := reviewersForPR(heads, pr.AuthorAgent, authorBase); len(prHeads) > 0 {
-			availableSlots = plan.dispatchHeads(pr, prHeads, opts, delivered, deliveredHeads, revisiting, delta, availableSlots, now)
+			availableSlots = plan.dispatchHeads(pr, prHeads, opts, delivered, deliveredHeads, asked, revisiting, delta, availableSlots, now)
 			// Once every head has settled, the base reviews the heads'
 			// reports and records the decided verdict (#13542).
 			if awaiting != nil {
@@ -918,7 +1176,7 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 		if len(prReviewers) == 0 {
 			continue
 		}
-		missing := pendingMissingPerspectives(plan.State, pr, opts.Perspectives.List(), delivered)
+		missing := dispatchableMissingPerspectives(plan.State, pr, opts.Perspectives, delivered)
 		if len(missing) == 0 {
 			continue
 		}
@@ -930,7 +1188,9 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 		// is deliberately not applied here: it exists to bound how many review
 		// COMMENTS one PR collects, and a combined review produces exactly one
 		// however many perspectives it covers. Applying it anyway would drop
-		// perspectives to buy quiet that has already been bought.
+		// perspectives to buy quiet that has already been bought. Every
+		// perspective the kick asks is owed by name until it reports
+		// (reviewCoverage), whatever the cap says.
 		if opts.CombinedPerspectives {
 			reviewer, free := freeReviewer(prReviewers, plan.inFlight(opts, now))
 			if !free {
@@ -956,23 +1216,28 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 				plan.State.Human = upsertHuman(plan.State.Human, HumanReviewHold{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Reason: noIndependentModelReason(pr.AuthorModel), UpdatedAt: now})
 				continue
 			}
+			// One prompt for every perspective it asks: a delta only when
+			// each of them reported at the previous head.
+			kickDelta := deltaFor(delta, missing...)
 			msg := BuildCombinedPrompt(pr, missing, PromptOptions{
-				PostComments:          opts.PostComments,
-				AcknowledgeNoFindings: opts.AcknowledgeNoFindings,
-				Revise:                revisiting,
-				Perspectives:          opts.Perspectives,
-				ProposeFixesOnly:      !fixPushAllowed(pr, opts),
-				ProposeFixesBotAuthor: proposeFixesBotAuthor(pr, opts),
-				WritingGuideSection:   opts.WritingGuideSection,
-				ReviewBotLogins:       opts.ReviewBotLogins,
-				ReviewBotMinPriority:  opts.ReviewBotMinPriority,
-				ReviewBackend:         choice.Backend,
-				ReviewModel:           choice.Model,
-				Delta:                 delta,
+				PostComments:           opts.PostComments,
+				AcknowledgeNoFindings:  opts.AcknowledgeNoFindings,
+				Revise:                 revisiting,
+				Perspectives:           opts.Perspectives,
+				ProposeFixesOnly:       !fixPushAllowed(pr, opts),
+				ProposeFixesBotAuthor:  proposeFixesBotAuthor(pr, opts),
+				WritingGuideSection:    opts.WritingGuideSection,
+				ReviewBotLogins:        opts.ReviewBotLogins,
+				ReviewBotMinPriority:   opts.ReviewBotMinPriority,
+				VerifyOwnBlockingNotes: opts.VerifyOwnBlockingNotes,
+				ReviewBackend:          choice.Backend,
+				ReviewModel:            choice.Model,
+				ReviewEffort:           choice.Effort,
+				Delta:                  kickDelta,
 			})
-			plan.ReviewKicks = append(plan.ReviewKicks, DispatchKick{Agent: agent, Message: msg, PRRef: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Kind: "review", Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: missing[0], Perspectives: missing, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewBackend: choice.Backend, ReviewModel: choice.Model, ReviewModelFallback: choice.Fallback, BotAuthorRouted: botRouted, DeltaPreviousHead: deltaPreviousHead(delta), Priority: pr.Priority})
+			plan.ReviewKicks = append(plan.ReviewKicks, DispatchKick{Agent: agent, Message: msg, PRRef: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Kind: "review", Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: missing[0], Perspectives: missing, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewBackend: choice.Backend, ReviewModel: choice.Model, ReviewModelFallback: choice.Fallback, BotAuthorRouted: botRouted, DeltaPreviousHead: deltaPreviousHead(kickDelta), Priority: pr.Priority})
 			for _, p := range missing {
-				plan.State.Pending = append(plan.State.Pending, PendingReview{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: p, Agent: agent, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewModel: stampedReviewModel(reviewer, choice), DeltaPreviousHead: deltaPreviousHead(delta), Dispatched: now})
+				plan.State.Pending = append(plan.State.Pending, PendingReview{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: p, Agent: agent, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewModel: stampedReviewModel(reviewer, choice), DeltaPreviousHead: deltaPreviousHead(kickDelta), Dispatched: now})
 			}
 			availableSlots--
 			continue
@@ -991,9 +1256,23 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 		// already received is what makes "max perspectives per PR" mean what
 		// it says. A force-push clears the pending entries, so genuinely new
 		// code earns a fresh budget.
+		//
+		// A perspective already asked on this head whose row expired with no
+		// report is owed until it reports (reviewCoverage), and it already
+		// holds part of the budget: it is asked again first, and even when
+		// the rest of the budget is spent, so the cap never leaves an asked
+		// perspective unasked while the head waits on it.
 		if perPR := opts.effectiveMaxPerspectivesPerPR(); perPR > 0 {
 			covered := opts.Perspectives.Len() - len(missing)
 			remaining := perPR - covered
+			var reasked int
+			missing, reasked = owedFirst(missing, asked)
+			// In one cycle no more re-asks than the cap as it stands now: a
+			// cap lowered since the perspectives were asked bounds them too.
+			reasked = min(reasked, perPR)
+			if remaining < reasked {
+				remaining = reasked
+			}
 			if remaining <= 0 {
 				continue
 			}
@@ -1027,26 +1306,32 @@ func PlanDispatch(prs []PullRequest, artifact Artifact, state DispatchState, opt
 				plan.State.Human = upsertHuman(plan.State.Human, HumanReviewHold{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Reason: noIndependentModelReason(pr.AuthorModel), UpdatedAt: now})
 				continue
 			}
+			// A delta only for a perspective that reported at the previous
+			// head; one absent there reads the whole change.
+			perspectiveDelta := deltaFor(delta, perspective)
 			msg := BuildPerspectivePromptWith(perspective, pr, PromptOptions{
-				PostComments:          opts.PostComments,
-				AcknowledgeNoFindings: opts.AcknowledgeNoFindings,
-				Revise:                revisiting,
-				Perspectives:          opts.Perspectives,
-				ProposeFixesOnly:      !fixPushAllowed(pr, opts),
-				ProposeFixesBotAuthor: proposeFixesBotAuthor(pr, opts),
-				WritingGuideSection:   opts.WritingGuideSection,
-				ReviewBotLogins:       opts.ReviewBotLogins,
-				ReviewBotMinPriority:  opts.ReviewBotMinPriority,
-				ReviewBackend:         choice.Backend,
-				ReviewModel:           choice.Model,
-				Delta:                 delta,
+				PostComments:           opts.PostComments,
+				AcknowledgeNoFindings:  opts.AcknowledgeNoFindings,
+				Revise:                 revisiting,
+				Perspectives:           opts.Perspectives,
+				ProposeFixesOnly:       !fixPushAllowed(pr, opts),
+				ProposeFixesBotAuthor:  proposeFixesBotAuthor(pr, opts),
+				WritingGuideSection:    opts.WritingGuideSection,
+				ReviewBotLogins:        opts.ReviewBotLogins,
+				ReviewBotMinPriority:   opts.ReviewBotMinPriority,
+				VerifyOwnBlockingNotes: opts.VerifyOwnBlockingNotes,
+				ReviewBackend:          choice.Backend,
+				ReviewModel:            choice.Model,
+				ReviewEffort:           choice.Effort,
+				Delta:                  perspectiveDelta,
 			})
-			plan.ReviewKicks = append(plan.ReviewKicks, DispatchKick{Agent: agent, Message: msg, PRRef: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Kind: "review", Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: perspective, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewBackend: choice.Backend, ReviewModel: choice.Model, ReviewModelFallback: choice.Fallback, BotAuthorRouted: botRouted, DeltaPreviousHead: deltaPreviousHead(delta), Priority: pr.Priority})
-			plan.State.Pending = append(plan.State.Pending, PendingReview{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: perspective, Agent: agent, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewModel: stampedReviewModel(reviewer, choice), DeltaPreviousHead: deltaPreviousHead(delta), Dispatched: now})
+			plan.ReviewKicks = append(plan.ReviewKicks, DispatchKick{Agent: agent, Message: msg, PRRef: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Kind: "review", Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: perspective, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewBackend: choice.Backend, ReviewModel: choice.Model, ReviewModelFallback: choice.Fallback, BotAuthorRouted: botRouted, DeltaPreviousHead: deltaPreviousHead(perspectiveDelta), Priority: pr.Priority})
+			plan.State.Pending = append(plan.State.Pending, PendingReview{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, BodyDigest: pr.BodyDigest, Perspective: perspective, Agent: agent, AuthorAgent: pr.AuthorAgent, HiveAuthored: hiveAuthored(pr, opts), AuthorModel: pr.AuthorModel, ReviewModel: stampedReviewModel(reviewer, choice), DeltaPreviousHead: deltaPreviousHead(perspectiveDelta), Dispatched: now})
 			availableSlots--
 		}
 	}
 	plan.State.Waits = reconcileWaits(plan.State.Waits, plan.Waiting, opts.ProjectOrg, now)
+	plan.markCheckRecoveredAsked(recoveredDue, now)
 	return plan
 }
 
@@ -1694,14 +1979,45 @@ func answeredHead(pr PullRequest) bool {
 // agent and the swarm re-reviews the head the fix pushes. One kick per head:
 // dispatchFix's pending check.
 func (p *DispatchPlan) answerHead(pr PullRequest, artifact Artifact, opts DispatchOptions, now time.Time) {
+	if decisionNoChangeHeld(p.State.Human, pr) {
+		// The fixer already ran for this decision on this head and pushed
+		// nothing: the head waits for the person, not another kick
+		// (hivecommons/hive#23273).
+		p.recordFixExclusion(pr, FixDispatchExcludedDecisionNoChange, maxHistoricalFixAttemptsForPR(p.State.FixAttempts, pr.Repo, pr.Number))
+		return
+	}
 	p.State.Pending = removePendingForHead(p.State.Pending, pr)
 	p.State.Human = removeHumanForHead(p.State.Human, pr)
+	if f, ok := carriedRequestFixPending(p.State.Fixes, p.State.FixAttempts, pr, opts, now); ok {
+		// One fix kick per maintainer request: the hive only merged the
+		// base into the branch since the fixer was kicked for it.
+		p.recordFixExclusion(pr, FixDispatchExcludedPending, f.Attempts)
+		return
+	}
 	agg, _ := artifact.AggregateForBody(pr.Repo, pr.Number, pr.HeadSHA, pr.BodyDigest)
 	if fixPushAllowed(pr, opts) {
 		p.dispatchFix(pr, agg, opts, now)
 	} else {
 		p.withholdFix(pr, agg, opts, now)
 	}
+}
+
+// approvalAnsweredHead reports whether a trusted maintainer's bare
+// `/hive decision approve` stands against pr's current head: the head is
+// answered-approved, so the verdict on it holds nothing
+// (hivecommons/hive#22430).
+func approvalAnsweredHead(pr PullRequest) bool {
+	req := pr.HumanApproval
+	return req != nil && SameHeadSHA(req.HeadSHA, pr.HeadSHA)
+}
+
+// approveHead clears an approval-answered head: the pending reviews and the
+// human holds an earlier verdict on that head placed come off, and nothing
+// is kicked (hivecommons/hive#22430). The record is durable in the
+// HumanChangeRequestStore, so no state entry is needed to keep it.
+func (p *DispatchPlan) approveHead(pr PullRequest) {
+	p.State.Pending = removePendingForHead(p.State.Pending, pr)
+	p.State.Human = removeHumanForHead(p.State.Human, pr)
 }
 
 // planAnsweredHeads is PlanDispatch while review dispatch is off
@@ -1764,6 +2080,7 @@ func (p *DispatchPlan) withholdFix(pr PullRequest, agg Aggregate, opts DispatchO
 		SettingEnabled: enabled,
 		Reason:         reason,
 		Withheld:       now,
+		Excluded:       excluded,
 	}
 	if agg.Delta != nil && agg.Delta.Trivial && SameHeadSHA(agg.HeadSHA, pr.HeadSHA) {
 		w.CarriedFrom = strings.TrimSpace(agg.Delta.PreviousHead)
@@ -1787,6 +2104,16 @@ func (p *DispatchPlan) dispatchFix(pr PullRequest, agg Aggregate, opts DispatchO
 			p.recordFixExclusion(pr, FixDispatchExcludedPending, p.State.Fixes[idx].Attempts)
 			return
 		}
+		if f := p.State.Fixes[idx]; pendingFixExpired(f, opts, now) && decisionFixPushedNothing(p.State.FixAttempts, f, pr) {
+			// The fix run for a person's decision was delivered and its
+			// time is up with the head unchanged: the decision needed no
+			// change. Hand the head back to that person rather than
+			// spending the fix budget re-kicking it (hivecommons/hive#23273).
+			p.State.Fixes = append(p.State.Fixes[:idx], p.State.Fixes[idx+1:]...)
+			p.recordFixExclusion(pr, FixDispatchExcludedDecisionNoChange, f.Attempts)
+			p.addHuman(pr, DecisionNoChangeHoldReason(f.RequestID), now)
+			return
+		}
 		pendingAttempts = p.State.Fixes[idx].Attempts
 		p.State.Fixes = append(p.State.Fixes[:idx], p.State.Fixes[idx+1:]...)
 	}
@@ -1802,23 +2129,105 @@ func (p *DispatchPlan) dispatchFix(pr PullRequest, agg Aggregate, opts DispatchO
 		p.addHuman(pr, FixAttemptsExhaustedHumanDecisionReason, now)
 		return
 	}
-	agent := selectFixerAgent(pr, opts)
+	// One read of the PR's files at most, shared by both selections below.
+	touchesWorkflows := workflowFilesCheck(pr, opts)
+	agent, from, routed := planFixer(pr, opts, touchesWorkflows)
 	if agent == "" {
-		p.recordFixExclusion(pr, FixDispatchExcludedNoEnabledFixer, attempts)
 		// Temporary runtime backpressure must remain retryable rather than
 		// becoming a maintainer decision. Preserve the configuration hold only
 		// when no candidate is capable even without the liveness filter.
 		capabilityOnly := opts
 		capabilityOnly.FixerAvailable = nil
-		if selectFixerAgent(pr, capabilityOnly) == "" {
-			p.addHuman(pr, "no enabled kick-capable fixer agent is available", now)
+		exclusion := FixDispatchExcludedNoEnabledFixer
+		hold := ""
+		if capable, _, _ := planFixer(pr, capabilityOnly, touchesWorkflows); capable == "" {
+			hold = "no enabled kick-capable fixer agent is available"
+			if opts.FixerPushBlocked != nil {
+				noPushFilter := capabilityOnly
+				noPushFilter.FixerPushBlocked = nil
+				if selectFixerAgent(pr, noPushFilter) != "" {
+					// Agents exist, but none of them can push to the PR
+					// branch: hold for a human now instead of spending the
+					// fix budget on rework that cannot land (#20677).
+					hold = NoPushCapableFixerHumanDecisionReason
+					exclusion = FixDispatchExcludedNoPushCapableFixer
+				}
+			}
+		}
+		p.recordFixExclusion(pr, exclusion, attempts)
+		if hold != "" {
+			p.addHuman(pr, hold, now)
 		}
 		return
 	}
 	attempts++
 	msg := BuildFixPrompt(pr, agg, attempts, escalation.MaxReEngagements)
-	p.FixKicks = append(p.FixKicks, DispatchKick{Agent: agent, Message: msg, PRRef: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Kind: "fix", Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA})
-	p.State.Fixes = append(p.State.Fixes, PendingFix{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Agent: agent, Attempts: attempts, Dispatched: now})
+	p.FixKicks = append(p.FixKicks, DispatchKick{Agent: agent, Message: msg, PRRef: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Kind: "fix", Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, WorkflowsRouted: routed, WorkflowsRoutedFrom: from})
+	fix := PendingFix{Repo: pr.Repo, Number: pr.Number, HeadSHA: pr.HeadSHA, Agent: agent, Attempts: attempts, Dispatched: now}
+	if req := pr.HumanChangeRequest; req != nil && SameHeadSHA(req.HeadSHA, pr.HeadSHA) {
+		fix.RequestSource, fix.RequestID = req.Source, req.SourceID
+	}
+	p.State.Fixes = append(p.State.Fixes, fix)
+}
+
+// decisionFixPushedNothing reports whether f, a pending fix on pr's head,
+// was kicked for the `/hive decision <text>` that still stands on that head
+// and was delivered to its agent (a FixAttempt is recorded): the agent ran
+// for the decision and the head did not move.
+func decisionFixPushedNothing(attempts []FixAttempt, f PendingFix, pr PullRequest) bool {
+	req := pr.HumanChangeRequest
+	if req == nil || req.IsApproval() || req.Source != HumanChangeRequestSourceDecision || req.SourceID == 0 {
+		return false
+	}
+	if f.RequestSource != req.Source || f.RequestID != req.SourceID || !SameHeadSHA(f.HeadSHA, pr.HeadSHA) || !SameHeadSHA(req.HeadSHA, pr.HeadSHA) {
+		return false
+	}
+	return hasFixAttempt(attempts, f)
+}
+
+// decisionNoChangeHeld reports whether pr's head holds for its person
+// because the fix run for the decision standing on it pushed nothing
+// (DecisionNoChangeHoldReason). A newer decision on the same head carries
+// another id and is planned again.
+func decisionNoChangeHeld(holds []HumanReviewHold, pr PullRequest) bool {
+	req := pr.HumanChangeRequest
+	if req == nil || req.Source != HumanChangeRequestSourceDecision || req.SourceID == 0 {
+		return false
+	}
+	want := DecisionNoChangeHoldReason(req.SourceID)
+	for _, h := range holds {
+		if h.Reason == want && samePRHead(h.Repo, h.Number, h.HeadSHA, pr.Repo, pr.Number, pr.HeadSHA) {
+			return true
+		}
+	}
+	return false
+}
+
+// carriedRequestFixPending returns the fix already kicked for pr's
+// maintainer request when that request was carried onto pr's head over the
+// hive's own base merge (CarriedFromHead set) and that fix is still open:
+// same PR, same request source and ID, at another head, no FixAttempt
+// recorded for it yet, and not past PendingFixTTL. Once its FixAttempt is
+// recorded (attempts) the carried head is planned under the ordinary rules,
+// as before carried requests were deduplicated.
+func carriedRequestFixPending(fixes []PendingFix, attempts []FixAttempt, pr PullRequest, opts DispatchOptions, now time.Time) (PendingFix, bool) {
+	req := pr.HumanChangeRequest
+	if req == nil || strings.TrimSpace(req.CarriedFromHead) == "" || req.SourceID == 0 {
+		return PendingFix{}, false
+	}
+	for _, f := range fixes {
+		if f.Number != pr.Number || !strings.EqualFold(f.Repo, pr.Repo) || SameHeadSHA(f.HeadSHA, pr.HeadSHA) {
+			continue
+		}
+		if f.RequestSource != req.Source || f.RequestID != req.SourceID {
+			continue
+		}
+		if hasFixAttempt(attempts, f) || pendingFixExpired(f, opts, now) {
+			continue
+		}
+		return f, true
+	}
+	return PendingFix{}, false
 }
 
 func (p *DispatchPlan) addHuman(pr PullRequest, reason string, now time.Time) {
@@ -1882,16 +2291,54 @@ func hasLabelFold(labels []string, want string) bool {
 	return false
 }
 
-func selectFixerAgent(pr PullRequest, opts DispatchOptions) string {
+// fixerCandidates is the fix kick's candidate order: review.fixer_agent, the
+// PR's lane, the default fixer, then review.fixer_fallback_agents.
+func fixerCandidates(pr PullRequest, opts DispatchOptions) []string {
 	candidates := []string{strings.TrimSpace(opts.FixerAgent), strings.TrimSpace(pr.Lane), DefaultFixerAgent}
-	candidates = append(candidates, opts.FixerFallbackAgents...)
-	for _, candidate := range candidates {
-		if candidate == "" || (opts.FixerAvailable != nil && !opts.FixerAvailable(candidate)) {
+	return append(candidates, opts.FixerFallbackAgents...)
+}
+
+// fixerUsable reports whether candidate may take a fix kick: enabled,
+// unpaused, kick-driven and not on demand, available when FixerAvailable is
+// set, and able to push to a PR branch when FixerPushBlocked is set
+// (hivecommons/hive#20677).
+func fixerUsable(candidate string, opts DispatchOptions) bool {
+	if candidate == "" || fixerPushBlocked(candidate, opts) || (opts.FixerAvailable != nil && !opts.FixerAvailable(candidate)) {
+		return false
+	}
+	for _, a := range opts.Agents {
+		if a.Name == candidate && a.Enabled && !a.Paused && !a.OnDemand && a.UsesKick {
+			return true
+		}
+	}
+	return false
+}
+
+// fixerPushBlocked reports a candidate whose mode cannot push to a PR branch.
+func fixerPushBlocked(candidate string, opts DispatchOptions) bool {
+	return opts.FixerPushBlocked != nil && opts.FixerPushBlocked(candidate)
+}
+
+func selectFixerAgent(pr PullRequest, opts DispatchOptions) string {
+	blocked := false
+	for _, candidate := range fixerCandidates(pr, opts) {
+		if candidate == "" {
 			continue
 		}
-		for _, a := range opts.Agents {
-			if a.Name == candidate && a.Enabled && !a.Paused && !a.OnDemand && a.UsesKick {
-				return candidate
+		if fixerPushBlocked(candidate, opts) {
+			blocked = true
+			continue
+		}
+		if fixerUsable(candidate, opts) {
+			return candidate
+		}
+	}
+	// Only a hive whose configured fixer cannot push falls back to the
+	// built-in builder lanes (#20677).
+	if blocked && opts.FixerLanePushCapable != nil {
+		for _, lane := range PushCapableFixerFallbacks {
+			if opts.FixerLanePushCapable(lane) && fixerUsable(lane, opts) {
+				return lane
 			}
 		}
 	}
@@ -1921,7 +2368,11 @@ func ConfirmDelivered(state DispatchState, planned, delivered []DispatchKick) Di
 			// first perspective alone would leave every other verdict in the
 			// array with nothing to bind to once its pending entry is gone.
 			for _, p := range kickPerspectives(k) {
-				state.Recent = upsertRecentReview(state.Recent, RecentReview{Repo: k.Repo, Number: k.Number, HeadSHA: k.HeadSHA, BodyDigest: k.BodyDigest, Perspective: p, Agent: k.Agent, Head: k.Head, Decision: k.Decision, AuthorAgent: k.AuthorAgent, HiveAuthored: k.HiveAuthored, AuthorModel: k.AuthorModel, ReviewModel: k.ReviewModel, DeltaPreviousHead: k.DeltaPreviousHead, Confirmed: now, Priority: k.Priority})
+				// Dispatched carries the pending row's planning time, so a
+				// verdict that binds this row after the pending one is gone
+				// (pending_ttl, a settled head) is still known as a review
+				// asked for at that time (review.KeepsPriorReport).
+				state.Recent = upsertRecentReview(state.Recent, RecentReview{Repo: k.Repo, Number: k.Number, HeadSHA: k.HeadSHA, BodyDigest: k.BodyDigest, Perspective: p, Agent: k.Agent, Head: k.Head, Decision: k.Decision, AuthorAgent: k.AuthorAgent, HiveAuthored: k.HiveAuthored, AuthorModel: k.AuthorModel, ReviewModel: k.ReviewModel, DeltaPreviousHead: k.DeltaPreviousHead, Dispatched: pendingDispatchedAt(state.Pending, k, p), Confirmed: now, Priority: k.Priority})
 			}
 		}
 	}
@@ -1950,6 +2401,14 @@ func ConfirmDelivered(state DispatchState, planned, delivered []DispatchKick) Di
 	for _, p := range state.Pending {
 		k := DispatchKick{Kind: "review", Agent: p.Agent, Repo: p.Repo, Number: p.Number, HeadSHA: p.HeadSHA, Perspective: p.Perspective}
 		if !undelivered[dispatchKickKey(k)] {
+			if p.Delivered.IsZero() && pendingRowDelivered(p, delivered) {
+				// The row itself records that its kick reached the agent,
+				// so the relay can tell the dispatch's own answer from a
+				// queue-mode review for as long as the row lives, past the
+				// recent-dispatch row's 24-hour retention
+				// (review.PendingDelivered).
+				p.Delivered = now
+			}
 			pending = append(pending, p)
 		}
 	}
@@ -1967,6 +2426,41 @@ func ConfirmDelivered(state DispatchState, planned, delivered []DispatchKick) Di
 	state.Fixes = fixes
 	state.Recent = pruneRecentReviews(state.Recent, now)
 	return state
+}
+
+// pendingRowDelivered reports whether pending row p belongs to one of the
+// delivered review kicks: same agent, PR head, review head and decision step,
+// and a perspective the kick covered.
+func pendingRowDelivered(p PendingReview, delivered []DispatchKick) bool {
+	for _, k := range delivered {
+		if k.Kind != "review" || k.Agent != p.Agent || k.Head != p.Head || k.Decision != p.Decision ||
+			!samePRHead(k.Repo, k.Number, k.HeadSHA, p.Repo, p.Number, p.HeadSHA) {
+			continue
+		}
+		for _, persp := range kickPerspectives(k) {
+			if persp == p.Perspective {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pendingDispatchedAt is when the pending row a delivered kick wrote for
+// perspective p was planned: the latest matching row's dispatched_at, zero
+// when none matches.
+func pendingDispatchedAt(pending []PendingReview, k DispatchKick, p Perspective) time.Time {
+	var at time.Time
+	for _, e := range pending {
+		if e.Agent != k.Agent || e.Perspective != p || e.Head != k.Head || e.Decision != k.Decision ||
+			!samePRHead(e.Repo, e.Number, e.HeadSHA, k.Repo, k.Number, k.HeadSHA) {
+			continue
+		}
+		if e.Dispatched.After(at) {
+			at = e.Dispatched
+		}
+	}
+	return at
 }
 
 // kickPerspectives is every perspective a kick covers: the combined list when
@@ -2026,7 +2520,14 @@ func BuildFixPrompt(pr PullRequest, agg Aggregate, attempt, maxAttempts int) str
 	}
 	fmt.Fprintf(&b, "Auto-fix attempt %d of %d. Stay narrowly scoped to the review findings below; push a new commit to the PR branch.\n\n", attempt, maxAttempts)
 	fmt.Fprintf(&b, "When committing the fix, include this exact git trailer so rework metrics can count the attempt: Hive-Fix-Attempt: %d/%d\n\n", attempt, maxAttempts)
-	b.WriteString("REQUIRED: every follow-up commit MUST carry a Signed-off-by trailer — create it with `git commit -s`, and run `git rebase --signoff` before pushing if any new commit lacks one. An unsigned fix commit bounces the PR to no-dco.\n\n")
+	// Sign only the agent's own commits: a blanket `git rebase --signoff`
+	// re-signs every commit in the range, a contributor's too
+	// (hivecommons/hive#19267 and its follow-up audit).
+	b.WriteString("REQUIRED: every follow-up commit MUST carry a Signed-off-by trailer: create it with `git commit -s`, and if a commit you authored lacks one, sign off ONLY your own commits before pushing: `git rebase <base> --exec " + stagelabels.OwnSignoffRebaseExec + "`. Never add your Signed-off-by to a commit someone else wrote. An unsigned fix commit bounces the PR to no-dco.\n\n")
+	// Session notes (hivecommons/hive#20678): per-PR notes in a shared file
+	// conflict with every concurrent PR, and a rework must not delete
+	// another session's notes.
+	b.WriteString(stagelabels.SessionNotesRule + " " + stagelabels.SessionNotesRebaseRule + "\n\n")
 	if req := pr.HumanChangeRequest; req != nil && strings.TrimSpace(req.Body) != "" {
 		b.WriteString(humanChangeRequestPromptSection(*req))
 	}
@@ -2178,6 +2679,14 @@ func hasReviewCapability(a AgentCapability) bool {
 	return false
 }
 
+// dispatchableMissingPerspectives is pendingMissingPerspectives with
+// final_review held back until the rest of the set approved this head
+// (holdFinalReview), so a head waiting only on the final pass's turn is not
+// recorded as waiting for a reviewer.
+func dispatchableMissingPerspectives(state DispatchState, pr PullRequest, set PerspectiveSet, delivered map[Perspective]Verdict) []Perspective {
+	return holdFinalReview(pendingMissingPerspectives(state, pr, set.List(), delivered), set, delivered)
+}
+
 // pendingMissingPerspectives lists the perspectives this head still needs
 // asked: not already dispatched (state.Pending) and not already reported
 // (delivered, the perspectives of an incomplete aggregate for this head).
@@ -2224,7 +2733,11 @@ func PendingReviewCompleted(p PendingReview, artifact Artifact) bool {
 		return false
 	}
 	_, reported := agg.Perspectives[p.Perspective]
-	if p.Decision {
+	if !reported && agg.ReviewError && !p.Decision && containsPerspective(agg.ReviewErrorPerspectives, p.Perspective) {
+		// The assignment ended in a hive-side failure. It is answered; the
+		// retry is a new dispatch after the backoff.
+		reported = true
+	} else if p.Decision {
 		reported = reported && agg.Decided && agg.Verdict != VerdictIncomplete
 	} else if p.Head != "" {
 		reported = containsHead(agg.Heads[p.Perspective], p.Head)
@@ -2376,6 +2889,20 @@ func pruneState(state DispatchState, prs []PullRequest, org string) DispatchStat
 		}
 	}
 	state.Waits = waits
+	var recovered []CheckRecoveredRevisit
+	for _, r := range state.CheckRecovered {
+		if openHeads[reviewKey(r.Repo, r.Number, r.HeadSHA, "")] {
+			recovered = append(recovered, r)
+		}
+	}
+	state.CheckRecovered = recovered
+	var reviewErrors []ReviewErrorRetry
+	for _, r := range state.ReviewErrors {
+		if openHeads[reviewKey(r.Repo, r.Number, r.HeadSHA, "")] {
+			reviewErrors = append(reviewErrors, r)
+		}
+	}
+	state.ReviewErrors = reviewErrors
 	state = pruneReviewHeadState(state, openHeads)
 	return state
 }

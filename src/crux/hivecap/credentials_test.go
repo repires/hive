@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/crux"
+	"github.com/hivecommons/hive/crux/agentmode"
 	"github.com/hivecommons/hive/crux/api/callback"
 )
 
@@ -79,6 +80,10 @@ func TestAppTokenWriterParity(t *testing.T) {
 		// Pre-created by the "entrypoint", as the real path expects.
 		path := crux.AgentTokenCachePath(cache, "worker")
 		if err := os.WriteFile(path, []byte("stale"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-created means group-readable; do not let the umask decide.
+		if err := os.Chmod(path, 0o640); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.WriteAgentToken(context.Background(), "worker", "trusted", 1000); err != nil {
@@ -187,6 +192,32 @@ func TestAppTokenWriterCreatesAndWarns(t *testing.T) {
 	}
 	if w.dir() != cache || NewAppTokenWriter(&direct{}).dir() != crux.DefaultAgentTokenCacheDir {
 		t.Error("dir default wrong")
+	}
+}
+
+// A cache file this writer created itself on an earlier write is still the
+// owner-only file the agent cannot read, so a later write must not report it
+// as pre-created just because it now exists, and must keep warning.
+func TestAppTokenWriterSelfCreatedFileIsNotPreCreated(t *testing.T) {
+	cache := t.TempDir()
+	w := NewAppTokenWriter(&direct{})
+	w.CacheDir = cache
+	w.injectOn = func() bool { return false }
+	var logBuf bytes.Buffer
+	w.Logger = slog.New(slog.NewTextHandler(&logBuf, nil))
+	if err := w.WriteAgentToken(context.Background(), "w", "t", 1000); err != nil {
+		t.Fatal(err)
+	}
+	logBuf.Reset()
+	if err := w.WriteAgentToken(context.Background(), "w", "t", 1000); err != nil {
+		t.Fatal(err)
+	}
+	logs := logBuf.String()
+	if strings.Contains(logs, "pre_created=true") || !strings.Contains(logs, "pre_created=false") {
+		t.Errorf("self-created cache reported as pre-created: %s", logs)
+	}
+	if !strings.Contains(logs, "not pre-created") {
+		t.Errorf("warning dropped while the agent still cannot read the file: %s", logs)
 	}
 }
 
@@ -306,7 +337,7 @@ func TestAppTokenWriterSharedUIDReadCache(t *testing.T) {
 	if err := os.Chmod(path, 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.WriteAgentToken(context.Background(), "scanner", crux.SharedUIDReadTokenTier, 0); err != nil {
+	if err := w.WriteAgentToken(context.Background(), "scanner", agentmode.TokenTierSharedUIDRead, 0); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
@@ -316,7 +347,7 @@ func TestAppTokenWriterSharedUIDReadCache(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %o, want 600", info.Mode().Perm())
 	}
-	if len(d.mints) != 1 || d.mints[0].Tier != crux.SharedUIDReadTokenTier {
+	if len(d.mints) != 1 || d.mints[0].Tier != string(agentmode.TokenTierSharedUIDRead) {
 		t.Fatalf("wrong mint scope: %+v", d.mints)
 	}
 	data, err := os.ReadFile(path)

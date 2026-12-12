@@ -90,15 +90,7 @@ done
 exec "$@"`)
 
 // preflightCommands returns the configured commands, blanks dropped.
-func (o Options) preflightCommands() []string {
-	var out []string
-	for _, c := range o.Preflight {
-		if c = strings.TrimSpace(c); c != "" {
-			out = append(out, c)
-		}
-	}
-	return out
-}
+func (o Options) preflightCommands() []string { return trimmedCommands(o.Preflight) }
 
 // preflightCommand wraps the agent command so the preflight runs first. With no
 // preflight configured, or no command to wrap, it returns command unchanged, so
@@ -135,6 +127,14 @@ func (o Options) scheduleTimeout() time.Duration {
 	return DefaultScheduleTimeout
 }
 
+// startGrace is Options.StartGrace with the default applied.
+func (o Options) startGrace() time.Duration {
+	if o.StartGrace > 0 {
+		return o.StartGrace
+	}
+	return DefaultStartGrace
+}
+
 // validatePreflight reports the preflight and schedule-timeout settings that
 // could not run.
 func (o Options) validatePreflight() error {
@@ -149,7 +149,7 @@ func (o Options) validatePreflight() error {
 	for _, f := range []struct {
 		name string
 		d    time.Duration
-	}{{"preflight timeout", o.PreflightTimeout}, {"preflight total timeout", o.PreflightTotalTimeout}, {"preflight retry delay", o.PreflightRetryDelay}, {"schedule timeout", o.ScheduleTimeout}} {
+	}{{"preflight timeout", o.PreflightTimeout}, {"preflight total timeout", o.PreflightTotalTimeout}, {"preflight retry delay", o.PreflightRetryDelay}, {"schedule timeout", o.ScheduleTimeout}, {"start grace", o.StartGrace}} {
 		if f.d < 0 {
 			return errors.New("kubejob: " + f.name + " must not be negative")
 		}
@@ -157,23 +157,25 @@ func (o Options) validatePreflight() error {
 	return nil
 }
 
-// preflightFailure reports whether a failed run is a failed node preflight, and
-// the failure line it printed. The exit code alone is not enough: the agent may
-// exit 75 for its own reasons, so the marker the script prints must be there too.
+// preflightFailure reports whether a failed run failed a node check: the
+// preflight, or a sandbox.setup health command (#19574), which takes the same
+// node_unhealthy path. It returns the failure line printed. The exit code alone
+// is not enough: the agent may exit 75 for its own reasons, so the marker the
+// script prints must be there too. With both markers present the later wins.
 func (o Options) preflightFailure(res sandbox.Result) (string, bool) {
-	if len(o.preflightCommands()) == 0 || res.ExitCode != ExitCodeNodeUnhealthy {
+	if res.ExitCode != ExitCodeNodeUnhealthy {
 		return "", false
 	}
-	i := strings.LastIndex(res.Stdout, preflightMarker)
-	if i < 0 {
-		return "", false
+	line, at := "", -1
+	if len(o.preflightCommands()) > 0 {
+		line, at = markedFailureLine(res.Stdout, preflightMarker)
 	}
-	line, _, _ := strings.Cut(res.Stdout[i:], "\n")
-	line = strings.TrimSpace(line)
-	if r := []rune(line); len(r) > preflightMessageMax {
-		line = string(r[:preflightMessageMax]) + "..."
+	if len(trimmedCommands(o.SetupHealth)) > 0 {
+		if l, i := markedFailureLine(res.Stdout, setupHealthMarker); i > at {
+			line, at = l, i
+		}
 	}
-	return line, true
+	return line, at >= 0
 }
 
 // avoidNodes makes the Job's pod template refuse the given nodes: a NotIn on the
@@ -219,9 +221,30 @@ const (
 	EventWaitingForNode = "waiting_for_node"
 	// EventScheduled: the pod no longer waits for a node; Node is where it landed.
 	EventScheduled = "scheduled"
-	// EventNodeRetry: a preflight failed on Node and the Job is being
-	// re-created on another; Detail is the preflight's failure line.
+	// EventNodeRetry: a preflight failed on Node, or the pod never started
+	// there (job_never_started, #22507), and the Job is being re-created on
+	// another; Detail is the failure line.
 	EventNodeRetry = "node_retry"
+	// EventWaitingForStart: the pod is placed on Node but its sandbox has not
+	// started; Detail is the pod phase, PodReadyToStartContainers and the last
+	// waiting reason (hivecommons/hive#22253).
+	EventWaitingForStart = "waiting_for_start"
+	// EventStarted: the placed pod's sandbox started, so a waiting-for-start
+	// state can be cleared.
+	EventStarted = "started"
+	// EventStartExtended: the pod on Node passed the start grace while
+	// pulling its images, so the grace is extended to its cap (#22507);
+	// Detail is the pod-start detail.
+	EventStartExtended = "start_extended"
+	// EventNodeAvoided: Node failed job_never_started often enough that the
+	// per-node circuit breaker keeps kicks off it for a while (#22507).
+	EventNodeAvoided = "node_avoided"
+	// EventNeverStartedRetry: the pod on Node never started
+	// (job_never_started) and the kick is being retried on another node, so
+	// the sick node is reported even when the retry succeeds; Detail is the
+	// stable pod-start detail and Message the failure line. EventNodeRetry is
+	// sent as well.
+	EventNeverStartedRetry = "never_started_retry"
 )
 
 // Event is one thing worth surfacing while a Job runs.
@@ -229,6 +252,8 @@ type Event struct {
 	Kind   string
 	Node   string
 	Detail string
+	// Message is the failure line, set on EventNeverStartedRetry.
+	Message string
 }
 
 func (l *Launcher) emit(e Event) {

@@ -41,20 +41,37 @@ func Normalize(value string) string {
 // Canonical folds the spellings one model arrives under into a single id so
 // per-model statistics aggregate: Normalize, then drop a provider prefix
 // ("openai-codex/gpt-6.1-sol" → "gpt-6.1-sol", "anthropic/claude-opus-5" →
-// "claude-opus-5"), a ":variant" suffix ("gpt-5.6-sol:high" → "gpt-5.6-sol")
-// and a dash between two digits ("claude-opus-5-5" → "claude-opus-5.5").
-// Unknown stays Unknown. Reasoning-effort suffixes are kept; Resolve strips
-// them.
+// "claude-opus-5"), a ":variant" suffix ("gpt-5.6-sol:high" → "gpt-5.6-sol"),
+// a dash between two digits ("claude-opus-5-5" → "claude-opus-5.5") and an
+// effort tier a CLI bakes into the id ("gemini-4-neon-medium" →
+// "gemini-4-neon", see tierSuffixes). Unknown stays Unknown.
 func Canonical(model string) string {
 	m := Normalize(model)
 	if m == Unknown {
 		return Unknown
 	}
-	m = canonicalID(m)
+	m = stripTierSuffix(canonicalID(m))
 	if m == "" {
 		return Unknown
 	}
 	return m
+}
+
+// tierSuffixes are the reasoning-effort tiers agy bakes into model ids
+// ("gemini-4-neon-low" … "-xhigh"), which Canonical folds away. "max" is
+// deliberately absent: it names distinct models ("qwen4-max",
+// "gpt-5.1-codex-max"), not an effort tier of the base model.
+var tierSuffixes = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true}
+
+// stripTierSuffix drops a trailing tierSuffixes segment from a canonical id
+// when at least two segments remain, so a bare vendor-tier name such as
+// "mistral-medium" keeps its own id.
+func stripTierSuffix(id string) string {
+	i := strings.LastIndex(id, "-")
+	if i < 0 || !tierSuffixes[id[i+1:]] || !strings.Contains(id[:i], "-") {
+		return id
+	}
+	return id[:i]
 }
 
 // Auto is the canonical id and vendor of a runtime's auto-selected model:
@@ -94,6 +111,47 @@ var vendorFamilies = map[string]string{
 	"gemini": "google", "gemma": "google", "granite": "ibm", "llama": "meta", "mistral": "mistral", "qwen": "alibaba",
 	"deepseek": "deepseek", "grok": "xai", "kimi": "moonshot", "glm": "z-ai", "minimax": "minimax", "mimo": "xiaomi",
 	"muse": "meta",
+}
+
+// cliAliasFamilies maps the bare model aliases a CLI accepts to the family of
+// the models they resolve to: Claude Code's opus/sonnet/haiku/fable and the
+// Gemini CLI's pro/flash/flash-lite. The CLI picks the concrete model, so the
+// alias names no single id, but its family is fixed. Only an exact alias
+// matches: a real id that merely contains the word ("gemini-2.5-pro",
+// "gpt-5-pro") keeps its own family. "auto" is not here: it is ambiguous
+// across backends and stays Unknown.
+var cliAliasFamilies = map[string]string{
+	"opus": BucketClaude, "sonnet": BucketClaude, "haiku": BucketClaude, "fable": BucketClaude,
+	"pro": BucketGemini, "flash": BucketGemini, "flash-lite": BucketGemini,
+}
+
+// cliAliasFamily returns the family of a bare CLI alias (see cliAliasFamilies).
+// A prefixed spelling counts only when the prefix is a CLI or gateway, or
+// names the alias's own family or vendor ("anthropic/opus"); "acme/flash"
+// is some other vendor's model and is left alone.
+func cliAliasFamily(model string) (string, bool) {
+	m := Normalize(model)
+	if m == Unknown {
+		return "", false
+	}
+	prefix := ""
+	if i := strings.Index(m, "/"); i >= 0 {
+		prefix = m[:i]
+	}
+	return aliasFamilyFor(canonicalID(m), prefix)
+}
+
+// aliasFamilyFor is cliAliasFamily on an already-canonical id and its
+// provider prefix ("" when none).
+func aliasFamilyFor(id, prefix string) (string, bool) {
+	f, ok := cliAliasFamilies[id]
+	if !ok {
+		return "", false
+	}
+	if prefix != "" && !gateways[prefix] && prefix != f && prefix != vendorFamilies[f] {
+		return "", false
+	}
+	return f, true
 }
 
 // canonicalOverrides are ids that do not follow the generic rules.
@@ -148,6 +206,8 @@ func Resolve(model, reportedProvider string) Resolved {
 	}
 	if v, ok := vendorFamilies[family]; ok {
 		vendor = v
+	} else if f, ok := aliasFamilyFor(id, prefix); ok {
+		vendor = vendorFamilies[f]
 	} else if prefix != "" && !gateways[prefix] {
 		vendor = prefix
 	} else if p := strings.TrimSpace(strings.ToLower(reportedProvider)); p != "" && p != Unknown && !gateways[p] {
@@ -215,11 +275,18 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 // claude, gpt, gemini, grok, ... A provider or gateway path and a ":variant"
 // suffix are dropped first, so "anthropic/claude-opus-5-5" and
 // "openai-codex/gpt-6.1-sol:high" read as claude and gpt, like their bare
-// spellings. Unknown stays Unknown.
+// spellings. A bare CLI alias reads as the family it resolves to ("opus" →
+// claude, "flash" → gemini; see cliAliasFamilies), so independence checks
+// and review-model exclusion see an aliased author as its real family.
+// Canonical is unchanged: per-model statistics keep the alias as its own id.
+// Unknown stays Unknown.
 func Family(model string) string {
 	m := Canonical(model)
 	if m == Unknown {
 		return Unknown
+	}
+	if f, ok := cliAliasFamily(model); ok {
+		return f
 	}
 	if i := strings.Index(m, "-"); i >= 0 {
 		return m[:i]

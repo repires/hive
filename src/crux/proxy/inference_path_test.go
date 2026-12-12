@@ -87,6 +87,34 @@ var inferencePathCases = []struct {
 		status:    http.StatusOK,
 	},
 	{
+		name:      "model list is answered locally with an empty page",
+		method:    "GET",
+		target:    "/v1/models?limit=1000",
+		body:      "",
+		forwarded: false,
+		status:    http.StatusOK,
+		check: func(t *testing.T, body []byte) {
+			var ml struct {
+				Data    []json.RawMessage `json:"data"`
+				HasMore *bool             `json:"has_more"`
+			}
+			if err := json.Unmarshal(body, &ml); err != nil {
+				t.Fatalf("models body %s: %v", body, err)
+			}
+			if ml.Data == nil || len(ml.Data) != 0 || ml.HasMore == nil || *ml.HasMore {
+				t.Fatalf("unexpected model list envelope: %s", body)
+			}
+		},
+	},
+	{
+		name:      "POST on models is not a model list",
+		method:    "POST",
+		target:    "/v1/models",
+		body:      "",
+		forwarded: false,
+		status:    http.StatusNotFound,
+	},
+	{
 		name:      "unknown path is a local not_found_error",
 		method:    "GET",
 		target:    "/v1/organizations/me",
@@ -110,6 +138,14 @@ var inferencePathCases = []struct {
 		},
 	},
 	{
+		name:      "github mcp probe is a local 404",
+		method:    "GET",
+		target:    "/github/mcp",
+		body:      "",
+		forwarded: false,
+		status:    http.StatusNotFound,
+	},
+	{
 		name:      "GET on messages is not an inference call",
 		method:    "GET",
 		target:    "/v1/messages",
@@ -117,6 +153,19 @@ var inferencePathCases = []struct {
 		forwarded: false,
 		status:    http.StatusNotFound,
 	},
+}
+
+// Non-Anthropic traffic such as the MCP probe must not classify as unknown,
+// which is the kind that logs a WARN and trips the selfreport (#21339).
+func TestClassifyInferencePath_ForeignMCP(t *testing.T) {
+	for _, path := range []string{"/github/mcp", "/github/mcp/", "/github/mcp/x"} {
+		if got := classifyInferencePath("GET", path); got != inferencePathForeign {
+			t.Fatalf("classifyInferencePath(GET, %q) = %v, want inferencePathForeign", path, got)
+		}
+	}
+	if got := classifyInferencePath("GET", "/github/mcpx"); got != inferencePathUnknown {
+		t.Fatalf("/github/mcpx = %v, want inferencePathUnknown", got)
+	}
 }
 
 // countingVLLM wraps the mock vLLM so tests can assert whether a request

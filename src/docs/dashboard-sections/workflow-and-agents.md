@@ -51,6 +51,7 @@ How ready your repositories are for Hive to work on them alone, scored against a
 - **Overall ACMM** is the level both scores support. **Criteria Passed** counts the checks that pass.
 - With several repositories, a criterion passes if any repository passes it.
 - A waived criterion is marked as waived, not as failed.
+- A criterion marked **practice, not scored** is listed for reference and counts toward no level. Four L3 criteria that only a `.claude/` file could pass are marked this way, so L3 needs 3 of its 4 scored criteria.
 
 **What it is good for.** Use it to find what stops you reaching a higher level. Click **Open Issue** on a failed criterion to file the work.
 
@@ -190,6 +191,8 @@ Named terminal sessions where a command-line AI agent runs inside Hive; everyone
 **From the Inbox.** **🔗 Share ▾ → Hive → spek…** on an Inbox item (or **Hive ▾ → spek…** on a selection) sends recordings into a new or running session: the hive writes each one to `.hive/inbox/` in the workspace, inside an untrusted-data envelope, queues a Send asking the CLI to start a spec from those files with the spek-new skill, and opens the session's tab. See [Inbox and voice sources](../inbox-voice-sources.md#from-recording-to-an-inception-spek-session).
 
 **Starting up.** When a session starts, the pane header shows **Getting the CLI ready…** while the hive answers the vendor CLI's startup screens (first-run notice, trust for the session's folder, onboarding), then **Started**; whatever was queued for the session, such as Inbox items sent to spek, is delivered at that point with nobody at the keyboard. The hive never answers a tool or command permission prompt and never signs in: the header says **Needs sign-in**, or names the screen it stopped at, and leaves the terminal to you. See [Startup auto-answer](../api-reference/sessions.md#startup-auto-answer).
+
+**Guidance and handoff.** A new session in the spek workspace gets one Send from the hive ahead of anything else, delivered once the CLI is at its prompt (with no ready prompt in time, for example with startup auto-answer off on a placeholder prompt, it is dropped). It asks the agent to walk you through three steps: the spec (spek-new skill), then the plan (spek-plan skill), then the handoff. It tells the agent not to implement the plan or change project code in the session unless you ask. The spec and plan are files under `.spektacular/` in the session's worktree, on its `hive-session/<id>` branch; the agent offers to commit them there. A session holds no hive GitHub credential, so it cannot push, file issues or open pull requests by itself: `spektacular publish <name> --dry-run` previews the RFC issue and its child issues, and filing them (`spektacular publish <name>`) or pushing needs your own login in the terminal (for example `gh auth login`). The guidance shows in the session's queue and can be cancelled there like any Send. Sessions without a workspace, and resumed sessions, get no guidance.
 
 **Example.** You start a session named "fix flaky test" in the group "ci" with the Claude CLI, paste the failing log into the input bar and press Send and run. A teammate opens the same tab and watches.
 

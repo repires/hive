@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hivecommons/hive/pkg/config"
+	"github.com/hivecommons/hive/pkg/convergence"
 	ghpkg "github.com/hivecommons/hive/pkg/github"
 	"github.com/hivecommons/hive/pkg/worksource"
 )
@@ -46,6 +47,14 @@ const (
 	// withheldReasonTracker: a tracker/umbrella issue is coordination-only; its
 	// children carry the work and are queued independently.
 	withheldReasonTracker = "tracker"
+	// withheldReasonUmbrella: an umbrella, epic or decomposed parent by the
+	// hub.contribute_umbrella rules (label, marker, title prefix, task list,
+	// sub-issues). Coordination work for the owner and the hive, never offered
+	// to a contributor (hivecommons/hive#19078).
+	withheldReasonUmbrella = "umbrella"
+	// withheldReasonHumanOnly: waiting on something only a person can do
+	// (`needs-human`, `human-only`, the human-only body marker).
+	withheldReasonHumanOnly = "human_only"
 	// withheldReasonCooldown: the issue completed recently and is inside its
 	// post-completion cooldown window.
 	withheldReasonCooldown = "cooldown"
@@ -91,6 +100,15 @@ var withheldReasonLabels = map[string]string{
 	withheldReasonInFlight:                           "Already in flight",
 	withheldReasonContributorFilter:                  "Rejected by a contributor filter",
 	withheldReasonAssignedToOther:                    "Assigned to another contributor",
+	contributorAdmissionReasonMergedPRClaim:          "Fixed by a merged pull request; waiting for the issue to be closed",
+	contributorAdmissionReasonClosesOnNextRun:        "Waiting for the repository's workflow, which closes it after its next passing run",
+	contributorAdmissionReasonOwnerGrace:             "Filed by an owner or maintainer moments ago; they claim first",
+	contributorAdmissionReasonCoveringPRStalled:      "The open pull request covering this issue has stalled — close it or take it over; the owner decides",
+	contributorAdmissionReasonHeld:                   "On hold: a maintainer put a hold label on this issue",
+	contributorAdmissionReasonAwaitingTriage:         "Waiting for maintainer triage (reporter trust)",
+	filterUnsupportedForge:                           "Repository forge is not supported for contributor work",
+	withheldReasonUmbrella:                           "Umbrella issue: the owner and the hive coordinate it, its children carry the work",
+	withheldReasonHumanOnly:                          "Owner-only: needs a person, not a contributor",
 }
 
 // withheldReasonLabel returns the operator-facing prose for a reason code,
@@ -101,6 +119,132 @@ func withheldReasonLabel(reason string) string {
 		return label
 	}
 	return reason
+}
+
+// withheldReasonTags is the short plain-words tag for each reason code, shown
+// on the Held back rows of the Operations lifecycle card. withheldReasonLabels
+// above is the full sentence (the row's hover text); a tag is the few words an
+// operator can scan down a column. Every code in withheldReasonLabels has one
+// (TestWithheldReasonTag_EveryReasonHasATag), plus the convergence reasons a
+// dependency refusal carries verbatim in its Reason field.
+//
+// label_skipped and workflow_blocked are named by the label itself instead
+// (withheldLabelTag); the entries here are their fallback for a row that did
+// not record which label matched.
+var withheldReasonTags = map[string]string{
+	contributorAdmissionReasonOpenPRClaim:       "Open PR covers it",
+	contributorAdmissionReasonOpenPRLinked:      "Open PR covers it",
+	contributorAdmissionReasonIssueClaim:        "Claimed by someone",
+	contributorAdmissionReasonMergedClaimStale:  "Fixed, still open",
+	contributorAdmissionReasonMergedPRClaim:     "Merged PR covers it",
+	contributorAdmissionReasonClosesOnNextRun:   "Workflow closes it",
+	contributorAdmissionReasonIssueChurn:        "Several PRs merged",
+	contributorAdmissionReasonWorkflowBlocked:   "Blocked",
+	contributorAdmissionReasonLabelSkipped:      "Skip label",
+	contributorAdmissionReasonDependencyBlocked: "Waiting on another issue",
+	contributorAdmissionReasonDependencyUnknown: "Dependency unclear",
+	contributorAdmissionReasonOwnerGrace:        "Owner's first pick",
+	contributorAdmissionReasonCoveringPRStalled: "Stalled PR covers it",
+	contributorAdmissionReasonHeld:              "On hold",
+	contributorAdmissionReasonAwaitingTriage:    "Awaiting triage",
+	filterUnsupportedForge:                      "Forge not supported",
+	withheldReasonDisabledRepo:                  "Repo switched off",
+	withheldReasonRepoUnmintable:                "Repo access failed",
+	withheldReasonTracker:                       "Epic or tracker",
+	withheldReasonUmbrella:                      "Umbrella issue",
+	withheldReasonHumanOnly:                     "Owner only",
+	withheldReasonCooldown:                      "Worked recently",
+	withheldReasonNoWorkNeeded:                  "Nothing to do",
+	completionVerdictNeedsDecision:              "Needs a decision",
+	withheldReasonFailureCooldown:               "Failed recently",
+	withheldReasonInFlight:                      "Agent working",
+	withheldReasonContributorFilter:             "Filtered out",
+	withheldReasonAssignedToOther:               "Assigned to someone",
+	// A dependency refusal's row carries the convergence Decision's own reason
+	// (withheldItemFromDecision), not dependency_blocked / dependency_unknown.
+	convergence.ReasonWaitingForDependency: "Waiting on another issue",
+	convergence.ReasonDependencyUnknown:    "Dependency unclear",
+	convergence.ReasonObserverUnavailable:  "Dependency unclear",
+}
+
+// withheldOtherTagPrefix starts the tag for a reason code this vocabulary does
+// not know ("Other: <code>"), so a future gate still renders a tag that can be
+// looked up rather than a blank.
+const withheldOtherTagPrefix = "Other: "
+
+// withheldUnrecordedTag is the tag for a row with no reason code at all (for
+// example an integration-orchestration refusal, whose withheld row has always
+// carried an empty reason and detail).
+const withheldUnrecordedTag = "Reason not recorded"
+
+// withheldReasonTag returns the short tag for one withheld row. Label refusals
+// name the label; a dependency reason the map does not list (a degraded
+// observer's own code) falls back on the Ready condition the evaluator set; any
+// other unknown code is shown as "Other: <code>", and a row with no code as
+// withheldUnrecordedTag. Never empty.
+func withheldReasonTag(item AdmissionWithheldItem, hub config.HubConfig) string {
+	reason := item.Reason
+	switch reason {
+	case contributorAdmissionReasonLabelSkipped, contributorAdmissionReasonWorkflowBlocked:
+		if tag := withheldLabelTag(item.SkippedLabel, hub); tag != "" {
+			return tag
+		}
+	}
+	if tag, ok := withheldReasonTags[reason]; ok {
+		return tag
+	}
+	switch item.Ready {
+	case string(convergence.ConditionFalse):
+		return withheldReasonTags[convergence.ReasonWaitingForDependency]
+	case string(convergence.ConditionUnknown):
+		return withheldReasonTags[convergence.ReasonDependencyUnknown]
+	}
+	if reason == "" {
+		return withheldUnrecordedTag
+	}
+	return withheldOtherTagPrefix + reason
+}
+
+// withheldLabelNote is extra hover text for a skip label whose effect is not
+// obvious from its name, or "" for every other label. needs-triage holds back
+// only an outside author's issue (MatchContributeSkipLabelFor passes over it
+// for a trusted author), so the same label also appears on offered issues.
+func withheldLabelNote(label string) string {
+	if strings.EqualFold(strings.TrimSpace(label), config.DefaultReporterTrustAwaitingLabel) {
+		return "This label holds back only issues from outside authors; issues from trusted authors are offered with it."
+	}
+	return ""
+}
+
+// withheldLabelTag names the skip label that withheld an issue in plain words:
+// the default skip labels (and this hive's already-done and needs-decision
+// labels, whatever they are configured to) get a phrase, any other label is
+// shown as itself. "" when no label was recorded.
+func withheldLabelTag(label string, hub config.HubConfig) string {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return ""
+	}
+	switch lower := strings.ToLower(label); {
+	case lower == config.DefaultReporterTrustAwaitingLabel:
+		return "Needs triage"
+	case lower == strings.ToLower(hub.ContributeAlreadyDoneLabelOrDefault()),
+		lower == config.DefaultContributeAlreadyDoneLabel:
+		return "Marked already done"
+	case lower == strings.ToLower(hub.ContributeNeedsDecisionLabelOrDefault()),
+		lower == config.DefaultNeedsDecisionLabel,
+		lower == config.LegacyNeedsDecisionLabel:
+		return "Needs a decision"
+	case lower == blockedWorkflowLabel:
+		return "Blocked"
+	case lower == "epic", lower == "tracking", lower == "tracker":
+		return "Epic or tracker"
+	case lower == "discussion":
+		return "Discussion"
+	case lower == "question":
+		return "Question"
+	}
+	return "Label: " + label
 }
 
 // isConvergenceWithheldReason reports whether a reason belongs to the #4246
@@ -116,10 +260,17 @@ func isConvergenceWithheldReason(reason string) bool {
 		contributorAdmissionReasonOpenPRGuardRateLimited,
 		contributorAdmissionReasonIssueClaim,
 		contributorAdmissionReasonMergedClaimStale,
+		contributorAdmissionReasonMergedPRClaim,
+		contributorAdmissionReasonClosesOnNextRun,
 		contributorAdmissionReasonIssueChurn,
+		contributorAdmissionReasonOwnerGrace,
+		contributorAdmissionReasonCoveringPRStalled,
 		withheldReasonDisabledRepo,
+		filterUnsupportedForge,
 		withheldReasonRepoUnmintable,
 		withheldReasonTracker,
+		withheldReasonUmbrella,
+		withheldReasonHumanOnly,
 		withheldReasonCooldown,
 		withheldReasonNoWorkNeeded,
 		completionVerdictNeedsDecision,
@@ -253,8 +404,19 @@ func withheldNoWorkVerdictItem(c withheldCandidate, rec noWorkVerdictRecord) Adm
 	if rec.NeedsDecision {
 		item.Reason = completionVerdictNeedsDecision
 		item.Detail = "Waiting on a maintainer decision"
+		if rec.OwnerAction {
+			item.Detail = "Waiting on a one-shot owner action (re-nudged on a cadence)"
+		}
 		if rec.Reason != "" {
-			item.Detail = fmt.Sprintf("Waiting on a maintainer decision: %s", rec.Reason)
+			item.Detail = fmt.Sprintf("%s: %s", item.Detail, rec.Reason)
+		}
+		return item
+	}
+	if rec.AwaitsNextRun {
+		item.Reason = contributorAdmissionReasonClosesOnNextRun
+		item.Detail = "Waiting for the next green run to confirm the fix"
+		if rec.Reason != "" {
+			item.Detail = fmt.Sprintf("%s: %s", item.Detail, rec.Reason)
 		}
 		return item
 	}
@@ -353,6 +515,32 @@ func withheldFromAdmissionDecision(c withheldCandidate, d contributorAdmissionDe
 		item.ClaimAuthor = d.claim.PRAuthor
 		item.Detail = mergedClaimStaleDetail(d.claim, time.Now())
 		return item
+	case contributorAdmissionReasonMergedPRClaim:
+		item := newWithheldItem(c, d.reason)
+		item.ClaimURL = d.claim.PRURL
+		item.ClaimAuthor = d.claim.PRAuthor
+		item.Detail = mergedPRClaimDetail(d.claim, time.Now())
+		return item
+	case contributorAdmissionReasonClosesOnNextRun:
+		item := newWithheldItem(c, d.reason)
+		item.ClaimURL = d.claim.PRURL
+		item.ClaimAuthor = d.claim.PRAuthor
+		item.Detail = "Fixed by " + mergedClaimBy(d.claim) + "; its workflow closes it after the next run passes"
+		if d.claim.PRURL == "" && !d.claim.MergedPR {
+			// A maintainer's `/hive wait-for-run`, no merged fix (#22381).
+			item.Detail = "A maintainer decided to leave it for its workflow, which closes it after the next run passes"
+		}
+		return item
+	case contributorAdmissionReasonCoveringPRStalled:
+		// The covering PR came from the ledger (claim) or the live link
+		// guard (openPR); either way the row links it.
+		item := newWithheldItem(c, d.reason)
+		item.ClaimURL, item.ClaimAuthor = d.claim.PRURL, d.claim.PRAuthor
+		if d.openPR.PRNumber > 0 {
+			item.ClaimURL, item.ClaimAuthor = d.openPR.PRURL, d.openPR.PRAuthor
+		}
+		item.Detail = d.detail
+		return item
 	case contributorAdmissionReasonIssueClaim:
 		// #8380: the evidence is the claimant and the expiry — the two facts
 		// a reader needs to decide whether to wait or to coordinate.
@@ -370,6 +558,12 @@ func withheldFromAdmissionDecision(c withheldCandidate, d contributorAdmissionDe
 		// prose states them rather than restating the rule.
 		item.Detail = d.churn.Reason()
 		return item
+	case contributorAdmissionReasonOwnerGrace:
+		item := newWithheldItem(c, d.reason)
+		item.Detail = d.detail
+		return item
+	case contributorAdmissionReasonHeld, contributorAdmissionReasonAwaitingTriage:
+		return newWithheldItem(c, d.reason)
 	case contributorAdmissionReasonWorkflowBlocked, contributorAdmissionReasonLabelSkipped:
 		item := newWithheldItem(c, d.reason)
 		if d.skippedLabel != "" {
@@ -395,23 +589,67 @@ func mergedClaimStaleDetail(claim ghpkg.IssueClaim, now time.Time) string {
 	if days == 1 {
 		unit = "day"
 	}
+	return fmt.Sprintf("Fixed by %s %d %s ago; the issue is still open — close it or say what remains", mergedClaimBy(claim), days, unit)
+}
+
+// mergedClaimBy names what a merged claim says fixed the issue, for the
+// merged_pr_claim and merged_claim_stale details: the merged PR, or the
+// verified no_work_needed verdict and the PR it cited.
+func mergedClaimBy(claim ghpkg.IssueClaim) string {
+	// "merged" is said only when the claim records a merge. Only a merged
+	// or settled claim reaches these reasons, and a verdict citing an open
+	// PR is not settled, but the prose must never assert a merge the ledger
+	// lacks.
+	pr := "PR"
+	if claim.MergedPR {
+		pr = "merged PR"
+	}
 	by := "a merged pull request"
 	if claim.PRNumber > 0 {
-		by = fmt.Sprintf("merged PR #%d", claim.PRNumber)
+		by = fmt.Sprintf("%s #%d", pr, claim.PRNumber)
 	}
 	if claim.Source == ghpkg.ClaimSourceVerdict {
 		by = "a verified no_work_needed verdict"
 		if claim.PRNumber > 0 {
-			by = fmt.Sprintf("a verified no_work_needed verdict citing merged PR #%d", claim.PRNumber)
+			by = fmt.Sprintf("a verified no_work_needed verdict citing %s #%d", pr, claim.PRNumber)
 		}
 	}
-	return fmt.Sprintf("Fixed by %s %d %s ago; the issue is still open — close it or say what remains", by, days, unit)
+	return by
+}
+
+// mergedPRClaimDetail is the merged_pr_claim sentence: what fixed the issue,
+// how long ago it merged, and that the hold waits for the issue to close.
+// The pull request is merged, so it never says "open" or "existing" the way
+// the open_pr_claim detail does. A settled claim also says when a maintainer
+// will be asked (merged_claim_stale); an unsettled one (an external author's
+// merged PR) never reaches that reason, so it does not promise it.
+func mergedPRClaimDetail(claim ghpkg.IssueClaim, now time.Time) string {
+	detail := "Fixed by " + mergedClaimBy(claim)
+	at := claim.MergedAt
+	if at.IsZero() {
+		at = claim.SettledAt()
+	}
+	if !at.IsZero() {
+		switch days := int(now.Sub(at).Hours() / 24); {
+		case days < 1:
+			detail += " less than a day ago"
+		case days == 1:
+			detail += " 1 day ago"
+		default:
+			detail += fmt.Sprintf(" %d days ago", days)
+		}
+	}
+	detail += "; waiting for the issue to be closed"
+	if claim.Settled() {
+		detail += fmt.Sprintf(". After %d days a maintainer is asked to close it or say what remains", int(ghpkg.SettledClaimStaleAfter.Hours()/24))
+	}
+	return detail
 }
 
 // rejectingContributorFilter reports WHICH of the three contributor filters
 // rejects this candidate, or "" when all three pass. Short-circuit order and
 // outcome are identical to the single boolean expression it replaces — the only
 // thing it adds is the name of the filter that said no.
-func rejectingContributorFilter(hub config.HubConfig, repo, title, author string, labels []string) config.ContributeFilterDecision {
-	return hub.EvaluateContributeFilters(repo, title, author, labels)
+func rejectingContributorFilter(hub config.HubConfig, repo, title, author string, labels []string, authorTrusted bool) config.ContributeFilterDecision {
+	return hub.EvaluateContributeFiltersFor(repo, title, author, labels, authorTrusted)
 }

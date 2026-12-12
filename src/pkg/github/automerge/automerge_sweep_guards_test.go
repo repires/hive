@@ -38,15 +38,25 @@ type selfSweepFixture struct {
 	mergeHTTPCode    int  // non-zero: merge endpoint returns this HTTP status
 	mergeApplied     bool // "merged" field in merge response; default true via fixture setup
 
-	// Intent tier gate inputs (#6258). Only consulted when the Engine under
-	// test installs an IntentGate; the files route is otherwise never hit.
-	body          string   // PR body (linked-issue evidence)
-	files         []string // changed-file names returned by the files API
-	changedFiles  int      // PR "changed_files" count; 0 defaults to len(files)
-	filesHTTPCode int      // non-zero: files endpoint returns this HTTP status
-	mergeCalls    *int     // incremented on every PUT .../merge
+	// Intent tier gate inputs (#6258). Consulted when the Engine under test
+	// installs an IntentGate, or when body carries a diff fence the lane
+	// re-checks against the files (hivecommons/hive#19537).
+	body  string   // PR body (linked-issue evidence)
+	files []string // nil defaults to a nonempty diff unless removedFiles is set
+	// removedFiles are changed files the files API reports as removed,
+	// served after files.
+	removedFiles []string
+	// renamedFrom maps a changed file in files to the path it was renamed
+	// from; the files API then reports it as renamed.
+	renamedFrom   map[string]string
+	changedFiles  int  // PR "changed_files" count; 0 defaults to len(files)
+	filesHTTPCode int  // non-zero: files endpoint returns this HTTP status
+	mergeCalls    *int // incremented on every PUT .../merge
 	// reviews is the PR review list; nil serves an empty list.
 	reviews []map[string]any
+	// permissions maps a login to its collaborator permission for the open
+	// change-request gate (hivecommons/hive#20067); anyone else is 404.
+	permissions map[string]string
 	// Issue-author credit (hivecommons/hive#14581): issueAuthor is who the
 	// linked issue's GET reports as its author (default: a bot, so the
 	// merge credits nobody); commitMessages are the branch commits served
@@ -78,8 +88,11 @@ func newSelfSweepGuardAPI(t *testing.T, fx selfSweepFixture) *httptest.Server {
 	if fx.recheckHeadSHA == nil {
 		fx.recheckHeadSHA = fx.headSHA
 	}
+	if fx.files == nil && fx.removedFiles == nil {
+		fx.files = []string{"src/main.go"}
+	}
 	if fx.changedFiles == 0 {
-		fx.changedFiles = len(fx.files)
+		fx.changedFiles = len(fx.files) + len(fx.removedFiles)
 	}
 	fetches := 0
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,14 +143,25 @@ func newSelfSweepGuardAPI(t *testing.T, fx selfSweepFixture) *httptest.Server {
 				w.WriteHeader(fx.filesHTTPCode)
 				return
 			}
-			var files []map[string]any
+			files := make([]map[string]any, 0, len(fx.files)+len(fx.removedFiles))
 			for _, name := range fx.files {
-				files = append(files, map[string]any{"filename": name, "status": "modified", "additions": 1, "deletions": 0})
+				file := map[string]any{"filename": name, "status": "modified", "additions": 1, "deletions": 0}
+				if prev, ok := fx.renamedFrom[name]; ok {
+					file["status"], file["previous_filename"] = "renamed", prev
+				}
+				files = append(files, file)
+			}
+			for _, name := range fx.removedFiles {
+				files = append(files, map[string]any{"filename": name, "status": "removed", "additions": 0, "deletions": 40})
 			}
 			json.NewEncoder(w).Encode(files)
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/issues/7/timeline":
 			// The superseded rule looks for a merged PR declaring
 			// `Supersedes #7`; this fixture has none.
+			json.NewEncoder(w).Encode([]map[string]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/issues/7/comments":
+			// The requires_human release reads the dashboard's head-bound
+			// approval comment (hivecommons/hive#19536); none here.
 			json.NewEncoder(w).Encode([]map[string]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls/7/reviews":
 			reviews := fx.reviews
@@ -175,6 +199,15 @@ func newSelfSweepGuardAPI(t *testing.T, fx selfSweepFixture) *httptest.Server {
 				commits = append(commits, map[string]any{"sha": fmt.Sprintf("c%d", i), "commit": map[string]any{"message": msg}, "parents": []map[string]any{{"sha": "p"}}})
 			}
 			json.NewEncoder(w).Encode(commits)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/collaborators/") && strings.HasSuffix(r.URL.Path, "/permission"):
+			login := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/repos/acme/widget/collaborators/"), "/permission")
+			perm, ok := fx.permissions[login]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				json.NewEncoder(w).Encode(map[string]string{"message": "Not Found"})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]string{"permission": perm})
 		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/widget/pulls/7/merge":
 			if fx.mergeCalls != nil {
 				*fx.mergeCalls++

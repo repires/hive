@@ -12,7 +12,7 @@ Choose the task before choosing credentials:
 | Watch agents in a terminal | [Launch and endpoint selection](#launch-and-endpoint-selection) | A real terminal; the TUI uses `HIVE_DASHBOARD_URL`, not `--server`. |
 | Contribute my worker to Hives | [Contributor profiles](#hives--named-profiles-for-the-hives-you-contribute-to) | Local contributor setup; profiles are separate from dashboard login. |
 | Enroll a repository in hosted lite mode | [`enroll`](#enroll--spoke-based-lite-repo-enrollment) | Local `gh` authentication and repository access. |
-| Export or analyze evidence locally | [`evidence`](#evidence--export-stored-bundles) and [benchmarks](#evidence--benchmark) | The inputs named by that command; these are not agent-control procedures. |
+| Export or analyze evidence locally | [`evidence`](#evidence--export-stored-bundles), [benchmarks](#evidence--benchmark) and [leaderboard records](#benchmarks-export-leaderboard-records-offline) | The inputs named by that command; these are not agent-control procedures. |
 | Develop or record the TUI | [Seeing it run](#seeing-it-run) | A source checkout and the developer tools listed there. |
 
 A **spoke** is a Hive connected to a coordinating **hub**. These deployment names do not choose your permissions: the dashboard's authentication policy does. See the [glossary](dashboard-glossary.md#terms) for other terms.
@@ -289,6 +289,19 @@ hivectl governor agent-remove ux-discovery --yes
 hivectl governor hotspots --repo hivecommons/hive   # merge hotspots: files concurrent PRs keep touching (GET /api/hotspots)
 ```
 
+### github token — rotate the personal access token
+
+Owner only, PAT-mode hives only (a GitHub App hive answers 409). The new token is read from `--stdin`, or from a prompt with echo turned off when you run the command in a terminal (a terminal on stdin is always read with echo off, even with `--stdin`). It is never accepted as an argument or flag value: a positional argument or a bad flag on `github token set` fails with a usage error that does not repeat what was typed, and any GitHub-token-shaped value (`ghp_...`, `github_pat_...`, the other `gh?_` forms and the old 40-hex format) is shown as `[REDACTED]` in every hivectl error.
+
+The token is sent only to the configured `--server`: over https, or over plain http only to a loopback address. hivectl never follows a redirect on a request with a body, so a 3xx answer fails instead of carrying the token to another host, and no request follows a redirect from https to plain http. The server verifies the token against the configured GitHub API before anything is saved; a refused token (422) leaves the current one working, and a second attempt within the cooldown is refused with 429. The token is never printed back.
+
+```bash
+hivectl github token status                                  # fingerprint, login, last verified
+pass show hive/github-pat | hivectl github token set --stdin
+hivectl github token set --stdin < /run/secrets/github_pat
+hivectl github token set                                     # prompts; input hidden
+```
+
 ### claim / unclaim / claims — issue claims
 
 ```bash
@@ -381,6 +394,20 @@ Columns: `repo`, `pr`, `head_sha`, `bundle_id`, `author_login`, `author_kind`, `
 `created_at`, `updated_at`, `opened_at`. In CSV, lists join with `;` and each verdict is `perspective:verdict:model:backend:confidence`.
 Reporting only: nothing here reads into or alters merge eligibility. See
 [Review evidence bundle](review-evidence.md#exporting).
+
+### benchmarks: export leaderboard records offline
+
+Use this to publish to [hivecommons.dev/benchmarks](https://hivecommons.dev/benchmarks/) by hand: it is the offline twin of the spoke's `GET /api/benchmarks/export` and runs the same converter over a local copy of the evidence tree. No dashboard session or network is needed.
+
+```bash
+hivectl benchmarks export --hive-hash 0123456789abcdef --out records.json      # one JSON array
+hivectl benchmarks export --hive-id my-hive --since 2026-11-01 --by-month ./data/fleet
+hivectl benchmarks export --hive-id my-hive --public-repo my-org/app --public-repo my-org/docs
+```
+
+`--root` (default `/data/evidence`) holds the schema v1 bundles. Exactly one of `--hive-id` (hashed locally and never written out) or `--hive-hash` (the 16 hex digits from Settings > Benchmarks or `/api/status`) is required. Output is a JSON array of records sorted by id, one author record and one reviewer record per PR, matching `schema/result.schema.json` in hivecommons/benchmarks. `--since` and `--until` take an RFC3339 time, `YYYY-MM-DD` or a Go duration and window on the bundle update time. `--by-month DIR` writes `DIR/<hash>/<YYYY-MM>.json` (the `data/fleet/` layout), merging by record id into any file already there and refusing to overwrite a file that is not a record array; commit those files to hivecommons/benchmarks as a pull request.
+
+Privacy matches the HTTP exporter and is anonymized by default: records never carry logins, PR numbers, commit SHAs, prompts, finding text, paths or the hive id. `task.repo` and `source.org` appear only for repositories you list with `--public-repo owner/name`, because offline there is no GitHub client to look visibility up; list only repositories that are public. Differences from the HTTP exporter: bundle signatures are not verified, `cost.basis` is `unknown` (the launch-cost store lives on the running hive), and bundles that predate the `sandbox_runtime` stamp take `--sandbox-runtime` (default `none`). See [Benchmarks](benchmarks.md).
 
 ### evidence — benchmark
 
@@ -485,6 +512,7 @@ hivectl observe audit
 hivectl observe history
 hivectl observe timeline
 hivectl observe trends --range week        # or --hours 12 (1-720); not both
+hivectl observe session-taint -o json      # owner only; read-only session taint labels and would-act ring
 ```
 
 ### login / logout — hold a per-user session from the terminal
@@ -653,7 +681,7 @@ whole grid area. Press `z` (or `enter`) to zoom the focused pane, and `z` or
 | Pane | Source | Cadence |
 |---|---|---|
 | **Agents** | `GET /api/agents`, joined with live per-agent state pushed over SSE | reconciliation loop |
-| **Governor** | `GET /api/status` (live mode/queue), `GET /api/config/governor` (eval interval) | reconciliation loop |
+| **Governor** | `GET /api/status` (live mode, queue, next evaluation, held lanes), `GET /api/config/governor` (eval interval) | reconciliation loop |
 | **Tokens** | `GET /api/tokens` (counts, required) + `GET /api/cost` (estimate, optional) | activity loop, fixed |
 | **Events** | `GET /api/audit` (newest-first operator/governor activity) | activity loop, fixed |
 | **Runs** | `GET /api/runs` (active run rows); approve/reject verifies `GET /api/runs/{key}` before posting to the plan gate | activity loop, fixed |
@@ -674,6 +702,16 @@ what `tui T32` / [#5421](https://github.com/hivecommons/hive/issues/5421)
 fixed — earlier builds hung all seven reads off one timer, so a connected
 stream paradoxically made the Tokens and Events panes twelve times staler.)
 
+The **Governor** pane's `next eval` row counts down to the governor's next
+evaluation from the status payload's `nextKickAt` (`in 4m`). It reads `due now`
+for the first minute past that instant and `delayed 13m` after it, as the web
+dashboard's Governor section does. The activity loop re-measures it on every
+tick, so it keeps moving while a healthy stream only reconciles once a minute.
+A hive too old to send `nextKickAt` shows `within 5m`, the configured interval
+as an upper bound. The `next` row lists the agents queued for that evaluation
+(`nextAgents`), and `held` names the standby lanes the governor is holding,
+with the reason (`outreach (out of budget)`).
+
 Both loops fetch once immediately on startup, so the frame fills in before
 either interval elapses. A failed fetch never blanks a pane: the previous
 successful frame stays on screen until the next successful read replaces it.
@@ -690,6 +728,29 @@ a read-only token gets a 403 there like any other forbidden read, and it
 travels the same swallowed-error path as a network failure — the Events pane
 simply keeps its last successful snapshot rather than showing an error.
 
+The **Agents** pane shows one row per agent with these columns:
+
+- **STATE**: the state the web dashboard's agent card shows. It is one of
+  `working`, `waiting on CI`, `idle`, `starting`, `paused`, `disabled`,
+  `on demand`, `no cadence` (the current governor mode does not schedule the
+  agent), `blocked`, `needs login`, `bridge broken`, `out of quota`, `down`,
+  `stopped` (stopped by an operator), or a sandboxed run's failure (`no node`,
+  `setup failed`, `run timed out`, `run failed`, `run overdue`,
+  `node unhealthy`). The glyph beside the name groups these states: `●`
+  working or waiting on CI; `○` idle, on demand or no cadence; `◐` starting;
+  `Ⅱ` paused or disabled; and `×` anything you have to fix, including an agent
+  that recorded an error. After a pause or resume from the TUI, the row reads
+  `paused` or `resumed` until the next live state arrives.
+- **MODEL** and **BACKEND**: the agent's configured model and backend.
+- **LAST** and **NEXT**: when the agent was last kicked, and when the governor
+  will next kick it.
+
+Under the table, the selected agent's detail line says why it is in that
+state, for example `blocked: …`, `paused: …` or `no cadence in surge`.
+Otherwise it names the issue or pull request the agent is working on. Live
+states arrive on the SSE stream. Until the stream delivers one, a row shows
+only the configured enabled bit, with `—` in STATE.
+
 #### Keybindings
 
 | Key | Action | Scope |
@@ -705,18 +766,25 @@ simply keeps its last successful snapshot rather than showing an error.
 | `a` | Attach to the selected agent's tmux session, or approve the selected run checkpoint | Agents / Runs panes |
 | `x` | Reject the selected run checkpoint | Runs pane |
 | `H` | Open the Hives overlay — your contributor profiles, with `enter` to switch | global |
+| `C` | Open the read-only Contributors roster (`r` refresh, `esc` close) | global |
+| `S` | List the hive's Inception sessions and attach to one | global |
+| `F` | Open the fleet controls overlay — circuit breaker, Drain mode, governor boost | global |
+| `D` | Open the approvals desk — list pending approvals and approve or deny them | global |
 | `?` | Toggle the help overlay (lists this table; dismisses on any key) | global |
 | `q` / `ctrl+c` | Quit | global |
 
-Case is meaningful and deliberate: `K` (kick), `A` (ACMM) and `H` (hives) are
-the actions with the widest blast radius bound to a bare key, so each sits on
-the shifted member of a pair whose lowercase twin (`k` navigate, `a` attach,
-`h` unbound) is pressed constantly during normal use — a missed shift never
-fires the bigger action by accident. Actions apply to the selection in the
-**focused** pane only; pressing `p`/`m`/`K` while a pane other than Agents
-is focused, or `a`/`x` while they do not apply to the focused pane, is a no-op, never a guess at "the current agent". `A` and `H` are
-the exceptions and are global: an ACMM level is a property of the whole hive,
-and the hives list is not a property of this hive at all.
+Case is meaningful and deliberate: `K` (kick), `A` (ACMM), `H` (hives), `F`
+(fleet controls) and `D` (approvals) are the actions with the widest blast
+radius bound to a bare key, so each sits on the shifted member of a pair whose
+lowercase twin (`k` navigate, `a` attach, `h`, `f` and `d` unbound) is pressed
+constantly during normal use — a missed shift never fires the bigger action by
+accident. Actions apply to the selection in the **focused** pane only; pressing
+`p`/`m`/`K` while a pane other than Agents is focused, or `a`/`x` while they do
+not apply to the focused pane, is a no-op, never a guess at "the current
+agent". `A`, `H`, `S`, `F` and `D` are the exceptions and are global: an ACMM
+level, the Inception sessions, the fleet controls and the approval inbox are
+properties of the whole hive, and the hives list is not a property of this hive
+at all.
 
 **Every overlay below is modal**: while one is open it consumes *every* key,
 including `q`, `tab`, and the other action letters — closing or resolving the
@@ -724,6 +792,27 @@ overlay is the only way those reach the frame underneath again. The ACMM
 overlay is the one exception to "letters are bindings": once its typed
 confirmation is open, ordinary letters (including `p`, `a`, `A`, `K`) are
 literal text being typed into the confirmation phrase, not actions.
+
+#### Contributors
+
+`C` opens a read-only overlay listing the hive's contributors from
+`GET /api/contributors`: id, GitHub login, connection status (`connected` for a
+live relay connection, `online` for a recent heartbeat, otherwise `offline`),
+trust tier, session count and current task. Rows are keyed by contributor id,
+so two registrations under the same login stay two rows. `j`/`k` move the
+selection, `r` refreshes, and the roster also refreshes on the activity poll
+while the overlay is open. A failed read says so; it is never shown as an
+empty roster, and a failed refresh keeps the last good rows with a notice.
+
+#### Header health
+
+After `hive:`, `governor:` and `ws:`, the header shows `alerts:` (the system
+alerts from `GET /api/status`, with the count, worst severity and the most
+severe message) and `version:` (the running release or commit from
+`GET /api/version`, with `upgrade available` only when the server reports
+it). When either read fails or has not happened yet the field reads
+`unknown`, never `none`. Fields that do not fit the terminal width are shortened or
+dropped whole, after the original three fields, so the header never wraps.
 
 #### Runs
 
@@ -798,6 +887,68 @@ reconciled to it — a 500 after the write took effect), the overlay still
 shows an apply error, but the app also triggers an immediate refresh anyway,
 because the panes underneath may already describe a hive that has moved.
 
+#### Fleet controls
+
+`F` opens the fleet controls overlay from anywhere. It reads the three
+fleet-wide controls the web dashboard offers and shows each one as the hive
+reports it:
+
+| Row | Read | Actions |
+|---|---|---|
+| Circuit breaker | `GET /api/breaker` | engage (`POST /api/breaker/engage`), release (`POST /api/breaker/release`) |
+| Drain mode | `GET /api/producers/hold` | enable or disable (`POST /api/producers/hold` with `action` `hold` or `release`) |
+| Governor boost | `GET /api/governor/boost` | set (`POST /api/governor/boost`), clear (`DELETE /api/governor/boost`) |
+
+`j` / `k` select a row, and the footer names the one action the row's
+current state allows: release an engaged breaker, engage a released one, and so
+on. A row whose state could not be read — for example `unavailable: owner
+access required`, because the Drain mode and boost reads are owner-only —
+offers no action. `enter` opens a y/n confirmation that states the effect; `y`
+sends that single request, and `n` or `esc` sends nothing. While the request is
+in flight the overlay ignores every key. Afterwards it re-reads all three
+controls, so the rows show what the server now reports, and the footer shows
+the receipt, for example `Circuit breaker engaged`. A refused or failed request
+is shown as a failure in the overlay, such as `Engage the circuit breaker
+failed: owner access required`, with no receipt.
+
+Drain mode is enabled without a deadline, so it lasts until it is disabled.
+The boost is set with the server defaults: 24 hours, every scanner-role agent.
+Use the web dashboard for a custom Drain deadline or boost duration. `esc`
+closes the overlay.
+
+#### Approvals desk
+
+`D` opens the approvals desk from anywhere. It lists the requests waiting in
+the hive's approval inbox (`GET /api/approvals`), one per entry: the agent, the
+tool and the repository or issue it targets, with the request's title, then
+when it was queued, when it expires, the operator rule that would resolve it
+and the policy's rationale. A request queued while the hive was at ACMM L6 or
+above is marked `POLICY BUG`, as on the web dashboard.
+
+| Key | Action |
+|---|---|
+| `j` / `k` | Move the cursor |
+| `space` | Select or unselect the request under the cursor |
+| `*` | Select every request, or clear the selection when all are selected |
+| `a` / `x` | Approve / deny the selection, or the request under the cursor when nothing is selected |
+| `r` | Re-read the list |
+| `esc` | Close the desk |
+
+`a` and `x` open a y/n confirmation that states the decision, its effect and
+the requests it applies to; `y` sends it and `n` or `esc` sends nothing. One
+request is resolved with `POST /api/approvals/resolve` and a selected group with
+one `POST /api/approvals/bulk` of at most 200 requests. While the request is in
+flight the desk ignores every key. Afterwards it re-reads the list and reports
+only what the server confirmed: `Approved 3 requests` when every request was
+resolved, otherwise a failure naming each request that was not, for example one
+another operator resolved first (`a3: already resolved`). A refused request is
+shown as a failure with no receipt.
+
+The list and both resolutions are owner-only. A non-owner sees `unavailable:
+owner access required` and is offered no decision. A hive without the approval
+desk configured says so. To attach a rationale to a decision, use the web
+dashboard.
+
 #### Attach: local tmux, or the dashboard's terminal proxy
 
 `a` on a selected agent attaches to that agent's tmux session. Where the
@@ -834,6 +985,44 @@ the session (however it ends, on either path) restores the TUI and
 immediately refreshes the fleet, since the agent's state may have moved while
 attached. If the connection drops mid-session rather than closing cleanly,
 the footer says so — your last keystrokes may not have arrived.
+
+#### Inception sessions: list and attach
+
+`S` opens the **Inception sessions** overlay from anywhere. It lists the
+sessions `GET /api/sessions` returns — only the ones you may see: your own,
+shared ones, or all of them for an owner — with each row's name, **id**,
+status, vendor, creator, how many terminals are attached and who holds the
+keyboard. It discovers and attaches only; starting, renaming, closing or
+publishing a session stays in the web dashboard.
+
+| Key | Effect |
+|---|---|
+| `j` / `k`, `↓` / `↑` | Move the cursor |
+| `enter` | Attach to the selected running session |
+| `r` | Re-read the list |
+| `esc` | Close the overlay |
+
+The attach is addressed by the session's **id**, never its name: names are
+free text and two sessions can share one. The cursor follows the id across
+re-reads, the handoff code the TUI mints is bound to that id, and the
+websocket opens `hive-sess-<id>` through the dashboard's `/terminal` proxy —
+the same remote-terminal path, credentials and suspend/resume as a remote `a`
+attach above, and the same one-line banner naming the session before its
+first byte. Sessions are always attached through the dashboard, never a local
+`tmux`, because they run inside the hive. Only the keyboard holder's terminal
+is writable; anyone else attaches read-only, as in the web dashboard.
+
+The overlay keeps these outcomes apart:
+
+- **Sessions off** — `Inception sessions are not enabled on this hive.`
+- **Empty** — `No Inception sessions are visible to you on this hive.`
+- **Denied** — a 401 names `HIVE_DASHBOARD_TOKEN` and `HIVE_DASHBOARD_COOKIE`;
+  a 403 reads `access denied for this credential`.
+- **Gone before attach** — a session removed (404) or stopped (409) between
+  the list and `enter` says so by name and id, and the list is re-read.
+
+Detaching (`prefix + d`) returns to the overlay, which re-reads the list; the
+fleet panes refresh as after any attach.
 
 #### Hives: switching the hive you contribute to
 
@@ -1007,6 +1196,7 @@ Use the exact saved name from `list` in place of `acme`. The active Hive is mark
 | Your task | Next step |
 | --- | --- |
 | Add one Hive | `hivectl hives add acme --hub URL`; for an identity already registered elsewhere, use the [recovery tasks](#contributor-tasks-and-recovery). |
+| Run two Hives concurrently with different models (v6) | [Isolated relay setup and controls](contributor-relay.md#concurrent-isolated-relays); use one saved profile per instance. |
 | Pause new work without losing credentials | `hivectl hives disable acme`; later `enable acme`. Selecting a disabled profile does not re-enable it. |
 | Limit repositories | [Editing repository selections](#editing-repository-selections); saved consent is not proof of runtime enforcement on old relays. |
 | Review changes visually | `hivectl tui --hives` or `hivectl hives web`; stage changes, review the diff, then Apply. |
@@ -1022,9 +1212,10 @@ The commands below are independent examples, not a script to run from top to bot
 hivectl hives list                                            # active hive marked *
 hivectl hives list --check -o json                            # also probe each hub
 hivectl hives add acme --hub wss://acme.hive.hivecommons.dev/contribute
-hivectl hives reissue acme                                    # rotate one saved profile
+hivectl hives reissue acme                                    # rotate a contributor token
 hivectl hives reissue acme --hub wss://acme.hive.hivecommons.dev/contribute
 hivectl hives use acme
+hivectl hives instance acme                                  # v6: refresh isolated config, do not launch
 hivectl hives export acme --out acme.hive-profile
 hivectl hives import acme.hive-profile --name acme-laptop
 hivectl hives session acme --label review
@@ -1047,6 +1238,19 @@ hivectl hives hub follow commons --mode current-and-future-repos # future enroll
 hivectl hives hub refresh commons --yes                        # refresh additions/removals
 hivectl hives hub remove commons                              # keep enrolled Hive profiles
 ```
+
+`hivectl hives instance <name>` is a v6 local projection command, not a relay
+launcher. It prints the directory it creates or refreshes under
+`~/.config/hive/instances/<name>` (lowercased, so every spelling of a profile
+shares one instance), with only that profile's Hive credentials,
+backend, and model, plus the base LiteLLM endpoint and optional
+`claude-config.json` saved by setup. Stop that instance before regenerating
+its configuration.
+`just contribute-hive-instance <name>` also copies the base GitHub auth file
+and launches the relay. Management commands honor `HIVE_CONTRIBUTOR_CONFIG_DIR`
+to select an instance store; `--server` does not select one. See the
+[concurrent-relay guide](contributor-relay.md#concurrent-isolated-relays) for
+setup, scoped controls, restart behavior, and runtime limitations.
 
 #### Hub adoption and refresh reference
 
@@ -1365,7 +1569,7 @@ It POSTs to
 
 The register endpoint is unauthenticated,
 so the hub will never hand an existing contributor's token back. On a
-profile-store machine, rotate and save only that one profile with
+profile-store machine, rotate and save the contributor credential with
 `hivectl hives reissue acme --hub <url>` (or omit `--hub` when `acme`
 already exists locally). If you want to keep the old machine working, use
 `hivectl hives export` on the holding machine and `hivectl hives import` on
@@ -1380,8 +1584,11 @@ regenerates `contributor.env` from `profiles.yml`.
 
 It calls the hub's
 authenticated `/api/contribute/reissue-token` endpoint using your local `gh`
-token, replaces only the named profile's registration token in
+token, updates local profiles for that contributor on the same hive in
 `profiles.yml`, and regenerates `contributor.env` through the profile store.
+If the active profile is on the same hive and its credential cannot be matched,
+the command prints a warning and shows how to switch to the refreshed profile.
+Restart the relay to load the active profile's credential and session settings.
 If the hub says this GitHub account is not registered, run
 `hivectl hives add <name> --hub <url>` instead.
 

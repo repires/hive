@@ -80,6 +80,7 @@ func parentInput(children *IssueChildren, labels ...string) Issue {
 }
 
 func TestSyncIssueStageLabels_ClosesParentWhenAllChildrenClosed(t *testing.T) {
+	resetParentReopenCacheForTest(t)
 	fake := newIssueStageServer(t)
 	c := issueStageTestClient(t, fake.srv, true)
 	store := stagelabels.NewStore("", stageNow)
@@ -179,6 +180,7 @@ func TestSyncIssueStageLabels_ParentSnapshotLagsOpenChild(t *testing.T) {
 }
 
 func TestSyncIssueStageLabels_ParentLedgerFallbackClose(t *testing.T) {
+	resetParentReopenCacheForTest(t)
 	// No native sub-issue list (the link failed at create time): the ledger
 	// names the children and each is read live.
 	fake := newIssueStageServer(t)
@@ -282,6 +284,9 @@ func TestEnumerateActionable_SubIssueSummaryBecomesChildren(t *testing.T) {
 	}
 }
 
+// resetParentReopenCacheForTest clears the process-global reopen-verdict
+// cache now and again when the test ends, so a "kept open" verdict one test
+// caches for acme/widgets#7 cannot veto the close another test expects.
 func resetParentReopenCacheForTest(t *testing.T) {
 	t.Helper()
 	clear := func() {
@@ -404,6 +409,46 @@ func TestParentAutoClose_NegativeVerdictCachedPerParent(t *testing.T) {
 	}
 }
 
+func TestParentAutoClose_PartiallyAddressedParentStaysOpen(t *testing.T) {
+	for _, label := range []string{stagelabels.PartiallyAddressedLabel, "HIVE/PARTIALLY-ADDRESSED"} {
+		closed, res, gets := runParentSweep(t, nil, nil, label)
+		if closed || res.ParentsClosed != 0 {
+			t.Fatalf("%s-labelled parent with all children closed must stay open: closed=%v res=%+v", label, closed, res)
+		}
+		if gets != 0 {
+			t.Fatalf("label exemption must not cost a timeline read, got %d", gets)
+		}
+	}
+}
+
+func TestParentAutoClose_ProposalUmbrellaParentStaysOpen(t *testing.T) {
+	for _, label := range []string{"proposal", "kind/proposal", "rfc", "kind/design"} {
+		closed, res, gets := runParentSweep(t, nil, nil, label)
+		if closed || res.ParentsClosed != 0 {
+			t.Fatalf("%s-labelled parent with all children closed must stay open: closed=%v res=%+v", label, closed, res)
+		}
+		if gets != 0 {
+			t.Fatalf("label exemption must not cost a timeline read, got %d", gets)
+		}
+	}
+}
+
+func TestParentAutoClose_EpicsTooOptInClosesPartiallyAddressed(t *testing.T) {
+	// epics_too opts in to closing epics, but partially-addressed is still exempt.
+	closed, _, _ := runParentSweep(t, func(string) string { return "epics_too" }, nil, stagelabels.PartiallyAddressedLabel)
+	if closed {
+		t.Fatal("epics_too must NOT close a partially-addressed parent (hivecommons/hive#22998)")
+	}
+}
+
+func TestParentAutoClose_EpicsTooOptInClosesProposal(t *testing.T) {
+	// epics_too opts in to closing epics, but proposal umbrellas are still exempt.
+	closed, _, _ := runParentSweep(t, func(string) string { return "epics_too" }, nil, "proposal")
+	if closed {
+		t.Fatal("epics_too must NOT close a proposal umbrella parent (hivecommons/hive#22998)")
+	}
+}
+
 func TestParentAutoCloseExempt(t *testing.T) {
 	cases := []struct {
 		policy string
@@ -414,7 +459,19 @@ func TestParentAutoCloseExempt(t *testing.T) {
 		{"true", []string{"Epic"}, true},
 		{"true", []string{"hold"}, true},
 		{"epics_too", []string{"epic", "hold"}, false},
+		{"trackers_too", []string{"epic", "hold"}, false},
 		{"false", nil, true},
+		// hivecommons/hive#22998: partially-addressed and RFC/proposal umbrellas are never auto-closed.
+		{"true", []string{stagelabels.PartiallyAddressedLabel}, true},
+		{"true", []string{"proposal"}, true},
+		{"true", []string{"kind/proposal"}, true},
+		{"true", []string{"rfc"}, true},
+		{"true", []string{"kind/design"}, true},
+		// hivecommons/hive#22998: partially-addressed and RFC/proposal umbrellas are never
+		// auto-closed, even under epics_too/trackers_too.
+		{"epics_too", []string{stagelabels.PartiallyAddressedLabel}, true},
+		{"epics_too", []string{"proposal"}, true},
+		{"trackers_too", []string{"kind/proposal"}, true},
 	}
 	for _, tc := range cases {
 		if got := parentAutoCloseExempt(tc.policy, tc.labels) != ""; got != tc.exempt {

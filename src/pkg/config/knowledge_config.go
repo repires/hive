@@ -30,7 +30,7 @@ type KnowledgeConfig struct {
 	Engine          string                `yaml:"engine"`
 	Layers          []KnowledgeLayer      `yaml:"layers"`
 	Vaults          []VaultConfig         `yaml:"vaults"`
-	GitSources      []GitSourceConfigYAML `yaml:"git_sources"`
+	GitSources      []GitSourceConfigYAML `yaml:"git_sources,omitempty"`
 	Documents       []DocSourceConfigYAML `yaml:"documents"`
 	Connectors      []KnowledgeConnector  `yaml:"connectors,omitempty"`
 	Context7        KnowledgeContext7     `yaml:"context7,omitempty"`
@@ -59,6 +59,20 @@ type KnowledgeConfig struct {
 	// AdvisorLLM configures the optional model-ranked advisor pass
 	// (hivecommons/hive#17054). Ignored unless Advisor is true.
 	AdvisorLLM AdvisorLLMConfig `yaml:"advisor_llm,omitempty"`
+	// SidecarAdvise turns on POST /v1/knowledge/advise on the hive's runtime
+	// callback endpoint, so a sidecar-mode runtime gets the mid-task adviser
+	// too (hivecommons/hive#17157). Default false: the route is absent, the
+	// hive does not advertise it, and a sidecar runtime runs without the
+	// advisor as before. Ignored unless Enabled and Advisor are true; the
+	// route serves whichever chain the hive runs in-process (phase 1, with
+	// the advisor_llm ranking pass when configured).
+	SidecarAdvise bool `yaml:"sidecar_advise,omitempty"`
+	// GitSourcesDisconnected records that an operator disconnected a git
+	// source from the dashboard, so the boot-time seed of the primary repo's
+	// knowledge dir (seedKnowledgeGitSource) stays off once the list is empty.
+	// GitSources is omitempty, so a save of a list nobody set writes no key
+	// and an empty list means "never configured" (hivecommons/hive#20173).
+	GitSourcesDisconnected bool `yaml:"git_sources_disconnected,omitempty"`
 }
 
 // PublicKnowledgeConfig is the dashboard-persisted owner override for the
@@ -133,6 +147,7 @@ const (
 	DefaultKnowledgePrimerMaxFacts      = 25
 	DefaultKnowledgePrimerMaxBytes      = 8192
 	DefaultKnowledgePrimerMergeStrategy = "precedence"
+	DefaultKnowledgePrimerMMRLambda     = 0.7
 	DefaultKnowledgeAdvisorMaxPerKick   = 3
 )
 
@@ -206,6 +221,11 @@ func ValidateKnowledgePipeline(k KnowledgeConfig) error {
 		if f.v < 0 || f.v > 1 {
 			return fmt.Errorf("%s must be between 0 and 1", f.field)
 		}
+	}
+	// mmr_lambda 0 means "use the default"; anything else must be a usable
+	// trade-off, so 0 is excluded from the valid range.
+	if v := k.Primer.MMRLambda; v != 0 && (v < 0 || v > 1) {
+		return fmt.Errorf("knowledge.primer.mmr_lambda must be 0 (default) or between 0 and 1")
 	}
 	type intField struct {
 		field string
@@ -318,6 +338,11 @@ type KnowledgePrimer struct {
 	// dropped whole and a marker says so. Zero takes the knowledge package
 	// default (8192).
 	MaxBytes int `yaml:"max_bytes"`
+	// MMRLambda is λ in the maximal-marginal-relevance selection the primer
+	// uses to diversify the kick (#22340): higher favors relevance, lower
+	// favors a different source over a restatement. Zero takes the knowledge
+	// package default (0.7); otherwise it must lie in (0, 1].
+	MMRLambda float64 `yaml:"mmr_lambda"`
 }
 
 // KnowledgeAgentScope is one `knowledge.agent_scopes` entry. Each field is an
@@ -384,6 +409,13 @@ func (c *Config) KnowledgeAdvisorEnabledFor(agent string) bool {
 		}
 	}
 	return true
+}
+
+// KnowledgeSidecarAdviseEnabled reports whether the hive serves the sidecar
+// knowledge-advise route: knowledge, the advisor and knowledge.sidecar_advise
+// are all on. knowledge.sidecar_advise itself defaults off.
+func (c *Config) KnowledgeSidecarAdviseEnabled() bool {
+	return c != nil && c.Knowledge.Enabled && c.Knowledge.Advisor && c.Knowledge.SidecarAdvise
 }
 
 func (c *Config) KnowledgeAgentScope(agent string) (KnowledgeAgentScope, bool) {
