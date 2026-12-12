@@ -78,16 +78,21 @@ fast-fail limits. An existing overlay is never overwritten.
 
 ## What `nous-sync.py` does
 
-- **Confidence decay:** 5% per week since `last_validated`. The sync archives
-  principles below 0.2 (it drops them from `principles.json`).
-- **Merge:** the sync tags principles from each scope with their scope and the
-  current regime (`$GOV_STATE_DIR/regime`). On an id match the higher
-  confidence wins.
+- **Confidence decay:** The sync subtracts 0.05 confidence points for each
+  week since `last_validated` (or `created` if `last_validated` is absent).
+  It archives principles below 0.2 confidence and drops them from
+  `principles.json`.
+- **Merge:** The sync merges principles from a scope only when that scope's
+  `state.json` phase is `ANALYSIS` or `EXTRACTION`. For each new principle it
+  sets the scope and, when the regime file (`$GOV_STATE_DIR/regime`) exists,
+  the current regime. On an id match the new record replaces the old record.
+  The sync raises its `confidence` to the higher of the two values.
 - **Conflicts:** the sync reports a pair of principles when a governor
   principle and a repo principle use the same `controllable`. It reports the
   pair if their effects on a shared metric have opposite signs.
-- **Recommendations:** when at least 5 principles have confidence ≥ 0.8,
-  the sync writes `recommendations.json`. Otherwise it removes a stale file.
+- **Recommendations:** The sync writes `recommendations.json` when at least 5
+  principles have confidence ≥ 0.8. At least one of those principles must also
+  name a `controllable`. Otherwise the sync removes a stale file.
 - A `nous_sync` entry goes to `$NOUS_RUN_DIR/ledger.jsonl`.
 
 ## Environment variables
@@ -100,7 +105,7 @@ fast-fail limits. An existing overlay is never overwritten.
 | `NOUS_CAMPAIGN_PATH` | `/etc/hive/nous-campaign.yaml` | runner |
 | `NOUS_AGENT` | `inline` | runner |
 | `HIVE_CONFIG_DIR` | `/etc/hive` | runner |
-| `HIVE_METRICS_DIR` | `/var/run/hive-metrics` | runner, sync |
+| `HIVE_METRICS_DIR` | `/var/run/hive-metrics` | runner |
 | `GOV_STATE_DIR` | `/var/run/kick-governor` | runner, sync |
 | `HIVE_DASHBOARD_URL` | `http://localhost:3001` | gate |
 | `NOUS_HIVE_MODE` / `NOUS_HIVE_SCOPE` | `observe` / `governor` | gate (set by the runner) |
