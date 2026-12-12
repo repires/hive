@@ -164,3 +164,4 @@ github.com/hivecommons/hive/pkg/webassets
 github.com/hivecommons/hive/pkg/workflowmodel
 github.com/hivecommons/hive/pkg/worksource
 github.com/hivecommons/hive/pkg/writeback
+github.com/hivecommons/hive/crux/proxy

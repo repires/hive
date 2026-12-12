@@ -54,7 +54,7 @@ func grantLogs(m *Manager) *bytes.Buffer {
 	return &buf
 }
 
-func assertNoSentinel(t *testing.T, what, s string) {
+func assertNoGrantSentinel(t *testing.T, what, s string) {
 	t.Helper()
 	if strings.Contains(s, bridgeTestTokenSentinel) {
 		t.Errorf("token material reached %s", what)
@@ -66,7 +66,7 @@ func assertNoTokenInAudit(t *testing.T, sink *fakeAuditSink) {
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	for _, e := range sink.entries {
-		assertNoSentinel(t, "the audit log", fmt.Sprint(e.Fields))
+		assertNoGrantSentinel(t, "the audit log", fmt.Sprint(e.Fields))
 	}
 }
 
@@ -122,7 +122,7 @@ func TestSharedClaudeGrant_WriteFailsOnceThenSucceeds(t *testing.T) {
 	if m.ClaudeSharedLoginUnsavedAlert() != "" {
 		t.Error("alert still raised after the write succeeded")
 	}
-	assertNoSentinel(t, "the log", logs.String())
+	assertNoGrantSentinel(t, "the log", logs.String())
 	assertNoTokenInAudit(t, sink)
 }
 
@@ -152,7 +152,7 @@ func TestSharedClaudeGrant_PendingAdoptedAfterRestart(t *testing.T) {
 	if readSharedClaudePending(target) != nil {
 		t.Error("pending file left behind after adoption")
 	}
-	assertNoSentinel(t, "the log", logs.String())
+	assertNoGrantSentinel(t, "the log", logs.String())
 	assertNoTokenInAudit(t, sink)
 }
 
@@ -208,8 +208,8 @@ func TestSharedClaudeGrant_WriteKeepsFailing_NoSecondRefreshAndAlert(t *testing.
 	if rec == nil || rec.Fields["reason"] != "new grant could not be saved" {
 		t.Errorf("audit entry = %+v", rec)
 	}
-	assertNoSentinel(t, "the log", logs.String())
-	assertNoSentinel(t, "the alert", alert)
+	assertNoGrantSentinel(t, "the log", logs.String())
+	assertNoGrantSentinel(t, "the alert", alert)
 	assertNoTokenInAudit(t, sink)
 
 	// Both locations failing is said plainly.
@@ -247,7 +247,7 @@ func TestSharedClaudeGrant_InvalidGrantWithNewerGrantIsReconciled(t *testing.T) 
 	if rec := sink.find(AuditClaudeCredentialRefreshed); rec != nil && rec.Fields["reason"] == "refresh grant rejected" {
 		t.Error("a rejection was audited")
 	}
-	assertNoSentinel(t, "the log", logs.String())
+	assertNoGrantSentinel(t, "the log", logs.String())
 	assertNoTokenInAudit(t, sink)
 }
 
