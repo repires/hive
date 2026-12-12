@@ -589,7 +589,7 @@ func (s *HubServer) selfServiceRegisterCore(w http.ResponseWriter, r *http.Reque
 		return SelfServiceHive{}, "", false
 	}
 
-	now := time.Now().UTC()
+	now := s.selfService.clock().UTC()
 	// The cap is enforced again inside the store, under the lock that inserts
 	// the record: the count above ran before up to selfServiceMaxRepos() GitHub
 	// calls, so concurrent POSTs from one user could all have passed it.
@@ -681,11 +681,10 @@ func (s *HubServer) selfServiceProveOwnership(w http.ResponseWriter, r *http.Req
 				}
 			}
 		}
-		auditReason := selfServiceRefusedNotAdmin
+		s.auditSelfServiceRefused(login, id, selfServiceRefusedNotAdmin, "repo", repo, "github_status", res.status)
 		if reason == selfServiceReasonUnverifiable {
-			auditReason = selfServiceRefusedUnverifiable
+			s.auditSelfServiceRefused(login, id, selfServiceRefusedUnverifiable, "repo", repo, "github_status", res.status)
 		}
-		s.auditSelfServiceRefused(login, id, auditReason, "repo", repo, "github_status", res.status)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		body := map[string]string{"error": msg, "repo": repo, "reason": reason}

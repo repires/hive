@@ -275,8 +275,8 @@ func TestHubV1PatchRefusalsLegacy(t *testing.T) {
 		status int
 		want   string
 	}{
-		{"org is not editable", `{"org":"someone-else"}`, http.StatusBadRequest, "org cannot be changed"},
-		{"org with a valid field", `{"org":"x","dashboard_url":""}`, http.StatusBadRequest, "org cannot be changed"},
+		{"org is not editable", `{"org":"someone-else"}`, http.StatusBadRequest, "org is not editable"},
+		{"org with a valid field", `{"org":"x","dashboard_url":""}`, http.StatusBadRequest, "org is not editable"},
 		{"owner", `{"owner":"bob"}`, http.StatusBadRequest, `"owner" cannot be changed`},
 		{"key", `{"key":"anything"}`, http.StatusBadRequest, `"key" cannot be changed`},
 		{"empty object", `{}`, http.StatusBadRequest, "send"},

@@ -829,7 +829,7 @@ func TestHubV1RepoProofs(t *testing.T) {
 			}
 			if tc.patch != "" {
 				// Make sure a fresh stamp is distinguishable from the create's.
-				time.Sleep(2 * time.Millisecond)
+				*env.now = env.now.Add(time.Hour)
 				if rec := env.v1Patch(t, selfServiceTestUser, id, env.etagOf(t, id), tc.patch); rec.Code != http.StatusOK {
 					t.Fatalf("PATCH: %d %s", rec.Code, rec.Body.String())
 				}
