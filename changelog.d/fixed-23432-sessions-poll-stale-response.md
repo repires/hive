@@ -1,1 +1,5 @@
-- Fixed dashboard Sessions poll overwriting fresh data with a stale response: `loadSessions()` now stamps each request with a generation counter and drops results, errors, and role updates from superseded polls, so a slow earlier `GET /api/sessions` can no longer repaint older session state over a newer one (#23432).
+## Fixed #23432 - sessions-poll-stale-response
+
+- Fixed race condition in `loadSessions()` where overlapping session list polls could apply stale responses, causing newer session state to be overwritten by older responses.
+- Added generation counter guard: `_sessionsRequestCount` now stamps each request, and early returns prevent superseded requests from affecting session state.
+- Updated dashboard sessions handling to ensure fresh data always wins over stale responses.
