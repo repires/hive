@@ -49,16 +49,29 @@ current. A fork that is synced by hand is behind by hundreds of commits within
 a week, which means upstream bug fixes and security hardening reach the Tuna OS
 fleet on no defined schedule.
 
-Syncs so far are manual, wholesale merges of upstream `v4` (with the fork's
-commits carried on top). A drift budget and an automated sync are proposed but
-**not yet adopted**; the decision is tracked in
-[#18](https://github.com/tuna-os/hive/issues/18). Until it lands, treat "how far behind is this fork?" as a question to answer before
-relying on any upstream fix being present:
+Syncs are manual and on demand. No drift budget or automation is adopted. An
+automated sync is proposed in
+[#18](https://github.com/tuna-os/hive/issues/18). Until it lands, treat "how far
+behind is this fork?" as a question to answer before relying on any upstream fix
+being present.
 
-```sh
-gh api repos/tuna-os/hive/compare/hivecommons:v4...tuna-os:v4 \
-  --jq '{ahead: .ahead_by, behind: .behind_by}'
-```
+### Sync procedure
+
+The fork owner (hanthor) syncs once a month, or sooner when a needed upstream fix
+is missing.
+
+1. Check the drift:
+
+   ```sh
+   gh api repos/tuna-os/hive/compare/hivecommons:v4...tuna-os:v4 \
+     --jq '{ahead: .ahead_by, behind: .behind_by}'
+   ```
+
+2. Create a branch from `v4` and merge `hivecommons/v4` into it with a merge
+   commit. Never squash: a squash re-creates duplicated history. Re-apply the CI
+   `runs-on:` delta if the merge overwrites it, and refresh the delta table above.
+3. Open a pull request against `v4`. The normal `v4` CI must pass before merge.
+4. Rollback: revert the merge commit.
 
 ## Where to send things
 
@@ -141,7 +154,7 @@ Pilot-line patches and upstream dispositions:
 | `bb82aed` | Node proxy admits `POST /api/gh-user-auth/start` and `/poll` and passes `hive_session` requests to the Go API, so device-flow sign-in works on direct-route spokes. Also mounted as `proxy/server.js` | Reported upstream: hivecommons/hive#15872 |
 | `d33143c` | Hub reads spoke proof tokens from `/data/saas/spoke-tokens/<hive-id>` before trying `kubectl`, so hub-proxied single sign-on works for a Compose fleet. Staged, not in use until the hub has a GitHub OAuth app | Pilot |
 | `62dbda5` | `ioscan.classifier.backend: omp`: the semantic classifier runs through omp and the auth broker (school and reef: `anthropic/claude-haiku-4-5`; agents moved from `github-copilot/gpt-6-luna` to `openai-codex/gpt-6-luna` the same night) | Proposed upstream: hivecommons/hive#15873 |
-| `230f745` | `revert_sheriff`: when a merge turns a required check red on the default branch, find the merge, re-run its failing job once, and (propose mode) open a held `hive/revert` + `fixes-main` revert PR ([tuna-os/hive#170](https://github.com/tuna-os/hive/pull/170)). School runs it in **shadow** mode for `tunaos`, `tunaos-packages`, `corral`, `tacklebox` | Pilot (SDLC HIVE-8 / TUNA-4) |
+| `230f745` | `revert_sheriff`: when a merge turns a required check red on the default branch, find the merge, re-run its failing job once, and (propose mode) open a held `hive/revert` + `fixes-main` revert PR ([tuna-os/hive#170](https://github.com/tuna-os/hive/pull/170)). School ran it in **shadow** mode for `tunaos`, `tunaos-packages`, `corral`, `tacklebox` | Ignored on stock upstream v6.80.0 since 2026-12-04: the fleet no longer runs this commit, and School's `revert_sheriff` config key does nothing until upstream has the feature. Kept, not retired: it goes upstream as a generic feature ([#247](https://github.com/tuna-os/hive/issues/247)). Was a pilot (SDLC HIVE-8 / TUNA-4) |
 | `71ce0ef56` | Ambient Matrix pilot: Rain, Cascade, Ghost coder and Terminal effects from upstream #15945, #15946, #15967, #15982, #15977, #16020, #15985 and #16046, adapted to v6. Also gates sheriff CI recovery through upstream's shared `ci_rerun` writeback policy | Upstream feature ports, fork integration [#172](https://github.com/tuna-os/hive/pull/172); opt-in per spoke, no Twitch broadcast |
 | `637bae44f` | Matrix observations use resolved `owner/name`, not a short `project.repos` display name. Short names otherwise fail the exact Matrix allowlist and silently discard every patch | Fork fix with regression case; CI passed, deployed to Reef and School |
 | `e0c044e15` | Passive Code activity: full green additions/red removals, separate in-progress/pushed provenance, managed and isolated-agent-owned temporary workspace snapshots, whole-block privacy/bounds, pause and explicit replay | Fork [#174](https://github.com/tuna-os/hive/pull/174); exact-source CI passed; deployed to Reef and School with separate workspace consent. Proposed upstream as held [RFC #16137](https://github.com/hivecommons/hive/issues/16137) to supersede the Matrix code view, with screenshots; workspace capture is a separate maintainer decision and neither is accepted upstream |
