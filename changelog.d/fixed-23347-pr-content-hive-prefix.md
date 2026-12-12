@@ -1,0 +1,1 @@
+- The PR request scanner no longer treats every line starting with `hive:` as a hive run footer. Ordinary `hive:` keys (object maps, YAML maps) are accepted; only `-- hive: agent=...` is flagged ([#23347](https://github.com/hivecommons/hive/issues/23347)).

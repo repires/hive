@@ -173,7 +173,11 @@ func attributionMarker(body string) (kind, key string) {
 	}
 	trimmed := strings.TrimSpace(strings.TrimLeft(lower, "—-"))
 	if strings.HasPrefix(trimmed, hivePrefix) {
-		return "hive run", hivePrefix
+		rest := strings.TrimSpace(trimmed[len(hivePrefix):])
+		if strings.HasPrefix(rest, "agent=") {
+			return "hive run", hivePrefix
+		}
+		return "", ""
 	}
 	return "", ""
 }
