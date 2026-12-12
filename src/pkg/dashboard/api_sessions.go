@@ -354,15 +354,19 @@ func (s *Server) reconcileSessions(rt SessionRuntime, st *sessionStore) map[stri
 			continue
 		}
 		p := rt.Probe(rec.ID)
+		if p.Error {
+			continue
+		}
 		if !p.Exists || p.Dead {
 			cur, claimed := s.claimSessionClose(st, rec.ID)
 			if !claimed {
 				continue
 			}
-			// Close and Resume may have replaced the session since the first probe.
 			p = rt.Probe(cur.ID)
 			if !p.Exists || p.Dead {
-				s.markSessionEnded(st, cur.ID, now, sessionResumeCommand(rt, cur))
+				if !p.Error {
+					s.markSessionEnded(st, cur.ID, now, sessionResumeCommand(rt, cur))
+				}
 			}
 			s.releaseSessionClose(st, cur.ID)
 		}

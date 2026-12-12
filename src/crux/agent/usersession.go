@@ -384,11 +384,16 @@ func (r *UserSessionRuntime) Probe(id string) crux.UserSessionProbe {
 func (r *UserSessionRuntime) probeAs(uid int, id string) crux.UserSessionProbe {
 	out, err := r.tmuxAs(uid, id, "", "display-message", "-p", "-t", UserSessionTmuxName(id), userSessionProbeFormat)
 	if err != nil {
-		return crux.UserSessionProbe{}
+		// ponytail: tmuxStderrMeansNoSession distinguishes absent vs transient;
+		// generic timeout/su-exec failures must not read as missing session.
+		if tmuxStderrMeansNoSession(string(out) + err.Error()) {
+			return crux.UserSessionProbe{}
+		}
+		return crux.UserSessionProbe{Exists: true, Error: true}
 	}
 	fields := strings.Fields(string(out))
 	if len(fields) != userSessionProbeFields {
-		return crux.UserSessionProbe{Exists: true}
+		return crux.UserSessionProbe{Exists: true, Error: true}
 	}
 	attached, _ := strconv.Atoi(fields[1])
 	secs, _ := strconv.ParseInt(fields[2], 10, 64)

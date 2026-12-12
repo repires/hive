@@ -72,7 +72,6 @@ type UserSessionSpec struct {
 	SpektacularBinary string
 }
 
-// UserSessionProbe is one live read of a session's tmux state.
 type UserSessionProbe struct {
 	// Exists is false when tmux has no such session.
 	Exists bool
@@ -83,6 +82,8 @@ type UserSessionProbe struct {
 	Attached int
 	// Activity is tmux's last-activity time for the session.
 	Activity time.Time
+	// Error is true when tmux call failed (transient vs absent session)
+	Error bool
 }
 
 // UserSessionStartupKind classifies what a freshly started session's CLI is

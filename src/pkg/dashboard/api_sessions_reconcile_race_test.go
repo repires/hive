@@ -133,3 +133,34 @@ func TestSessionsReconcileRechecksProbeAfterResume(t *testing.T) {
 		t.Fatalf("record after stale probe = %+v, want running", rec)
 	}
 }
+func TestSessionsReconcileSkipsSessionOnProbeError(t *testing.T) {
+	e := newSessionTestEnv(t, true)
+	id := e.create(t, callerRW, "transient probe error")
+	st := e.s.sessionStoreOrNil()
+
+	// Simulate transient tmux failure: probe reports error, not missing.
+	e.rt.mu.Lock()
+	e.rt.alive[id] = crux.UserSessionProbe{Exists: true, Error: true}
+	e.rt.mu.Unlock()
+
+	probes := e.s.reconcileSessions(e.rt, st)
+	if probes[id].Exists {
+		t.Fatal("probe error session should not be in probes map")
+	}
+	rec, ok := st.get(id)
+	if !ok {
+		t.Fatal("record is gone")
+	}
+	if rec.Status != sessionStatusRunning || rec.EndedAt != "" || rec.Error != "" {
+		t.Errorf("record after probe error = status %q ended %q error %q, want running with no end/error", rec.Status, rec.EndedAt, rec.Error)
+	}
+
+	// Verify session remains alive after error clears.
+	e.rt.mu.Lock()
+	e.rt.alive[id] = crux.UserSessionProbe{Exists: true}
+	e.rt.mu.Unlock()
+	probes = e.s.reconcileSessions(e.rt, st)
+	if !probes[id].Exists {
+		t.Fatal("session should be alive after error clears")
+	}
+}

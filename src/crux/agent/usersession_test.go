@@ -414,8 +414,12 @@ func TestUserSessionProbe(t *testing.T) {
 		t.Errorf("dead pane not reported: %+v", p)
 	}
 	f.handler = func(args []string) ([]byte, error) { return nil, errors.New("can't find session") }
-	if p := r.Probe(testSessionID); p.Exists {
-		t.Errorf("missing session reported as existing: %+v", p)
+	if p := r.Probe(testSessionID); p.Exists || p.Error {
+		t.Errorf("missing session reported as existing/error: %+v", p)
+	}
+	f.handler = func(args []string) ([]byte, error) { return nil, errors.New("su: timeout") }
+	if p := r.Probe(testSessionID); !p.Exists || !p.Error {
+		t.Errorf("transient error reported as missing: %+v", p)
 	}
 	if p := r.Probe("not-an-id"); p.Exists {
 		t.Errorf("invalid id probed as existing")
