@@ -1,0 +1,1 @@
+- Fix `-race` data race on `voiceQueue.busyUntil`: it was written from the stream goroutine (`queued`) and read from the session goroutine (`backlog`) without synchronization. Guard `busyUntil` with a `sync.Mutex` so `meetings/live` passes under `-race`.

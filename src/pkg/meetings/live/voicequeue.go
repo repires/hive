@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -54,6 +55,10 @@ func speechTime(text string) time.Duration {
 // voiceQueue is the session's estimate of its queued speech.
 type voiceQueue struct {
 	busyUntil time.Time
+	// mu serializes access to busyUntil: busyUntil is written when a clip
+	// is handed to the meeting (stream goroutine) and read when the
+	// session measures backlog (session goroutine).
+	mu sync.Mutex
 	// restNoted is when "the rest is in chat" was last said.
 	restNoted time.Time
 	// pending are spoken answers ready this turn, flushed together.
@@ -79,6 +84,8 @@ type voiceAnswer struct {
 
 // backlog is the speech still queued at now.
 func (v *voiceQueue) backlog(now time.Time) time.Duration {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	if v.busyUntil.After(now) {
 		return v.busyUntil.Sub(now)
 	}
@@ -87,6 +94,8 @@ func (v *voiceQueue) backlog(now time.Time) time.Duration {
 
 // queued records a clip handed to the meeting at now.
 func (v *voiceQueue) queued(now time.Time, text string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	start := now
 	if v.busyUntil.After(now) {
 		start = v.busyUntil
