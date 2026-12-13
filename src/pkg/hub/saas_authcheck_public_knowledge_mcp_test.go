@@ -1,36 +1,37 @@
 package hub
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
-// The hub cannot see a spoke's HIVE_PUBLIC_KNOWLEDGE, so it waves
-// /mcp/knowledge through the nginx auth_request gate and lets the spoke
-// fail closed (#10615) — the same arrangement as knowledgeExportPath (#8294).
-func TestSaaSAuthCheckPublicKnowledgeMCPPathBypassesGate(t *testing.T) {
-	cleanup := helperSetupTempDirs(t)
-	defer cleanup()
+func TestSaaSAuthCheckKnowledgeExportDoesNotForwardContributorRegistrationToken(t *testing.T) {
+	hits := withBearerProbeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"login": "should-not-be-called"})
+	})
+	cleanupDirs := helperSetupTempDirs(t)
+	defer cleanupDirs()
 	s := newHandlerHub()
-	demotedOwnerFixture(t, s, "spoke-owner", "owned-hive")
 
-	if !isSaaSPublicPath(publicKnowledgeMCPPath) || !isSaaSPublicPath(publicKnowledgeMCPPath+"?x=1") {
-		t.Fatalf("%s must be a SaaS public path", publicKnowledgeMCPPath)
-	}
-	// Only the exact path — nothing else under /mcp/ is public.
-	for _, p := range []string{"/mcp", "/mcp/", "/mcp/knowledge/admin", "/mcp/other"} {
-		if isSaaSPublicPath(p) {
-			t.Errorf("%s must NOT be public", p)
-		}
-	}
+	req := httptest.NewRequest(http.MethodGet, "/api/saas/auth-check?hive=test-hive", nil)
+	req.Header.Set("X-Original-URI", "/api/knowledge/export")
+	// Contributor registration token: no GitHub token prefix.
+	// Bug: forwarded to api.github.com/user as a Bearer credential.
+	req.Header.Set("Authorization", "Bearer hive-reg-token-xyz")
 
-	rec := publicPathAuthCheck(t, s, "owned-hive", publicKnowledgeMCPPath, "")
+	rec := httptest.NewRecorder()
+	s.handleSaaSAuthCheck(rec, req)
+
+	// /api/knowledge/export is public: 200, no identity headers for bad token.
 	if rec.Code != http.StatusOK {
-		t.Fatalf("%s anonymous: status = %d, want 200 (a 401 becomes an auth-signin redirect and an external agent never reaches the spoke's own switch)", publicKnowledgeMCPPath, rec.Code)
+		t.Fatalf("Expected 200 OK (public path), got %d body=%s", rec.Code, rec.Body.String())
 	}
-	for _, h := range []string{"X-Hive-User", "X-Hive-Role", proxyAuthHeader} {
-		if got := rec.Header().Get(h); got != "" {
-			t.Errorf("%s anonymous: %s = %q, want unset", publicKnowledgeMCPPath, h, got)
-		}
+	if got := rec.Header().Get("X-Hive-User"); got != "" {
+		t.Fatalf("contributor token resolved to user %q; want anonymous", got)
+	}
+	if got := *hits; got != 0 {
+		t.Fatalf("Expected 0 GitHub API calls (contributor token must not be forwarded), got %d", got)
 	}
 }

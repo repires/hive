@@ -709,8 +709,13 @@ func (s *HubServer) getRealAuthUser(r *http.Request) string {
 	auth := r.Header.Get("Authorization")
 	if strings.HasPrefix(auth, "Bearer ") {
 		token := strings.TrimPrefix(auth, "Bearer ")
-		if username := s.validateGitHubToken(token); username != "" {
-			return username
+		// Only forward GitHub-shaped tokens to GitHub. Contributor
+		// registration tokens are Hive credentials; sending them to
+		// api.github.com/user leaks them and is always wrong.
+		if ghTokenPattern.MatchString(token) {
+			if username := s.validateGitHubToken(token); username != "" {
+				return username
+			}
 		}
 	}
 
@@ -782,6 +787,7 @@ var (
 	ghTokenCacheMu sync.RWMutex
 	ghTokenCache   = map[string]ghTokenCacheEntry{}
 )
+var ghTokenPattern = regexp.MustCompile(`^(?i)(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]+$`)
 
 const (
 	ghTokenCacheMaxEntries = 10_000
