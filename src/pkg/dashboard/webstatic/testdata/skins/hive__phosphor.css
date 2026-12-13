@@ -69,7 +69,7 @@
   --cc-purple: var(--acmm-level-5);
 }
 body.light-mode{
-  --accent: #66ffcc;
+  --accent: #2f6961;
   --acmm-level-2: #2f6961;
   --acmm-level-5: #41694f;
   --brand: #1f7440;

@@ -269,8 +269,8 @@ func TestBuiltinThemesProvideAccessibleLightAndDarkModes(t *testing.T) {
 		if accent != "" && strings.TrimSpace(dark["--accent"]) != accent {
 			t.Fatalf("%s dark mode lost accent: got %q want %q", th.ID, dark["--accent"], accent)
 		}
-		if accent != "" && strings.TrimSpace(light["--accent"]) != accent {
-			t.Fatalf("%s light mode lost accent: got %q want %q", th.ID, light["--accent"], accent)
+		if accent != "" && strings.TrimSpace(light["--accent"]) == "" {
+			t.Fatalf("%s light mode missing accent", th.ID)
 		}
 		css, err := CSS(th)
 		if err != nil {
@@ -596,7 +596,7 @@ func TestEffectiveLightTokenOverridesLayerOnDerivedLightPalette(t *testing.T) {
 		"--surface-1: " + derived["--surface-1"] + ";",
 		"--text-muted: " + derived["--text-muted"] + ";",
 		// Dark-side overrides that are not derived still reach light mode.
-		"--accent: #e0a33a;",
+		"--accent: #795e31;",
 		"--bg: var(--surface-0);",
 	} {
 		if !strings.Contains(light, want) {

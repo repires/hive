@@ -532,7 +532,8 @@ func deriveModeTokens(tokens map[string]string, light bool) map[string]string {
 		out["--shadow-modal"] = derivedLightShadowModal
 		// Dark-leaning skins carry bright label colours that wash out on the
 		// light surfaces. Darken those foreground tokens until they read on
-		// every light surface; --accent is left alone (it is the skin's identity).
+		// every light surface.
+
 		surfaces := []string{out["--surface-0"], out["--surface-1"], out["--surface-2"], out["--surface-3"]}
 		for _, token := range lightLegibleLabelTokens {
 			if value, ok := out[token]; ok {
@@ -563,6 +564,7 @@ func deriveModeTokens(tokens map[string]string, light bool) map[string]string {
 var lightLegibleLabelTokens = []string{
 	"--brand", "--status-ok", "--status-warn", "--status-attention",
 	"--status-error", "--status-info", "--acmm-level-2", "--acmm-level-5",
+	"--accent",
 }
 
 // lightLegibleMinRatio is the WCAG AA contrast floor for label text.
