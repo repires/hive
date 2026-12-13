@@ -5,12 +5,14 @@ package agent
 //
 //   - --dangerously-skip-permissions is ALWAYS passed — without it agy blocks
 //     on a per-tool approval prompt no one is attached to answer;
-//   - a configured model is passed as --model <m> --effort <effort>, deriving
-//     the effort from agy's -low/-medium/-high model suffix when the agent has
-//     no explicit reasoning_effort, because agy silently IGNORES --model
-//     without --effort — dropping or mismatching the effort flag would make the
-//     configured model a no-op while looking fine.
-//
+//   - a configured model is passed as --model <m>, with --effort <effort> only
+//     for a bare model id: suffixed ids encode their effort in the suffix and
+//     Orchestrator models run at a fixed effort — agy 1.5.30 rejects --effort
+//     with either, so those launch with --model alone. For a bare id the
+//     configured effort is used when valid, else agyDefaultEffort, because agy
+//     silently IGNORES --model without --effort — dropping the flag would make
+//     the configured model a no-op while looking fine.
+
 // This test used to launch a real tmux pane with an agy stub and poll
 // CaptureFullLog for ~35s waiting for the typed command to echo back. That is
 // environment- and timing-dependent: in CI the pane frequently never
@@ -96,36 +98,33 @@ func TestAgyLaunchCommandLine_ConfiguredEffort(t *testing.T) {
 	if cmd := agyInteractiveLaunchCmdForTest(t, "gemini-pro", "high"); !strings.Contains(cmd, "--model gemini-pro --effort high") {
 		t.Errorf("configured effort 'high' must reach agy's --effort; cmd: %q", cmd)
 	}
-	if cmd := agyInteractiveLaunchCmdForTest(t, "gemini-pro", "xhigh"); !strings.Contains(cmd, "--model gemini-pro --effort "+agyDefaultEffort) {
+	if cmd := agyInteractiveLaunchCmdForTest(t, "gemini-pro", "xhigh"); !strings.Contains(cmd, "--model gemini-pro --effort xhigh") {
+		t.Errorf("configured effort 'xhigh' must reach agy's --effort; cmd: %q", cmd)
+	}
+	if cmd := agyInteractiveLaunchCmdForTest(t, "gemini-pro", "bogus"); !strings.Contains(cmd, "--model gemini-pro --effort "+agyDefaultEffort) {
 		t.Errorf("effort agy rejects must fall back to --effort %s when the model has no effort suffix; cmd: %q", agyDefaultEffort, cmd)
 	}
 }
 
 func TestAgyLaunchCommandLine_DerivesEffortFromModelSuffix(t *testing.T) {
-	for _, c := range []struct {
-		model string
-		want  string
-	}{
-		{"gemini-3.8-flash-high", "high"},
-		{"gemini-3.8-flash-medium", "medium"},
-		{"gemini-3.8-flash-low", "low"},
-		{"gemini-pro-high", "high"},
+	for _, model := range []string{
+		"gemini-3.8-flash-high",
+		"gemini-3.8-flash-medium",
+		"gemini-3.8-flash-low",
+		"gemini-3.8-flash-xhigh",
+		"gemini-3.8-flash-max",
+		"gemini-pro-high",
+		"gemini-pro-orchestrator",
 	} {
-		cmd := agyInteractiveLaunchCmdForTest(t, c.model, "")
-		want := "--model " + c.model + " --effort " + c.want
-		if !strings.Contains(cmd, want) {
-			t.Errorf("agy model suffix must set effort; missing %q in cmd: %q", want, cmd)
+		for _, effort := range []string{"", "medium", "xhigh", "bogus"} {
+			cmd := agyInteractiveLaunchCmdForTest(t, model, effort)
+			if !strings.Contains(cmd, "--model "+model) {
+				t.Errorf("agy model %q effort %q must reach --model; cmd: %q", model, effort, cmd)
+			}
+			if strings.Contains(cmd, "--effort") {
+				t.Errorf("agy model %q encodes its effort in the model id; --effort must be omitted (effort %q); cmd: %q", model, effort, cmd)
+			}
 		}
-	}
-
-	cmd := agyInteractiveLaunchCmdForTest(t, "gemini-3.8-flash-high", "medium")
-	if !strings.Contains(cmd, "--model gemini-3.8-flash-high --effort medium") {
-		t.Errorf("explicit effort must override model suffix; cmd: %q", cmd)
-	}
-
-	cmd = agyInteractiveLaunchCmdForTest(t, "gemini-3.8-flash-high", "xhigh")
-	if !strings.Contains(cmd, "--model gemini-3.8-flash-high --effort high") {
-		t.Errorf("invalid effort must fall back to model suffix rather than downgrading; cmd: %q", cmd)
 	}
 }
 
@@ -153,6 +152,12 @@ func TestAgyHeadlessTurnCommandRunsTurnRunner(t *testing.T) {
 	}
 	if cmd := agyHeadlessTurnShellCommand("hive", "agy", "", "high", "/p", false, ""); strings.Contains(cmd, "--model") || strings.Contains(cmd, "--effort") {
 		t.Errorf("no model configured must pass neither --model nor --effort; cmd: %q", cmd)
+	}
+	for _, model := range []string{"gemini-3.8-flash-high", "gemini-3.8-flash-xhigh", "gemini-pro-orchestrator"} {
+		cmd = agyHeadlessTurnShellCommand("hive", "agy", model, "high", "/p", false, "")
+		if !strings.Contains(cmd, "--model '"+model+"'") || strings.Contains(cmd, "--effort") {
+			t.Errorf("suffixed/orchestrator model %q must reach --model with no --effort; cmd: %q", model, cmd)
+		}
 	}
 }
 

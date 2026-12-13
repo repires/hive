@@ -9,7 +9,7 @@ import (
 
 // toolRulesToLaunchCmdWithBobSession builds a backend-specific CLI command from ToolsConfig.
 // effort is the configured per-agent reasoning effort; only backends with an
-// effort control consume it (see codexEffortFlag / agyLaunchEffort /
+// effort control consume it (see codexEffortFlag / config.AgyEffortFlag /
 // claudeEffortFlag).
 func toolRulesToLaunchCmdWithBobSession(binary, model, backend string, tools *config.ToolsConfig, isInference bool, effort, bobLabel string) string {
 	denies := tools.DenyPatterns()
@@ -82,7 +82,7 @@ func toolRulesToLaunchCmdWithBobSession(binary, model, backend string, tools *co
 // process — so the flag contract each backend depends on can be asserted
 // directly in tests instead of by polling a live pane for typed output.
 // effort is the configured per-agent reasoning effort; only backends with an
-// effort control consume it (see codexEffortFlag / agyLaunchEffort /
+// effort control consume it (see codexEffortFlag / config.AgyEffortFlag /
 // claudeEffortFlag).
 func backendLaunchCmdWithBobSession(binary, model, backend string, isInference bool, effort, bobLabel string) string {
 	var launchCmd string
@@ -210,10 +210,4 @@ func copilotEffortFlag(model, effort string) string {
 		return " --reasoning-effort " + e
 	}
 	return ""
-}
-
-// agyLaunchEffort is config.AgyLaunchEffort: the --effort agy is launched
-// with for a model and configured effort.
-func agyLaunchEffort(model, effort string) string {
-	return config.AgyLaunchEffort(model, effort)
 }

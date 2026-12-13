@@ -114,7 +114,7 @@ func TestResolveReasoningEffort(t *testing.T) {
 		{"agy", "gemini-pro", "", AgyDefaultEffort},
 		{"agy", "gemini-pro-high", "", "high"},
 		{"agy", "gemini-pro", "medium", "medium"},
-		{"agy", "gemini-pro", "xhigh", AgyDefaultEffort},
+		{"agy", "gemini-pro", "xhigh", "xhigh"},
 		{"agy", "", "high", ""},
 		{"codex", "o3", "xhigh", "xhigh"},
 		{"codex", "o3", "", ""},

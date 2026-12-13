@@ -16,8 +16,8 @@ func TestValidateReasoningEffort(t *testing.T) {
 		{"codex", "xhigh", false},
 		{"codex", "turbo", true},
 		{"agy", "high", false},
-		{"agy", "xhigh", true}, // codex vocabulary, agy rejects it
-		{"claude", "", false},  // empty is valid everywhere
+		{"agy", "xhigh", false}, // codex vocabulary, agy accepts it
+		{"claude", "", false},   // empty is valid everywhere
 		{"claude", "low", false},
 		{"claude", "medium", false},
 		{"claude", "high", false},
@@ -55,7 +55,7 @@ func TestValidEffort(t *testing.T) {
 		{ClaudeBackend, "", false},
 		{ClaudeBackend, "minimal", false},
 		{"codex", "minimal", true},
-		{"agy", "xhigh", false},
+		{"agy", "xhigh", true},
 		{"copilot", "high", false},
 		{"", "high", false},
 	}

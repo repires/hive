@@ -10,7 +10,7 @@ const (
 	sharedConfigDesiredMode = 0o660
 	// agyDefaultEffort is the reasoning effort passed alongside agy's --model
 	// when the agent has no usable reasoning_effort configured (see
-	// agyLaunchEffort). agy requires --effort whenever --model is given and
+	// config.AgyEffortFlag). agy requires --effort whenever --model is given and
 	// otherwise ignores the model entirely; "low" is the effort agy defaults
 	// to on its own, so this makes the configured model take effect without
 	// changing behaviour.

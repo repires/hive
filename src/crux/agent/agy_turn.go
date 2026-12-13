@@ -29,6 +29,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/hivecommons/hive/crux/config"
 	"io"
 	"os"
 	"os/exec"
@@ -169,8 +170,10 @@ func parseAgyTurnArgs(args []string, stderr io.Writer) (agyTurnOptions, error) {
 func agyTurnArgs(model, effort, conversationID string) []string {
 	args := []string{"--dangerously-skip-permissions"}
 	if model != "" {
-		// agy silently ignores --model without --effort (see agyInteractiveLaunchCmd).
-		args = append(args, "--model", model, "--effort", agyLaunchEffort(model, effort))
+		args = append(args, "--model", model)
+		if flag := config.AgyEffortFlag(model, effort); flag != "" {
+			args = append(args, "--effort", flag)
+		}
 	}
 	if conversationID != "" {
 		args = append(args, "--conversation", conversationID)

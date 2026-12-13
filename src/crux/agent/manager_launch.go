@@ -816,7 +816,10 @@ func agyInteractiveLaunchCmd(binary, model, effort string) string {
 	// agyDefaultEffort — "low", the effort agy itself falls back to.
 	launchCmd := fmt.Sprintf("%s --dangerously-skip-permissions", binary)
 	if modelFlag := config.ModelFlag(model); modelFlag != "" {
-		launchCmd = fmt.Sprintf("%s%s --effort %s", launchCmd, modelFlag, agyLaunchEffort(strings.TrimSpace(model), effort))
+		launchCmd += modelFlag
+		if flag := config.AgyEffortFlag(strings.TrimSpace(model), effort); flag != "" {
+			launchCmd = fmt.Sprintf("%s --effort %s", launchCmd, flag)
+		}
 	}
 	return launchCmd
 }
@@ -930,7 +933,10 @@ var agyTurnRunnerBinary = func() string {
 func agyHeadlessTurnShellCommand(hiveBinary, agyBinary, model, effort, promptFile string, newConversation bool, recordFile string) string {
 	args := []string{shellQuote(hiveBinary), agyTurnSubcommand, "--agy", shellQuote(agyBinary)}
 	if model = strings.TrimSpace(model); model != "" {
-		args = append(args, "--model", shellQuote(model), "--effort", shellQuote(agyLaunchEffort(model, effort)))
+		args = append(args, "--model", shellQuote(model))
+		if flag := config.AgyEffortFlag(model, effort); flag != "" {
+			args = append(args, "--effort", shellQuote(flag))
+		}
 	}
 	args = append(args, "--prompt-file", shellQuote(promptFile),
 		"--conversation-file", fmt.Sprintf(`"${%s:-}"`, agyConversationFileVar))

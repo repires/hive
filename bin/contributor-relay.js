@@ -28,7 +28,7 @@
 //                           Ignored when AGENT_MODEL is set.
 //   AGENT_REASONING_EFFORT — reasoning effort override (optional). Consumed by
 //                           codex (-c model_reasoning_effort), by agy
-//                           (--effort low|medium|high), by muse
+//                           (--effort low|medium|high|xhigh|max), by muse
 //                           (--reasoning-effort) and by claude
 //                           (--effort low|medium|high|xhigh|max, #8377);
 //                           ignored elsewhere. When unset, the relay
@@ -4809,18 +4809,17 @@ function headlessChildEnv(task) {
   return headlessAuditEnv(env);
 }
 
-// agy (Google's Antigravity CLI) REQUIRES --effort whenever --model is given:
+const AGY_DEFAULT_EFFORT = 'low';
+const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const agyEffort = AGY_EFFORTS.includes(REASONING_EFFORT) ? REASONING_EFFORT : AGY_DEFAULT_EFFORT;
 // without it agy warns "--model <m> requires --effort (available: low, medium,
-// high)" and silently IGNORES the model, so the contributor's configured model
+// high, xhigh, max)" and silently IGNORES the model, so the contributor's configured model
 // never takes effect. AGY_DEFAULT_EFFORT mirrors agyDefaultEffort in the
 // hub-side launcher (src/crux/agent/manager.go) so a relay agent and a pod agent
 // resolve the same effort. AGENT_REASONING_EFFORT can override it, but only
 // with a value agy actually accepts — codex's vocabulary is wider (it takes
 // "minimal"), and forwarding an unknown token here would make agy reject the
 // pairing and drop the model again.
-const AGY_DEFAULT_EFFORT = 'low';
-const AGY_EFFORTS = ['low', 'medium', 'high'];
-const agyEffort = AGY_EFFORTS.includes(REASONING_EFFORT) ? REASONING_EFFORT : AGY_DEFAULT_EFFORT;
 
 // Single source of truth for the CLI launch command (issue #2203, bug 1).
 // The entrypoint may export AGENT_LAUNCH_CMD with the exact command used for

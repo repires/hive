@@ -3,31 +3,62 @@ package config
 import "strings"
 
 // AgyDefaultEffort is the reasoning effort passed alongside agy's --model
-// when the agent has no usable reasoning_effort configured (see
-// AgyLaunchEffort). agy requires --effort whenever --model is given and
-// otherwise ignores the model entirely; "low" is the effort agy defaults to
-// on its own, so this makes the configured model take effect without
-// changing behaviour.
+// when the agent has no usable reasoning_effort configured and the model id
+// does not already encode an effort (see AgyEffortFlag). "low" is the effort
+// agy defaults to on its own, so this makes the configured model take
+// effect without changing behaviour.
 const AgyDefaultEffort = "low"
 
-// AgyLaunchEffort returns the --effort agy is launched with: the configured
-// reasoning effort when it is one agy accepts (low/medium/high), else the
-// effort encoded in agy's model id suffix, else AgyDefaultEffort. The
-// rejection mirrors the contributor relay's rule — agy refuses efforts from
-// codex's wider vocabulary (e.g. xhigh), and launching with one would make
-// agy ignore the model outright, the exact failure --effort exists to prevent.
-func AgyLaunchEffort(model, effort string) string {
-	for _, v := range ReasoningEffortsByBackend["agy"] {
-		if v == effort {
-			return effort
-		}
-	}
-	for _, v := range ReasoningEffortsByBackend["agy"] {
+// agySuffixEfforts lists agy efforts a model id can encode as a trailing
+// "-<effort>" suffix, longest first so "-xhigh" wins over any shorter match.
+var agySuffixEfforts = []string{"medium", "xhigh", "high", "low", "max"}
+
+// AgyEffortSuffix returns the effort encoded in agy's model id suffix
+// ("-low", "-medium", "-high", "-xhigh", "-max"), or "" when the id carries
+// none. agy 1.5.30 rejects --effort together with a suffixed model id — the
+// suffix IS the effort — so launchers must not pass the flag for these.
+func AgyEffortSuffix(model string) string {
+	for _, v := range agySuffixEfforts {
 		if strings.HasSuffix(model, "-"+v) {
 			return v
 		}
 	}
+	return ""
+}
+
+// AgyIsOrchestrator reports whether model is an agy Orchestrator model
+// (gemini-pro-orchestrator-*). These run at a fixed effort with no suffix
+// and are not adjustable: agy 1.5.30 rejects --effort with them outright.
+func AgyIsOrchestrator(model string) bool {
+	return strings.Contains(model, "orchestrator")
+}
+
+// AgyEffortFlag returns the --effort value to launch agy with, or "" when
+// no --effort flag must be sent at all: Orchestrator models run at a fixed
+// effort, and suffixed model ids already encode theirs. For a bare model id
+// the configured effort is used when agy accepts it, else AgyDefaultEffort.
+// Agy 1.5.30 rejects a mismatched --effort on suffixed/Orchestrator models,
+// and an unknown effort token makes it ignore --model entirely.
+func AgyEffortFlag(model, effort string) string {
+	if AgyIsOrchestrator(model) || AgyEffortSuffix(model) != "" {
+		return ""
+	}
+	if ValidEffort("agy", effort) {
+		return effort
+	}
 	return AgyDefaultEffort
+}
+
+// AgyLaunchEffort returns the effort agy actually runs at for model/effort:
+// the suffix effort for suffixed ids, "" for Orchestrator models (fixed,
+// unresolvable here), else the --effort flag value. Used for attribution
+// (ResolveReasoningEffort), where the suffix counts even though no flag is
+// sent.
+func AgyLaunchEffort(model, effort string) string {
+	if s := AgyEffortSuffix(model); s != "" {
+		return s
+	}
+	return AgyEffortFlag(model, effort)
 }
 
 // ResolveReasoningEffort reports the reasoning effort the runtime actually
