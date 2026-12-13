@@ -8870,6 +8870,7 @@ let taskPromptDelivered = false;
 // the verdict per-task: a verdict byte-identical to the one present at delivery
 // time is, by construction, not this task's statement.
 let deliveredVerdictBaseline = null;
+let deliveredVerdictBaselineCount = 0;
 
 if (CONTRIBUTOR_MODE === MODE_HEADLESS) {
   // Headless mode has no tmux pane to scrape for readiness. Each task spawns
@@ -9302,6 +9303,7 @@ function tmuxSendKeys(text) {
     // above the baseline and complete the next task on its first tick.
     const priorVerdict = detectHiveVerdict(deliveryBaselineLines, HIVE_VERDICT_TOKENS);
     deliveredVerdictBaseline = priorVerdict ? priorVerdict.line : null;
+    deliveredVerdictBaselineCount = priorVerdict ? countLineOccurrences(deliveryBaselineLines, priorVerdict.line) : 0;
     const MAX_SEND_RETRIES = 3;
     const RETRY_DELAY_MS = 10000;
     const beforeDeliveryFingerprint = paneFingerprint(capturePaneText());
@@ -10355,6 +10357,22 @@ function detectNoWorkVerdict(lines) {
   // environment is rewritten to `blocked` by detectHiveVerdicts (#14940).
   const verdict = detectHiveVerdicts(lines, HIVE_VERDICT_TOKENS).find(isNoWorkVerdict);
   return verdict ? withoutPaneIndex(verdict) : null;
+}
+
+function countLineOccurrences(lines, needle) {
+  let n = 0;
+  for (let i = 0; i < lines.length; i++) if (lines[i] === needle) n++;
+  return n;
+}
+
+// hivecommons/hive#23646: string equality alone cannot tell this task's verdict
+// from the previous task's when both print the same wrapped first line. Count
+// how many times the baseline line appears on the pane; a newly printed verdict
+// raises that count above the snapshot taken at delivery, so identical text
+// stops meaning "stale".
+function verdictIsStale(line, lines) {
+  if (line !== deliveredVerdictBaseline) return false;
+  return countLineOccurrences(lines, deliveredVerdictBaseline) <= deliveredVerdictBaselineCount;
 }
 
 // detectCompletionVerdict reports whether the agent SAID it finished (#5376).
@@ -12300,8 +12318,9 @@ function verdictWatchTick() {
   // would only spend this verdict's one fast-path run on a no-op. Leave the
   // line unconsumed and glance again once the grace period is over.
   if (Date.now() - taskAssignedAt < TASK_GRACE_PERIOD_MS) return;
-  const paneVerdict = detectCompletionVerdict(captureTmuxLines(PR_SCAN_LINES));
-  if (!paneVerdict || paneVerdict.line === deliveredVerdictBaseline) return;
+  const tickScanLines = captureTmuxLines(PR_SCAN_LINES);
+  const paneVerdict = detectCompletionVerdict(tickScanLines);
+  if (!paneVerdict || verdictIsStale(paneVerdict.line, tickScanLines)) return;
   if (paneVerdict.line === verdictFastPathLine) return;
   // #7907: a line the tick has seen but refused to judge yet (its settle has
   // not elapsed) is glanced at again next interval, not now. The line is
@@ -12417,7 +12436,7 @@ function onTaskProgressLeaseExpired() {
     leasePaneState === PANE_STATE_UNKNOWN_API_ERROR ||
     leasePaneState === PANE_STATE_FATAL_API_ERROR;
   const paneVerdict = leaseApiErrorState ? null : detectCompletionVerdict(paneScanLines);
-  const completionVerdict = paneVerdict && paneVerdict.line !== deliveredVerdictBaseline ? paneVerdict : null;
+  const completionVerdict = paneVerdict && !verdictIsStale(paneVerdict.line, paneScanLines) ? paneVerdict : null;
   const prFinding = resolveTaskPR(paneScanLines, {
     task: currentTask,
     repo: currentTask.repo,
@@ -12974,7 +12993,7 @@ function progressTick() {
   // Suppressing it does not strand the task: with no verdict the chrome-idle
   // grace below becomes the signal, precisely as it is for an agent that never
   // prints the sentinel at all.
-  const staleVerdict = !!paneVerdict && paneVerdict.line === deliveredVerdictBaseline;
+  const staleVerdict = !!paneVerdict && verdictIsStale(paneVerdict.line, paneScanLines);
   if (staleVerdict) {
     console.warn(`Ignoring the HIVE_VERDICT line already on the pane when ${currentTask.task_id} was dispatched — it is the previous task's verdict, not this one's`);
   }
