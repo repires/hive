@@ -558,6 +558,7 @@ func (b *boot) applyGitHubClientAgentHooks(client *github.Client) {
 			// The hive's own build version (#22516), the same string
 			// `--version` and the hub heartbeat report.
 			HiveVersion: reportedVersion(),
+			FusionTier:  strings.TrimSpace(os.Getenv("FUSION_TIER")),
 		}
 		// An agy Orchestrator id runs a planner and an executor saved in the
 		// agent's agy settings (#23583); read them from the agent HOME, or

@@ -318,6 +318,10 @@ type InvocationMeta struct {
 	// key). The key is not "hive=" because the origin marker already uses
 	// that for the hive's identity.
 	HiveVersion string
+	// FusionTier is the Copilot Fusion tier in effect (high, max, or unknown).
+	// When non‑empty it appears as "fusion_tier=<value>" in the trailer,
+	// allowing PR/issue comments to distinguish High‑tier from Max‑tier runs.
+	FusionTier string
 }
 
 // pairs returns the known metadata as ordered key/value pairs, omitting
@@ -357,6 +361,7 @@ func (m InvocationMeta) pairs() []string {
 	add("standby_lane", m.StandbyLane)
 	add("standby_tier", m.StandbyTier)
 	add("hive_version", m.HiveVersion)
+	add("fusion_tier", m.FusionTier)
 	return kv
 }
 

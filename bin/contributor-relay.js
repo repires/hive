@@ -5073,6 +5073,9 @@ function effectiveSelectionFields() {
   // hub ignores it.
   const version = modelVersionOf(model);
   if (version) out.model_version = version;
+  // Copilot Fusion tier in effect (#23915), read from launch env; omitted
+  // when unset so older hubs see the unchanged field set.
+  if (process.env.FUSION_TIER) out.fusion_tier = process.env.FUSION_TIER;
   return out;
 }
 
