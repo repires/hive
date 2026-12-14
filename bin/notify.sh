@@ -32,12 +32,11 @@ notify() {
   if [[ -n "${SLACK_WEBHOOK:-}" ]]; then
     local prefix=""
     [[ "$priority" == "high" ]] && prefix="WARNING "
-    local escaped_title escaped_body
-    escaped_title=$(printf '%s' "${prefix}${title}" | sed 's/"/\\"/g')
-    escaped_body=$(printf '%s' "${body}" | sed 's/"/\\"/g')
+    local payload
+    payload=$(jq -c -n --arg text "*${prefix}${title}*\n${body}" '{text: $text}') || return
     curl -s -X POST \
       -H "Content-type: application/json" \
-      --data "{\"text\":\"*${escaped_title}*\n${escaped_body}\"}" \
+      --data "$payload" \
       "${SLACK_WEBHOOK}" >/dev/null 2>&1 || true
   fi
 
@@ -45,12 +44,11 @@ notify() {
   if [[ -n "${DISCORD_WEBHOOK:-}" ]]; then
     local prefix=""
     [[ "$priority" == "high" ]] && prefix="WARNING "
-    local escaped_title escaped_body
-    escaped_title=$(printf '%s' "${prefix}${title}" | sed 's/"/\\"/g')
-    escaped_body=$(printf '%s' "${body}" | sed 's/"/\\"/g')
+    local payload
+    payload=$(jq -c -n --arg content "**${prefix}${title}**\n${body}" '{content: $content}') || return
     curl -s -X POST \
       -H "Content-type: application/json" \
-      --data "{\"content\":\"**${escaped_title}**\n${escaped_body}\"}" \
-      "${DISCORD_WEBHOOK}/slack" >/dev/null 2>&1 || true
+      --data "$payload" \
+      "${DISCORD_WEBHOOK}" >/dev/null 2>&1 || true
   fi
 }
