@@ -93,6 +93,9 @@ func prRefusedReviewOwnership(pr github.PullRequest, cfg config.DashboardIssueBa
 // reviewDecisionOwnership is the review rule's decision: a person's review
 // decision keeps the PR from merging, for the rule reason names.
 func reviewDecisionOwnership(reason string) Ownership {
+	if strings.Contains(reason, "changes requested") {
+		return waitingElsewhereFor(reason)
+	}
 	return yourTurn(OwnershipReasonReviewDecision, "Waiting on a person's review: "+reason)
 }
 
