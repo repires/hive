@@ -279,7 +279,7 @@ jobs:
   # could not finish that pull within the Job's start grace.
   #
   # It runs before `build` and hands it the published digest, which the hive
-  # image bakes in as HIVE_RELAY_IMAGE; src/crux/kubejob/relays.go then uses
+  # image bakes in as HIVE_RELAY_IMAGE; crux kubejob/relays.go then uses
   # it when relay_image is unset. The output is set ONLY when the image was
   # pushed, tagged and is pullable WITHOUT credentials, so a failed relay
   # build, a PR build, or a package that is still private leaves it empty and

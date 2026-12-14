@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hivecommons/hive/crux/claude"
+	"github.com/hivecommons/crux/claude"
 )
 
 // expiredClaudeCredsFile writes a launcher-created credentials file (with the
