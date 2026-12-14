@@ -518,10 +518,9 @@ func TestContributorLaneReferencedParkedIssue(t *testing.T) {
 			if verdict.Stage != stagelabels.NeedsDecision {
 				t.Fatalf("stage = %v, want %v (needs-decision, not returned-to-contributor)", verdict.Stage, stagelabels.NeedsDecision)
 			}
-			route, _ := engine.routeHuman(context.Background(), NewStageTracker(), "acme/widget#7", obs, verdict.Stage, time.Now())
-			text := strings.Join(route.Reasons, " ")
-			if !strings.Contains(text, "#42") || (!strings.Contains(text, "parked for a decision") && !strings.Contains(text, "on hold")) {
-				t.Fatalf("route reasons = %q, want one naming #42 held or parked", text)
+			cause := decisionCause(reason)
+			if !strings.Contains(cause, "#42") || (!strings.Contains(cause, "parked for a decision") && !strings.Contains(cause, "on hold")) {
+				t.Fatalf("decision cause = %q, want one naming #42 held or parked", cause)
 			}
 		})
 	}
