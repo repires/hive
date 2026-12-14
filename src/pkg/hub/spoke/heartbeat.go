@@ -44,7 +44,7 @@ const (
 	// structural (send an identity-only beat when no stats are available; see
 	// minimalLivenessPayload), so 10s stays: long enough for a healthy collect,
 	// short enough that the loop keeps ticking well inside staleThreshold.
-	heartbeatTimeout = 10 * time.Second
+	heartbeatTimeout = 15 * time.Second
 	// Fresh agent/health overlay must be a best-effort rescue path, not a
 	// second full heartbeat budget. It only reads in-memory state; if it cannot
 	// finish quickly, the hub keeps the previous fresh agent truth instead.
